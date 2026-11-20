@@ -1,0 +1,27 @@
+# Fuzz targets for untrusted-input parsers and state machines.
+# Standalone workspace: fuzzing needs a nightly toolchain and must not leak into the main
+# lockfile. Run through `./gate.sh` (short smoke run) or directly, for as long as you like:
+#   cargo +nightly-2026-08-21 fuzz run order_events
+[package]
+name = "fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+domain = { path = "../crates/domain" }
+libfuzzer-sys = "0.4.13"
+uuid = { version = "1.29", default-features = false }
+
+# kit:example
+[[bin]]
+name = "order_events"
+path = "fuzz_targets/order_events.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

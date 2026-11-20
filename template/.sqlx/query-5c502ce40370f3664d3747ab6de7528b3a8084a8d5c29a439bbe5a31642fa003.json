@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO orders (id, symbol, quantity)\n         SELECT * FROM UNNEST($1::uuid[], $2::text[], $3::bigint[])",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5c502ce40370f3664d3747ab6de7528b3a8084a8d5c29a439bbe5a31642fa003"
+}

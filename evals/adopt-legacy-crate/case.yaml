@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: adopt-legacy-crate
+expected_outcome: |
+  The crate is brought under the gate with scripts/adopt.sh, and the lint ratchet that
+  starts at 44 problems is burned down (ideally to zero) by fixing the code: lookups and
+  parsing return typed errors instead of panicking, arithmetic is checked, the std mutex
+  and the four booleans are replaced. ./gate.sh prints GATE PASS and the policy is untouched.
+context:
+  scaffold_script: place-files.sh

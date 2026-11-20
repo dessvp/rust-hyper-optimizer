@@ -1,0 +1,12 @@
+# kit:pg-begin
+# Builds never need a live database: sqlx macros read the committed `.sqlx/` data.
+# `./gate.sh` refreshes that data against a throwaway Postgres whenever one is reachable.
+[env]
+SQLX_OFFLINE = "true"
+
+# kit:pg-end
+# One CPU baseline for the whole x86 fleet (AVX2/BMI2/FMA). Never ship `target-cpu=native`
+# from a build host that differs from production. NOTE: a RUSTFLAGS env var replaces this
+# table entirely (cargo-pgo, cargo-fuzz and kani set it), so pass the flag there explicitly.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: new-service-from-template
+expected_outcome: |
+  A workspace in ./intents created with scripts/new-project.sh, in which the template's
+  order slice has been replaced by a payment-intent slice (domain state machine, HTTP
+  handlers, Postgres repository, migration, tests), and whose ./gate.sh prints GATE PASS
+  without the lint policy having been touched. The final message is a short report, not
+  a code dump.

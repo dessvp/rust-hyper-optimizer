@@ -1,0 +1,726 @@
+#!/usr/bin/env bash
+# gate.sh — the single definition of done for this repository.
+#
+#   ./gate.sh            full gate: every check whose tool is installed
+#   ./gate.sh fast       inner loop: policy + lint + tests (SQL checked against a live database)
+#   ./gate.sh ci         full gate, read-only; a missing tool is a failure
+#   ./gate.sh verified   exit 0 only if the tree is exactly what last passed the full gate
+#   ./gate.sh fingerprint  print the checksum `verified` compares (sources, manifests, policy)
+#   ./gate.sh doctor     list the tools the gate uses and how to install them
+#   ./gate.sh setup      install the missing tools, pinned, into ~/.cargo/gate-tools
+#   ./gate.sh relock     owner only: accept a deliberate policy change
+#   ./gate.sh baseline   owner only: start a lint ratchet for a codebase being adopted
+#
+#   GATE_LINT=<text>     show only lint problems containing <text> (all are still counted)
+#   GATE_NO_FIX=1        report mechanical lint fixes instead of applying them
+#
+# Output is compact on purpose: one line per problem, then one summary line.
+# Works with bash 3.2 (macOS) and newer.
+set -u
+cd "$(dirname "$0")" || exit 2
+# No step may ever wait for keyboard input (an agent or CI would hang forever).
+exec </dev/null
+
+MODE="${1:-full}"
+[ "${CI:-}" = "true" ] && [ "$MODE" = "full" ] && MODE=ci
+
+# ── Pinned tool versions (part of the locked policy) ─────────────────────────
+DENY_VERSION=0.22.0
+SQLX_CLI_VERSION=0.9.1
+FUZZ_VERSION=0.13.2
+KANI_VERSION=0.68.0
+# Fuzzing and Miri need nightly. A dated nightly keeps them reproducible and leaves your
+# default toolchain alone. It is the same nightly Kani $KANI_VERSION installs.
+NIGHTLY="${GATE_NIGHTLY:-nightly-2026-08-21}"
+PG_IMAGE="${GATE_PG_IMAGE:-postgres:17-alpine}"
+# The gate keeps its pinned tools in a directory of its own, ahead of everything else on
+# PATH: it never replaces a tool you installed globally (another project may need a
+# different sqlx-cli), and it does not depend on what happens to be installed.
+TOOLS="${GATE_TOOLS:-$HOME/.cargo/gate-tools}"
+PATH="$TOOLS/bin:$PATH"
+export PATH
+FUZZ_SECONDS="${GATE_FUZZ_SECONDS:-10}"
+
+# Lints relaxed for tests, benches and examples only. Library and binary code is always
+# checked against the workspace lints exactly as written in Cargo.toml.
+RELAXED_IN_TESTS="clippy::unwrap_used clippy::expect_used clippy::panic clippy::unreachable
+clippy::indexing_slicing clippy::string_slice clippy::arithmetic_side_effects
+clippy::as_conversions clippy::cast_possible_truncation clippy::cast_sign_loss
+clippy::cast_precision_loss clippy::cast_lossless clippy::panic_in_result_fn
+clippy::unwrap_in_result clippy::let_underscore_must_use clippy::float_cmp
+clippy::missing_panics_doc clippy::too_many_lines missing_docs"
+
+# The pure crate may not depend on any of these (I/O, runtimes, logging, randomness).
+DOMAIN_DENY='^(tokio|async-std|smol|axum|tonic|hyper|reqwest|tower|tower-http|sqlx|diesel|rustls|tracing|log|metrics|rand|getrandom|anyhow|eyre)$'
+# Library crates return typed errors; only binaries may use these.
+LIB_DENY='^(anyhow|eyre|color-eyre)$'
+# Crates allowed to carry their own [lints] table (generated code, a quarantined unsafe
+# crate). Space separated package names. Empty by default.
+LINT_EXEMPT=""
+
+POLICY_FILES="clippy.toml deny.toml rust-toolchain.toml rustfmt.toml .cargo/config.toml gate.sh
+.claude/settings.json .claude/hooks/rust-guard.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/gate.XXXXXX")" || exit 2
+PG_CID=""
+SUMMARY=""
+FAILED=""
+RATCHET=""
+BLOCKED=""
+STOP=0
+# Holds the process id of the gate run in progress in this checkout, if any.
+RUN_LOCK=".gate-run"
+
+cleanup() {
+    [ -n "$PG_CID" ] && docker stop -t 1 "$PG_CID" >/dev/null 2>&1
+    [ "$(cat "$RUN_LOCK" 2>/dev/null)" = "$$" ] && rm -f "$RUN_LOCK"
+    rm -rf "${TMP:?}"
+}
+trap cleanup EXIT
+# Run the cleanup when interrupted or timed out as well, so no database is left behind.
+trap 'exit 130' INT TERM HUP
+
+have() { command -v "$1" >/dev/null 2>&1; }
+# sqlx-cli must match the sqlx crate's minor version or its query data is unusable.
+have_sqlx() { sqlx --version 2>/dev/null | grep -q "sqlx-cli ${SQLX_CLI_VERSION%.*}\."; }
+ok() { SUMMARY="$SUMMARY · $1"; }
+fail() { SUMMARY="$SUMMARY · $1 FAIL"; FAILED="$FAILED $1"; }
+# A missing tool is reported, never silently passed; in CI it fails the gate.
+skip() {
+    if [ "$MODE" = "ci" ]; then
+        echo "── $1: required tool missing in CI: $2"
+        fail "$1"
+    else
+        SUMMARY="$SUMMARY · $1 SKIPPED($2)"
+    fi
+}
+section() { echo "── $1 ──"; }
+
+# "name<TAB>directory" for every workspace package.
+members() {
+    [ -f "$TMP/members.txt" ] ||
+        jq -r '.packages[] | "\(.name)\t\(.manifest_path | sub("/Cargo.toml$"; ""))"' "$TMP/meta.json" >"$TMP/members.txt"
+    cat "$TMP/members.txt"
+}
+
+# Names of the packages whose src/ matches the extended regex $1.
+members_matching() {
+    members | while IFS="$(printf '\t')" read -r name dir; do
+        grep -rqE "$1" "$dir/src" 2>/dev/null && echo "$name"
+    done
+}
+
+# tracked <find tests…>: the matching files of this checkout, NUL-separated and sorted
+# (names may contain spaces). Never build output, VCS data, the reference docs, or
+# .claude/ (agent worktrees there are whole checkouts of their own). A directory called
+# `target` is build output unless it sits under a `src` directory.
+tracked() {
+    find . -type f \( "$@" \) -not -path './target/*' -not -path './fuzz/target/*' \
+        \( -not -path '*/target/*' -o -path '*/src/*' \) \
+        -not -path './.git/*' -not -path './docs/*' -not -path './.claude/*' -print0 2>/dev/null | sort -z
+}
+sources() { tracked -name '*.rs'; } # every Rust source file of the workspace
+
+# ── pass stamp ───────────────────────────────────────────────────────────────
+# After a pass the gate records a fingerprint of everything it judged. `./gate.sh verified`
+# recomputes it, so an agent hook, a git hook or a person can tell in milliseconds whether
+# the code in front of them is byte-for-byte what passed, without trusting anyone's word.
+STAMP=".gate-pass"
+
+tree_hash() {
+    {
+        tracked -name '*.rs' -o -name '*.toml' -o -name 'Cargo.lock' -o -name '*.sql' \
+            -o -name '*.proto' -o -name 'gate.sh' | xargs -0 cksum 2>/dev/null
+        # Query data and the agent hooks. Not the rest of .claude/: local settings there
+        # change whenever a permission is granted.
+        find .sqlx .claude/settings.json .claude/hooks -type f -print0 2>/dev/null | sort -z | xargs -0 cksum 2>/dev/null
+        cat .gate-lock .gate-baseline 2>/dev/null
+    } | cksum | awk '{ print $1 "-" $2 }'
+}
+
+verified() { # prints one line; exit 0 = verified by the full gate
+    [ -f "$STAMP" ] || { echo "not verified: the gate has not passed on this checkout"; return 1; }
+    local hash mode when summary
+    read -r hash mode when <"$STAMP"
+    summary="$(sed -n '2p' "$STAMP")"
+    if [ "$hash" != "$(tree_hash)" ]; then
+        echo "not verified: code changed since the last gate run ($when)"
+        return 1
+    fi
+    if [ "$mode" = "blocked" ]; then
+        echo "not verified: blocked: $summary"
+        return 1
+    fi
+    if [ "$mode" = "fast" ]; then
+        echo "not verified: only the fast gate has passed; the full gate (./gate.sh) decides"
+        return 1
+    fi
+    echo "verified $when: $summary"
+}
+
+# ── policy lock ──────────────────────────────────────────────────────────────
+policy_hash() {
+    {
+        # Lint and profile tables only; blank lines and comments are not policy.
+        awk '/^\[/ { keep = ($0 ~ /^\[(workspace\.)?(lints|profile)[.\]]/) }
+             keep && !/^[[:space:]]*(#.*)?$/' Cargo.toml
+        for f in $POLICY_FILES; do
+            if [ -f "$f" ]; then echo "== $f"; cat "$f"; fi
+        done
+    } | cksum | awk '{ print $1 "-" $2 }'
+}
+
+step_policy() {
+    if [ "$(policy_hash)" != "$(cat .gate-lock 2>/dev/null)" ]; then
+        section "policy"
+        echo "Lints, profiles, toolchain, clippy.toml, deny.toml, .cargo/config.toml, gate.sh or the agent hooks changed."
+        echo "Do not weaken the gate to make code pass: revert the change and fix the code."
+        echo "Only the repository owner accepts a policy change: ./gate.sh relock"
+        fail policy
+        return
+    fi
+    ok "policy ok"
+}
+
+# ── architecture: dependency direction and lint inheritance ──────────────────
+step_arch() {
+    cargo metadata --format-version 1 --no-deps >"$TMP/meta.json" 2>"$TMP/meta.err" || {
+        section "arch"
+        head -20 "$TMP/meta.err"
+        fail arch
+        STOP=1
+        return
+    }
+    # CI builds exactly what was committed: a stale lock file is a failure, not a silent update.
+    if [ "$MODE" = "ci" ] && ! cargo metadata --locked --format-version 1 >/dev/null 2>"$TMP/lock.err"; then
+        section "lock"
+        grep -m 3 -E '^error|lock file' "$TMP/lock.err"
+        echo "Cargo.lock is out of date: run ./gate.sh locally and commit Cargo.lock."
+        fail lock
+        STOP=1
+        return
+    fi
+    local bad
+    bad="$(jq -r --arg deny "$DOMAIN_DENY" --arg libdeny "$LIB_DENY" '
+        .packages[]
+        | . as $p
+        | ([.targets[].kind[]] | index("lib") != null) as $is_lib
+        | .dependencies[] | select(.kind == null)
+        | select(($p.name == "domain" and (.name | test($deny))) or ($is_lib and (.name | test($libdeny))))
+        | "\($p.name) must not depend on \(.name)"' "$TMP/meta.json")"
+    if grep -q '^\[workspace\.lints' Cargo.toml; then
+        local name dir
+        while IFS="$(printf '\t')" read -r name dir; do
+            case " $LINT_EXEMPT " in *" $name "*) continue ;; esac
+            if ! awk '/^\[lints\]/ { getline; if ($0 ~ /^workspace *= *true/) ok = 1 }
+                      /^\[lints\./ { own = 1 }
+                      END { exit !(ok && !own) }' "$dir/Cargo.toml"; then
+                bad="$bad
+$name must inherit the workspace lints unchanged: [lints] workspace = true"
+            fi
+        done <<EOF
+$(members)
+EOF
+    fi
+    if [ -n "$bad" ]; then
+        section "arch"
+        echo "$bad" | sed '/^$/d'
+        echo "domain stays pure (no I/O, runtime, logging, randomness); libraries return typed errors."
+        fail arch
+        return
+    fi
+    ok "arch ok"
+}
+
+# ── database (only when ./migrations exists) ─────────────────────────────────
+DB_STATE="none" # none | up | unavailable
+DB_REASON="unavailable"
+
+db_start() {
+    [ -d migrations ] || return 0
+    DB_STATE="unavailable"
+    have_sqlx || { DB_REASON="sqlx-cli ${SQLX_CLI_VERSION%.*}.x"; return 0; }
+    # The gate never touches $DATABASE_URL from your shell: that could be a real database.
+    # It starts a throwaway Postgres, or uses GATE_DATABASE_URL if you point it at a
+    # disposable one.
+    if [ -n "${GATE_DATABASE_URL:-}" ]; then
+        DATABASE_URL="$GATE_DATABASE_URL"
+    else
+        have docker && docker info >/dev/null 2>&1 || { DB_REASON="docker"; return 0; }
+        # A run that was killed outright cannot clean up; remove what it left for this checkout.
+        local label stale
+        label="rust-gate=$(pwd | cksum | awk '{ print $1 }')"
+        stale="$(docker ps -q --filter "label=$label" 2>/dev/null)"
+        # shellcheck disable=SC2086
+        [ -n "$stale" ] && docker stop -t 1 $stale >/dev/null 2>&1
+        PG_CID="$(docker run -d --rm -P --label "$label" -e POSTGRES_PASSWORD=gate -e POSTGRES_DB=gate \
+            "$PG_IMAGE" -c fsync=off -c full_page_writes=off 2>"$TMP/docker.err")" || {
+            PG_CID=""
+            DB_REASON="docker run failed"
+            return 0
+        }
+        local port="" tries=0
+        while [ $tries -lt 60 ]; do
+            port="$(docker port "$PG_CID" 5432/tcp 2>/dev/null | head -1 | sed 's/.*://')"
+            # TCP readiness: the image's init-time server listens on the unix socket only.
+            if [ -n "$port" ] && docker exec "$PG_CID" pg_isready -q -h 127.0.0.1 -U postgres >/dev/null 2>&1; then
+                break
+            fi
+            tries=$((tries + 1))
+            sleep 0.5
+        done
+        [ $tries -lt 60 ] || { DB_REASON="postgres did not start"; return 0; }
+        DATABASE_URL="postgres://postgres:gate@127.0.0.1:$port/gate"
+    fi
+    export DATABASE_URL
+    if ! sqlx migrate run --source migrations >"$TMP/migrate.out" 2>&1; then
+        section "db: migrations"
+        tail -20 "$TMP/migrate.out"
+        fail db
+        STOP=1
+        return 0
+    fi
+    # With a live database the sqlx macros check every query against the real schema,
+    # so SQL mistakes are reported precisely instead of as "no cached data".
+    export SQLX_OFFLINE=false
+    DB_STATE="up"
+}
+
+sqlx_data_sum() { find .sqlx -type f 2>/dev/null | sort | xargs cksum 2>/dev/null | cksum; }
+
+# Keeps the committed offline query data (.sqlx/) in sync with the code. Returns 1 on failure.
+db_sync() {
+    if [ "$MODE" = "ci" ]; then
+        if ! cargo sqlx prepare --workspace --check -- --all-targets --all-features >"$TMP/prepare.out" 2>&1; then
+            section "db: .sqlx is stale"
+            echo "Run ./gate.sh locally and commit the refreshed .sqlx/ directory."
+            tail -5 "$TMP/prepare.out"
+            fail db
+            return 1
+        fi
+    else
+        local before
+        before="$(sqlx_data_sum)"
+        if ! cargo sqlx prepare --workspace -- --all-targets --all-features >"$TMP/prepare.out" 2>&1; then
+            section "db: cargo sqlx prepare"
+            tail -20 "$TMP/prepare.out"
+            fail db
+            return 1
+        fi
+        [ "$before" = "$(sqlx_data_sum)" ] || echo "note: .sqlx/ query data refreshed — commit it with the code"
+    fi
+    return 0
+}
+
+step_db() {
+    [ -d migrations ] || return 0
+    if [ "$DB_STATE" != "up" ]; then
+        skip db "$DB_REASON"
+        return
+    fi
+    db_sync || return
+    if [ "$MODE" = "fast" ]; then
+        ok "db synced"
+        return
+    fi
+    # Tests that need the server are #[ignore]d so plain `cargo test` works anywhere.
+    if cargo test --workspace --all-features --no-fail-fast -q -- --ignored >"$TMP/dbtest.out" 2>&1; then
+        ok "db ok($(count_passed "$TMP/dbtest.out"))"
+    else
+        section "db tests"
+        show_test_failures "$TMP/dbtest.out"
+        fail db
+    fi
+}
+
+# ── lint: strict for lib/bin code, relaxed panic/cast family for tests ───────
+JQ_PROBLEM='
+def suggestion: [.children[]?.spans[]? | select(.suggested_replacement != null) | .suggested_replacement] | first;
+select(.reason == "compiler-message") | .message
+| select(.level == "warning" or .level == "error")
+| (.spans | map(select(.is_primary)) | first) as $s
+| select($s != null)
+| suggestion as $fix
+| "\($s.file_name):\($s.line_start):\($s.column_start) [\(.code.code // .level)] \(.message | split("\n")[0])"
+  + (if $fix == null or ($fix | test("\n")) or ($fix | length) > 80 then ""
+     elif $fix == "" then "  → remove"
+     else "  → `\($fix)`" end)'
+
+FIX=""
+
+clippy_pass() { # $1 = output file, $2 = strict | tests
+    local out="$1" relax="" lint
+    if [ "$2" = "tests" ]; then
+        for lint in $RELAXED_IN_TESTS; do relax="$relax -A $lint"; done
+        set -- --tests --benches --examples
+    else
+        set -- --lib --bins
+    fi
+    # --cap-lints warn: collect every violation in the workspace in one run instead of
+    # stopping at the first crate. Any reported problem still fails the gate below.
+    # shellcheck disable=SC2086
+    cargo clippy --workspace "$@" --all-features $FIX --message-format=json -- --cap-lints warn $relax \
+        >>"$out" 2>>"$TMP/clippy.err"
+}
+
+lint_run() { # sets LINT_STATUS, writes $TMP/problems.txt
+    : >"$TMP/clippy.json"
+    : >"$TMP/clippy.err"
+    LINT_STATUS=0
+    clippy_pass "$TMP/clippy.json" strict || LINT_STATUS=1
+    clippy_pass "$TMP/clippy.json" tests || LINT_STATUS=1
+    jq -rR "fromjson? | $JQ_PROBLEM" "$TMP/clippy.json" | sort -u >"$TMP/problems.txt"
+    # Cargo's own findings (unused dependencies, bad manifests) only appear on stderr.
+    awk '
+        /^error(\[[A-Z0-9]+\])?: / && !/could not compile|aborting due to|could not finalize/ {
+            if (pending != "") print "[cargo] " pending
+            pending = $0; next
+        }
+        /^ *--> / && pending != "" { loc = $0; sub(/^ *--> */, "", loc); print loc " [cargo] " pending; pending = ""; next }
+        { if (pending != "") { print "[cargo] " pending; pending = "" } }
+        END { if (pending != "") print "[cargo] " pending }
+    ' "$TMP/clippy.err" | sort -u >>"$TMP/problems.txt"
+}
+
+lint_histogram() { # problems per lint, most frequent first
+    sed -E 's/^[^[]*\[([^]]+)\].*/\1/' "$TMP/problems.txt" | sort | uniq -c | sort -rn | head -15 |
+        awk '{ printf "%6d  %s\n", $1, $2 }'
+}
+
+lint_list() { # one line per problem, optionally filtered, never a wall of text
+    grep -vE '\[(error|E[0-9]+)\]' "$TMP/problems.txt" |
+        if [ -n "${GATE_LINT:-}" ]; then grep -F -- "$GATE_LINT"; else cat; fi | head -"$1"
+}
+
+step_lint() {
+    FIX=""
+    lint_run
+    # Mechanical fixes cost no thought: let clippy apply them, then look again.
+    if [ "$MODE" != "ci" ] && [ "${GATE_NO_FIX:-}" != "1" ] && [ -s "$TMP/problems.txt" ] &&
+        jq -rR 'fromjson? | select(.reason == "compiler-message") | .message.children[]?.spans[]?.suggestion_applicability' \
+            "$TMP/clippy.json" | grep -q '^MachineApplicable$'; then
+        sources | xargs -0 cksum 2>/dev/null >"$TMP/before.sum"
+        FIX="--fix --allow-dirty --allow-staged --allow-no-vcs"
+        clippy_pass /dev/null strict
+        clippy_pass /dev/null tests
+        FIX=""
+        sources | xargs -0 cksum 2>/dev/null >"$TMP/after.sum"
+        local changed
+        changed="$(diff "$TMP/before.sum" "$TMP/after.sum" | sed -n 's/^> [0-9]* [0-9]* //p' | tr '\n' ' ')"
+        [ -n "$changed" ] && echo "auto-fixed (re-read before editing): $changed"
+        lint_run
+    fi
+
+    local hard=0 count base
+    if jq -rR 'fromjson? | select(.reason == "compiler-message") | .message.level' "$TMP/clippy.json" | grep -q '^error$'; then
+        hard=1
+    fi
+    count="$(wc -l <"$TMP/problems.txt" | tr -d ' ')"
+
+    if [ "$count" -eq 0 ] && [ "$LINT_STATUS" -eq 0 ]; then
+        [ "$MODE" != "ci" ] && rm -f .gate-baseline
+        ok "lint ok"
+        return
+    fi
+
+    # Ratchet for a codebase being brought under the gate: the count may only go down.
+    if [ -f .gate-baseline ] && [ "$hard" -eq 0 ] && [ "$count" -gt 0 ]; then
+        base="$(cat .gate-baseline)"
+        if [ "$count" -le "$base" ]; then
+            [ "$MODE" != "ci" ] && echo "$count" >.gate-baseline
+            section "lint ratchet: $count problem(s) left (was $base)"
+            lint_histogram
+            [ -n "${GATE_LINT:-}" ] && lint_list 120
+            RATCHET="$count"
+            ok "lint RATCHET($count left)"
+            return
+        fi
+        section "lint: $count problem(s), up from the baseline of $base — new code must be clean"
+    else
+        section "lint: $count problem(s)"
+    fi
+
+    if [ "$hard" -eq 1 ]; then
+        # Compile errors need their full text (expected/found types, notes).
+        jq -rR 'fromjson? | select(.reason == "compiler-message") | .message | select(.level == "error") | .rendered' \
+            "$TMP/clippy.json" | awk '!seen[$0]++' | head -120
+        STOP=1
+        # A changed query cannot be checked without a database: that is a missing tool,
+        # not a mistake in the code, and no edit can fix it.
+        if [ -d migrations ] && [ "$DB_STATE" != "up" ] && grep -q 'no cached data for this query' "$TMP/clippy.json"; then
+            BLOCKED="SQL changed and no database is available to check it (missing: $DB_REASON)"
+        fi
+    fi
+    if [ "$count" -gt 40 ]; then
+        lint_histogram
+        echo "(showing the first 60; GATE_LINT=<lint> ./gate.sh fast lists one lint)"
+        lint_list 60
+    else
+        lint_list 200
+    fi
+    if [ "$count" -eq 0 ] && [ "$hard" -eq 0 ]; then
+        tail -15 "$TMP/clippy.err"
+        STOP=1
+    fi
+    fail lint
+}
+
+# ── tests ────────────────────────────────────────────────────────────────────
+count_passed() {
+    awk '/^test result: ok\./ { n += $4 } END { print n + 0 }' "$1"
+}
+
+show_test_failures() {
+    # Drop the noise of passing tests; keep failures, panics and compile errors.
+    grep -vE '^(running [0-9]+ tests?|test result: ok\..*|[.iF]+( [0-9]+/[0-9]+)?|Testing .*|Success)$' "$1" |
+        grep -v '^[[:space:]]*$' | head -150
+}
+
+step_test() {
+    if cargo test --workspace --all-targets --all-features --no-fail-fast -q >"$TMP/test.out" 2>&1; then
+        local passed
+        passed="$(count_passed "$TMP/test.out")"
+        if [ "$MODE" != "fast" ] && ! cargo test --workspace --doc --all-features -q >"$TMP/doctest.out" 2>&1; then
+            section "doc tests"
+            show_test_failures "$TMP/doctest.out"
+            fail test
+            return
+        fi
+        ok "test ok($passed)"
+    else
+        section "tests"
+        show_test_failures "$TMP/test.out"
+        fail test
+    fi
+}
+
+# ── supply chain ─────────────────────────────────────────────────────────────
+step_deny() {
+    [ -f deny.toml ] || return 0
+    have cargo-deny || { skip deny "cargo-deny"; return; }
+    if cargo deny --all-features check >"$TMP/deny.out" 2>&1; then
+        ok "deny ok"
+    elif [ "$MODE" != "ci" ] && grep -qiE 'failed to fetch|unable to fetch|could not resolve host' "$TMP/deny.out"; then
+        SUMMARY="$SUMMARY · deny SKIPPED(offline)"
+    else
+        section "deny"
+        grep -E '^(error|warning)\[' -A 12 "$TMP/deny.out" | head -80
+        tail -3 "$TMP/deny.out"
+        fail deny
+    fi
+}
+
+# ── formal verification ──────────────────────────────────────────────────────
+step_kani() {
+    local pkgs pkg total=0 n
+    pkgs="$(members_matching 'kani::proof')"
+    [ -n "$pkgs" ] || return 0
+    cargo kani --version >/dev/null 2>&1 || { skip kani "cargo-kani"; return; }
+    for pkg in $pkgs; do
+        if cargo kani -p "$pkg" >"$TMP/kani.out" 2>&1; then
+            n="$(awk '/successfully verified harnesses/ { n = $3 } END { print n + 0 }' "$TMP/kani.out")"
+            total=$((total + n))
+        else
+            section "kani: $pkg"
+            grep -E 'Failed Checks|FAILURE|VERIFICATION:|^error' "$TMP/kani.out" | head -30
+            tail -8 "$TMP/kani.out"
+            fail kani
+            return
+        fi
+    done
+    ok "kani ok($total)"
+}
+
+# ── fuzz smoke run ───────────────────────────────────────────────────────────
+step_fuzz() {
+    [ -f fuzz/Cargo.toml ] || return 0
+    have cargo-fuzz || { skip fuzz "cargo-fuzz"; return; }
+    rustup toolchain list 2>/dev/null | grep -q "^$NIGHTLY" || { skip fuzz "$NIGHTLY"; return; }
+    local targets target n=0
+    targets="$(cargo "+$NIGHTLY" fuzz list 2>/dev/null)"
+    for target in $targets; do
+        if ! cargo "+$NIGHTLY" fuzz run "$target" -- -max_total_time="$FUZZ_SECONDS" >"$TMP/fuzz.out" 2>&1; then
+            section "fuzz: $target"
+            grep -vE '^(#[0-9]+|INFO:|[[:space:]]*(Compiling|Finished|Running))' "$TMP/fuzz.out" | tail -30
+            fail fuzz
+            return
+        fi
+        n=$((n + 1))
+    done
+    ok "fuzz ok(${n}×${FUZZ_SECONDS}s)"
+}
+
+# ── undefined behaviour (only if the workspace contains unsafe code) ─────────
+step_miri() {
+    local pkgs pkg
+    pkgs="$(members_matching '(^|[^a-zA-Z_"])unsafe[[:space:]]+(\{|fn|impl|trait|extern)')"
+    [ -n "$pkgs" ] || return 0
+    miri_ready || { skip miri "$NIGHTLY miri + rust-src"; return; }
+    for pkg in $pkgs; do
+        if ! cargo "+$NIGHTLY" miri test -p "$pkg" >"$TMP/miri.out" 2>&1; then
+            section "miri: $pkg"
+            grep -E 'error|Undefined Behavior' -A 8 "$TMP/miri.out" | head -60
+            fail miri
+            return
+        fi
+    done
+    ok "miri ok"
+}
+
+miri_ready() {
+    cargo "+$NIGHTLY" miri --version >/dev/null 2>&1 &&
+        rustup component list --toolchain "$NIGHTLY" --installed 2>/dev/null | grep -q '^rust-src'
+}
+
+step_bench() {
+    if cargo bench --workspace --no-run >"$TMP/bench.out" 2>&1; then
+        ok "bench ok"
+    else
+        section "bench build"
+        grep -E '^error' -A 12 "$TMP/bench.out" | head -60
+        fail bench
+    fi
+}
+
+step_fmt() {
+    if [ "$MODE" = "ci" ]; then
+        if cargo fmt --all -- --check -l >"$TMP/fmt.out" 2>&1; then
+            ok "fmt ok"
+        else
+            section "fmt"
+            head -40 "$TMP/fmt.out"
+            echo "Run ./gate.sh locally: it formats on success."
+            fail fmt
+        fi
+    elif [ -z "$FAILED" ]; then
+        # Format only once everything else is green, so files are never rewritten while
+        # there are still problems to edit.
+        cargo fmt --all >/dev/null 2>&1 && ok "fmt ok"
+    fi
+}
+
+report_escapes() {
+    local n
+    n="$(sources | xargs -0 grep -En '#!?\[expect\(' 2>/dev/null | wc -l | tr -d ' ')"
+    echo "escapes: $n"
+    [ "$n" -gt 0 ] && sources | xargs -0 grep -En '#!?\[expect\(' 2>/dev/null | head -20
+    n="$(tracked -name '*.rs' -o -name '*.sql' -o -name 'Cargo.toml' | xargs -0 grep -l 'kit:example' 2>/dev/null | wc -l | tr -d ' ')"
+    [ "$n" -gt 0 ] && echo "note: the template's example slice is still present in $n file(s) (marked kit:example)"
+    return 0
+}
+
+doctor() {
+    row() { if eval "$2" >/dev/null 2>&1; then echo "ok       $1"; else echo "MISSING  $1  →  $3"; fi; }
+    row "pinned toolchain" "cargo --version" "rustup toolchain install"
+    row "jq" "have jq" "brew install jq | apt-get install jq"
+    row "cargo-deny $DENY_VERSION" "have cargo-deny" "./gate.sh setup"
+    row "sqlx-cli $SQLX_CLI_VERSION" "have_sqlx" "./gate.sh setup"
+    row "docker (throwaway Postgres)" "docker info" "start Docker, or export GATE_DATABASE_URL=<disposable database>"
+    row "cargo-kani $KANI_VERSION" "cargo kani --version" "./gate.sh setup"
+    row "cargo-fuzz $FUZZ_VERSION" "have cargo-fuzz" "./gate.sh setup"
+    row "$NIGHTLY (fuzz)" "rustup toolchain list | grep -q '^$NIGHTLY'" "./gate.sh setup"
+    row "miri on $NIGHTLY (only for unsafe code)" "miri_ready" "./gate.sh setup"
+    echo "tools directory: $TOOLS/bin"
+}
+
+setup() {
+    # Everything goes into $TOOLS; nothing in ~/.cargo/bin is touched.
+    have cargo-deny || cargo install --locked --root "$TOOLS" "cargo-deny@$DENY_VERSION" || return 1
+    have_sqlx || cargo install --locked --root "$TOOLS" "sqlx-cli@$SQLX_CLI_VERSION" --no-default-features --features rustls,postgres || return 1
+    have cargo-fuzz || cargo install --locked --root "$TOOLS" "cargo-fuzz@$FUZZ_VERSION" || return 1
+    cargo kani --version >/dev/null 2>&1 || { cargo install --locked --root "$TOOLS" "kani-verifier@$KANI_VERSION" && cargo kani setup; } || return 1
+    rustup toolchain install "$NIGHTLY" --profile minimal --component miri --component rust-src || return 1
+    doctor
+}
+
+case "$MODE" in
+    doctor) doctor; exit 0 ;;
+    setup) setup; exit $? ;;
+    verified) verified; exit $? ;;
+    fingerprint) tree_hash; exit 0 ;;
+    relock) policy_hash >.gate-lock; echo "policy locked: $(cat .gate-lock)"; exit 0 ;;
+    baseline)
+        cargo metadata --format-version 1 --no-deps >"$TMP/meta.json" 2>/dev/null
+        lint_run
+        wc -l <"$TMP/problems.txt" | tr -d ' ' >.gate-baseline
+        echo "lint ratchet started at $(cat .gate-baseline) problem(s); it only moves down"
+        lint_histogram
+        exit 0
+        ;;
+    full | fast | ci) ;;
+    *) echo "usage: ./gate.sh [fast|ci|verified|fingerprint|doctor|setup|relock|baseline]"; exit 2 ;;
+esac
+
+have jq || { echo "gate.sh needs jq:  brew install jq  |  apt-get install jq"; exit 2; }
+# The kit's template is the source every project is copied from: building in it would
+# leave build output and query data inside the kit.
+if [ -f ../SKILL.md ] && [ -d ../references ] && [ "${GATE_IN_KIT:-}" != "1" ]; then
+    echo "This is the kit's template, not a project. Scaffold one with scripts/new-project.sh"
+    echo "and run the gate there. To check the kit itself: scripts/selftest.sh"
+    exit 2
+fi
+
+# One run at a time per checkout: a second one would replace the first one's database and
+# both would rewrite the same files.
+gate_process() { # process $1 is a gate run (read from /proc where there is no ps, as in slim containers)
+    local cmd
+    if [ -r "/proc/$1/cmdline" ]; then
+        cmd="$(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null)"
+    else
+        cmd="$(ps -p "$1" -o command= 2>/dev/null)"
+    fi
+    case "$cmd" in *gate.sh*) return 0 ;; esac
+    return 1
+}
+other="$(cat "$RUN_LOCK" 2>/dev/null)"
+case "$other" in '' | *[!0-9]*) other="" ;; esac
+if [ -n "$other" ] && kill -0 "$other" 2>/dev/null && gate_process "$other"; then
+    echo "A gate run is already in progress in this checkout (pid $other)."
+    echo "Wait for it to finish; do not start another. ./gate.sh verified shows the outcome."
+    exit 3
+fi
+echo "$$" >"$RUN_LOCK"
+
+step_policy
+step_arch
+[ "$STOP" -eq 0 ] && db_start
+[ "$STOP" -eq 0 ] && [ "$MODE" = "ci" ] && step_fmt
+[ "$STOP" -eq 0 ] && step_lint
+[ "$STOP" -eq 0 ] && step_test
+[ -z "$FAILED" ] && step_db
+if [ -z "$FAILED" ] && [ "$MODE" != "fast" ]; then
+    step_deny
+    step_kani
+    step_fuzz
+    step_miri
+    step_bench
+fi
+[ "$MODE" != "ci" ] && step_fmt
+
+report_escapes
+if [ -z "$FAILED" ]; then
+    if [ -n "$RATCHET" ]; then
+        VERDICT="GATE PASS (ratchet: $RATCHET lint problems left)${SUMMARY}"
+    else
+        VERDICT="GATE PASS${SUMMARY}"
+    fi
+    # Written last, after formatting: the fingerprint is of exactly what passed.
+    printf '%s %s %s\n%s\n' "$(tree_hash)" "$MODE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$VERDICT" >"$STAMP"
+    echo "$VERDICT  [${SECONDS}s]"
+    exit 0
+fi
+rm -f "$STAMP"
+if [ -n "$BLOCKED" ]; then
+    # Recorded so that `verified` (and the agent hooks) can tell "blocked on a tool" from
+    # "has not been run": the first needs the owner, the second needs the gate.
+    printf '%s blocked %s\n%s\n' "$(tree_hash)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$BLOCKED" >"$STAMP"
+    echo "GATE BLOCKED${SUMMARY}  [${SECONDS}s]"
+    echo "$BLOCKED."
+    echo "This is not a code problem: do not rewrite the query to avoid it, and never edit .sqlx/ by hand."
+    echo "The repository owner runs ./gate.sh setup once and starts Docker (or sets GATE_DATABASE_URL to a"
+    echo "disposable database). Fix anything else listed above, tell them exactly this, and stop."
+    exit 1
+fi
+echo "GATE FAIL${SUMMARY}  [${SECONDS}s]"
+echo "Fix what is listed above, then run ./gate.sh again."
+exit 1

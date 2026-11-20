@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO orders (id, symbol, quantity, filled) VALUES ($1, 'X', 1, 2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4af8533790bd84a7db9eaf62b4504a82a496e122421afbc9164f6e04ee100e95"
+}

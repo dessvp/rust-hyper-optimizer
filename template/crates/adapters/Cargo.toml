@@ -1,0 +1,35 @@
+[package]
+name = "adapters"
+description = "I/O edge: HTTP, persistence, telemetry. Converts raw input into domain types."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+domain.workspace = true
+
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
+parking_lot.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# kit:pg-begin
+sqlx.workspace = true
+# kit:pg-end
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid = { workspace = true, features = ["serde", "v7"] }

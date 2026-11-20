@@ -1,0 +1,5 @@
+# The kit holds sources only: no build output and no packaged copies of itself.
+.DS_Store
+*.skill
+*.zip
+/target/
