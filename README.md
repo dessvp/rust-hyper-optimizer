@@ -28,11 +28,11 @@ template/gate.sh setup
 **Then just ask.** With the hooks installed there is nothing to remember: a Rust request
 is routed to the skill, a new project is scaffolded from the template, an existing
 repository is adopted before it is changed, and a turn does not end while changed code is
-unverified.
+unverified. Ready-to-paste prompts for every kind of task are under [Prompts](#prompts).
 
-> Build `<what it should do>` in `<dir>`.
+> Build a Rust `<service / tool / library>` in `<dir>`: `<what it should do>`.
 
-> In `<repo>`: `<harden / refactor / optimise what>`.
+> In the Rust repository `<repo>`: `<harden / refactor / optimise what>`.
 
 Without the hooks (another agent, or a chat without tools), name the skill explicitly:
 "Use the skill in `<path to this folder>` (read `SKILL.md` first)…".
@@ -46,6 +46,528 @@ scripts/adopt.sh ~/code/existing-repo               # gate + lint ratchet, nothi
 ```
 
 Inside a project the only command that matters is `./gate.sh`. `GATE PASS` means done.
+
+## Prompts
+
+Copy a block, fill in the `<...>` parts, paste it. The wording is otherwise free: the hooks
+route the work and each project's `AGENTS.md` carries the rules. What saves turns is
+stating up front the facts the design is built on, and that is what the fields below are:
+the entities and their rules, the lifecycle, the limits on input, the hot path, the
+storage. A field you leave out is one Claude has to guess or ask about.
+
+Open the session in the right folder: where your projects live for a new project (never
+the kit folder), the project itself for everything else.
+
+If the hooks are not installed (`scripts/install-claude.sh --status` tells you), or the
+agent is not Claude Code, put this line first when you start or adopt a project. A
+project that already has `gate.sh` carries its own rules and does not need it:
+
+```text
+Use the skill in <path to the rust-hyper-optimizer folder>: read SKILL.md first.
+```
+
+[New project](#start-a-new-project) · [Add to a project](#add-to-a-project) ·
+[Fix](#fix-something) · [Harden and verify](#harden-and-verify) ·
+[Make it faster](#make-it-faster) · [Existing code](#bring-existing-code-under-the-gate) ·
+[Dependencies](#dependencies-and-upkeep) · [Questions](#ask-without-changing-anything) ·
+[The kit itself](#change-the-kit-itself)
+
+### Start a new project
+
+Every project starts from the same template, an HTTP service with or without Postgres;
+for the other kinds Claude reshapes it. Keep the word "Rust" in the request: outside a
+Rust repository it is what the hook looks for. Without it Claude is still refused at its
+first hand-written `Cargo.toml`, one wasted step later.
+
+**HTTP API with Postgres**
+
+```text
+Build a Rust HTTP API in ~/code/<name>: <what it does, in one sentence>.
+Entities and their rules: <each entity, its fields, what makes a value valid>.
+Lifecycle: <the states, and which events move between them>.
+Endpoints: <method and path of each operation>.
+Limits on input: <maximum sizes, lengths and counts>.
+Hot path: <the operation that must be fast>.
+Storage: Postgres.
+```
+
+**HTTP service without a database**
+
+```text
+Build a Rust HTTP service in ~/code/<name>: <what it does, in one sentence>.
+Entities and their rules: <each entity, its fields, what makes a value valid>.
+Endpoints: <method and path of each operation>.
+Limits on input: <maximum sizes, lengths and counts>.
+Hot path: <the operation that must be fast>.
+Storage: none; state lives in memory.
+```
+
+**Background worker or queue consumer**
+
+```text
+Build a Rust worker in ~/code/<name> that takes <what> from <where> and <does what>.
+Delivery: <at least once, made safe by an idempotency key / at most once>.
+On failure: <how often to retry, with what backoff, and where a poisoned item goes>.
+Limits: <maximum item size, how many at once, queue depth>.
+Hot path: <the per-item work>.
+Storage: <Postgres / none>.
+```
+
+**Command-line tool**
+
+```text
+Build a Rust command-line tool in ~/code/<name>: <what it does, in one sentence>.
+Commands and flags: <each one and what it does>.
+Input: <files or stdin, the format, the maximum size>.
+Output: <the format on stdout, what goes to stderr, the exit codes>.
+Hot path: <the part that must be fast, or none>.
+Storage: none.
+```
+
+**Library crate**
+
+```text
+Build a Rust library in ~/code/<name>: <what it provides, in one sentence>.
+Public API: <the types and functions a caller gets>.
+Invariants: <what must always hold>.
+Limits on input: <maximum sizes, lengths and counts>.
+Hot path: <the operation that must be fast>.
+Pure logic only: no I/O and no async runtime.
+```
+
+**gRPC service**
+
+```text
+Build a Rust gRPC service in ~/code/<name>: <what it does, in one sentence>.
+Services and methods: <request and response of each; which ones stream>.
+Entities and their rules: <each entity, its fields, what makes a value valid>.
+Limits on input: <maximum message size, stream length, deadline>.
+Hot path: <the method that must be fast>.
+Storage: <Postgres / none>.
+```
+
+**Low-latency engine or bot**
+
+```text
+Build a Rust <matching engine / market-data handler / trading bot> in ~/code/<name>:
+<what it does, in one sentence>.
+Messages in: <the source, the wire format, the maximum size, the peak rate>.
+Messages out: <the destination and the wire format>.
+State and its invariants: <what is held in memory and what must always hold>.
+Lifecycle: <the states of an order, session or position, and what moves between them>.
+Hot path: <the operation>, with a latency budget of <p99 target>.
+Threading: <single writer / one shard per core>.
+Persistence: <none / a journal / Postgres, off the hot path>.
+```
+
+**Port from another language**
+
+```text
+Port <component> at <path> from <language> to a new Rust project in ~/code/<name>.
+Keep the behaviour identical: first capture test cases from the original (inputs and its
+outputs), then make the Rust version pass them.
+Limits on input: <maximum sizes, lengths and counts>.
+Hot path: <the operation that must be fast>.
+Storage: <Postgres / none>.
+```
+
+Filled in, this is the level of detail that works. It is the kit's own evaluation task
+with the limits and the hot path added:
+
+```text
+Build a Rust HTTP API in ~/code/intents: a payment-intent API.
+Entities and their rules: an intent has an id (a UUID chosen by the client, which is also
+the idempotency key), an amount in minor units (1 to 100,000,000), a currency (exactly
+three upper-case ASCII letters) and a state.
+Lifecycle: requires_confirmation → processing → succeeded or failed. Cancel is allowed
+only from requires_confirmation and leads to canceled. succeeded, failed and canceled are
+terminal. Every other transition is rejected with a 409.
+Endpoints: POST /intents (repeating an id returns the existing intent),
+POST /intents/{id}/confirm, POST /intents/{id}/settle with an outcome of succeeded or
+failed, POST /intents/{id}/cancel, GET /intents/{id}. Every request carries an API key.
+Limits on input: bodies up to 4 KiB.
+Hot path: confirm.
+Storage: Postgres. A transition must be atomic under concurrent requests.
+```
+
+### Add to a project
+
+Open the session in the project.
+
+**A feature**
+
+```text
+Add <feature>.
+Rules it must keep: <what must always hold>.
+Limits on input: <maximum sizes, lengths and counts>.
+```
+
+**An endpoint**
+
+```text
+Add <METHOD /path>: <what it does>.
+Request: <the fields and what makes each valid>. Response: <the fields>.
+Errors: <which failure maps to which status code>.
+Authenticated: <yes / no>.
+```
+
+**An entity with a lifecycle**
+
+```text
+Add <entity>: <its fields and what makes each valid>.
+Lifecycle: <the states, the events, and which transitions are legal>.
+Reject every other transition.
+```
+
+**A database change**
+
+```text
+Add <a column / a table / an index> for <purpose>, with the migration and the queries
+that use it.
+Existing rows: <how they are filled, or that there are none>.
+Size to plan for: <rows in the largest table it touches>.
+```
+
+**A call to another service**
+
+```text
+Call <service> at <base URL> to <do what>.
+Timeout: <duration>. Retries: <which errors, how many times, what backoff>.
+If it stays down: <fail the request / degrade to what>.
+```
+
+**A background job**
+
+```text
+Add a job that <does what> <every interval / on which event>.
+Concurrency: <one at a time / up to N>. If a run fails or overruns: <what happens>.
+It must stop cleanly on shutdown.
+```
+
+**Authentication**
+
+```text
+Require <an API key / a bearer token> on <which routes>. Keys are stored <where>.
+A missing or wrong key is a 401 with the JSON error body.
+```
+
+**Rate limiting**
+
+```text
+Rate-limit <which routes> to <N per second> per <API key / client address>.
+Over the limit: 429 with a Retry-After header.
+```
+
+**A binary message format**
+
+```text
+Add a binary wire format for <which messages> between <sender> and <receiver>.
+Largest frame: <bytes>. The peer is <trusted / untrusted>.
+Versioning: <how old and new peers coexist>.
+```
+
+**Configuration and telemetry**
+
+```text
+Add a configuration option <name> (<type, allowed range, default>) that controls <what>.
+```
+
+```text
+Add a metric for <what>, labelled by <a small fixed set of values>.
+```
+
+### Fix something
+
+**A bug**
+
+```text
+Bug: <what happens> when <input or sequence of steps>. Expected: <what should happen>.
+Reproduce it in a failing test first, then fix the cause. Change nothing else.
+```
+
+**An error from production**
+
+```text
+This came from production: <paste the log line, error or panic message>.
+Find the cause, pin it with a test, fix it, and tell me whether other call sites have the
+same flaw.
+```
+
+**A flaky test**
+
+```text
+<test name> fails now and then. Find the race or the timing assumption behind it and fix
+the cause, not the test. Then run it 20 times.
+```
+
+**A red gate, locally or in CI**
+
+```text
+The gate is red. Make it pass without weakening it, and tell me what was wrong.
+```
+
+```text
+CI failed on <branch or pull request> with this output: <paste it>. Fix it.
+```
+
+### Harden and verify
+
+**Panic paths**
+
+```text
+Remove every panic path from <crate or module>: nothing that can unwrap, index or slice
+its way into a crash. Each one becomes a typed error or a type that makes the failure
+impossible. Keep the behaviour for valid input.
+```
+
+**Numbers**
+
+```text
+Eliminate `as` casts and unchecked arithmetic in <crate or module>. For each fix, say
+whether overflow is now an error, saturates or wraps, and why.
+```
+
+**Input limits**
+
+```text
+List every external input of <crate> (requests, files, environment, database rows,
+messages from peers) with the bound it has today. Then give each unbounded one a hard
+limit that is enforced before anything is allocated or looped over.
+```
+
+**Missing tests and proofs**
+
+```text
+Add the verification <module> owes under docs/rust-kit/verification.md: a property test
+for each invariant, a Kani proof for each transition function, a fuzz target for each
+parser of untrusted bytes, a database test for each query path. Report what was missing.
+```
+
+**An audit of what the gate cannot check**
+
+```text
+Audit <crate> against docs/rust-kit/async.md, sql.md and security.md. List every
+violation with its file and line, worst first. Change nothing yet.
+```
+
+```text
+Fix the findings of that audit, one category at a time, with the gate green after each.
+```
+
+**One hostile input**
+
+```text
+Treat <endpoint / parser / file format> as hostile input. Show what an attacker controls
+and what each value can reach, then fix whatever is unbounded, unvalidated or logged.
+```
+
+### Make it faster
+
+**One function**
+
+```text
+Make <function> faster without changing behaviour. Benchmark first, one change at a time,
+keep only what the benchmark wins, and report the numbers before and after.
+```
+
+**Where the time goes**
+
+```text
+Benchmark <operation> end to end and show where the time goes. Change nothing yet:
+propose the three changes most likely to pay, with the reason for each.
+```
+
+**A clean hot path**
+
+```text
+Remove allocations, clones, locks and dynamic dispatch from the hot path of <operation>.
+Benchmark before and after, and keep only what wins.
+```
+
+**A target to hit**
+
+```text
+<Operation> must sustain <N per second> with a p99 under <duration> on <hardware>.
+Build the benchmark that measures exactly that, report today's numbers, then close the
+gap one measured change at a time.
+```
+
+**Contention**
+
+```text
+<Structure> is shared between threads on the hot path. Measure the contention, then fix
+it (padding, sharding or single ownership) and show the benchmark before and after.
+```
+
+### Bring existing code under the gate
+
+Open the session in the repository with your work committed; adoption refuses a dirty
+tree. Use one prompt per session, in this order. The lint ratchet only lets the problem
+count fall, so every step can be merged by itself.
+
+**1. Adopt**
+
+```text
+Adopt this repository under the Rust gate. Commit the adoption and the first formatting
+pass as two separate commits. Change no behaviour.
+```
+
+**2. Pin today's behaviour**
+
+```text
+Add characterisation tests for the public entry points of <crate>: representative inputs
+and today's outputs. Record a benchmark baseline for <hot function>. Change no behaviour.
+```
+
+**3. Burn the list down, one category per session**
+
+```text
+Show the lint histogram, then clear the compile errors and the unused dependencies.
+```
+
+```text
+Remove the `unsafe` code in <crate>, or tell me what would have to be quarantined and why.
+```
+
+```text
+Remove every panic path from <crate>. Keep the behaviour for valid input.
+```
+
+```text
+Eliminate `as` casts and unchecked arithmetic in <crate>.
+```
+
+```text
+Replace the banned APIs in <crate>: unbounded channels, bare spawns, std locks and
+unchecked SQL.
+```
+
+```text
+Document the public API of <crate>, then clear the remaining lints. What is left on the
+ratchet?
+```
+
+**4. Give the rules types**
+
+```text
+Find the values in <module> that have a rule (non-empty, positive, bounded, one of a set)
+and give each a type at the boundary where it enters.
+```
+
+**5. Move code to the boundaries**
+
+```text
+Move the pure logic of <module> into a domain crate, one module at a time, with the tests
+green after each move.
+```
+
+**6. Optimise**, with the prompts under [Make it faster](#make-it-faster).
+
+**A small crate, in one go**
+
+```text
+This crate was written in a hurry and can panic in several places. Harden it so it is safe
+to run in production: no panics on bad input, typed errors, and nothing a reviewer would
+send back. Keep the behaviour for valid input.
+```
+
+### Dependencies and upkeep
+
+**A new dependency**
+
+```text
+We need <capability>. Take the crate from docs/rust-kit/stack.md. If nothing there fits,
+propose one with its licence, how well it is maintained and the features to enable, and
+wait for my answer.
+```
+
+**A routine update**
+
+```text
+Update the dependencies with cargo update, run the gate, and report which crates moved
+and anything that had to change in our code.
+```
+
+**An advisory or a yanked crate**
+
+```text
+The gate is red on the supply-chain step: <paste its lines>. Update the affected crates
+and rerun. If no fixed version exists, stop and give me the options.
+Leave deny.toml alone.
+```
+
+**A new major version**
+
+```text
+Move <crate> from <old version> to <new version>. Read its changelog first and list what
+breaks for us, then migrate and bring docs/rust-kit/stack.md in line.
+```
+
+**A new Rust toolchain.** The pin is policy, so you change it and Claude does the rest:
+
+```text
+I changed rust-toolchain.toml to <version> and ran ./gate.sh relock. Fix whatever the gate
+reports now.
+```
+
+### Ask without changing anything
+
+```text
+Is this repository verified?
+```
+
+```text
+What is left on the lint ratchet?
+```
+
+```text
+List every #[expect] in the workspace with its reason. Which could be removed now?
+```
+
+```text
+Which gate steps were skipped on this machine, and what would each have checked?
+```
+
+```text
+Explain the design locks of <module>: which invalid states can no longer be written, and
+which rules still rest on tests?
+```
+
+```text
+Summarise this branch for a release note: the behaviour that changed, the gate's summary
+line, and anything still unverified.
+```
+
+When Claude stops and says it cannot go on:
+
+```text
+The gate is blocked. What exactly do you need from me?
+```
+
+```text
+A hook denied that. What does it protect, and what would I have to do to allow it?
+```
+
+### Change the kit itself
+
+Open the session in the kit folder. With the hooks installed, its files cannot be edited
+from anywhere else.
+
+```text
+Bring the pins up to date: the latest stable Rust, cargo update in the template, newer
+versions in the stack catalog and of the gate's tools. Relock the template, run
+scripts/selftest.sh --full, and report what moved and what had to change.
+```
+
+```text
+Add <lint / ban / rule> to the template. Show which template code it flags, fix that,
+relock the template and run the self-test.
+```
+
+```text
+Add a pattern for <topic> to references/<page>.md, with a code sample the self-test
+compiles and a test that exercises it.
+```
 
 ## What is in the folder
 
@@ -184,6 +706,10 @@ Not run:
 - PGO, and the `profiling` profile.
 - gRPC: the `tonic` and `prost` pins compile, but there is no worked gRPC example.
 - Rate limiting is a documented pattern (`http.md`), not part of the template.
+- The prompt examples under [Prompts](#prompts): none has been run as written. Only the
+  payment-intent task has been through an agent end to end (the trial below), in
+  different words. The command-line, library, worker, gRPC and engine kinds all start
+  from the HTTP template, and none of them has been built and gated yet.
 
 ## One trial against the original spec
 

@@ -109,14 +109,19 @@ For the desktop app, set environment variables in the `env` block of
 
 ## How to ask
 
-You do not need special wording; the hooks route the work. What saves turns is giving the
-facts the design lock needs, up front:
+The wording is free, with one exception: outside a Rust repository, say "Rust" (or name
+cargo or a crate such as tokio). That word is what the prompt hook looks for; without it
+Claude is still refused at its first hand-written `Cargo.toml`, one wasted step later.
+What saves turns is giving the facts the design lock needs, up front. `README.md` has
+ready-to-paste prompts for every kind of project and task under "Prompts"; the two
+shapes are:
 
-> Build `<what>` in `~/code/<name>`. Entities and their rules: … Lifecycle: … Limits on
-> input: … Hot path: … Storage: Postgres / none.
+> Build a Rust `<service / tool / library>` in `~/code/<name>`: `<what it does>`.
+> Entities and their rules: … Lifecycle: … Limits on input: … Hot path: … Storage:
+> Postgres / none.
 
-> In `~/code/<repo>`: remove every panic path from `<module>` / make `<function>` faster
-> without changing behaviour / move `<logic>` behind a typed boundary.
+> In the Rust repository `~/code/<repo>`: remove every panic path from `<module>` / make
+> `<function>` faster without changing behaviour / move `<logic>` behind a typed boundary.
 
 Then read the report, not the code: the gate's summary line, the design locks, every
 `#[expect]` with its reason, every `SKIPPED` step. That is what "no re-review" rests on.
