@@ -1,0 +1,1096 @@
+//! `hydra ctx`: everything a model needs before it changes one item, in one answer and in as
+//! few tokens as carry it. Instead of opening files to find out where a thing is, what it
+//! touches and who depends on it, the model asks once and then reads exactly one window.
+//!
+//! ```text
+//! ctx Order::apply
+//! def crates/domain/src/order.rs:234-240 pub method Order::apply  pub fn apply(&mut self, event: OrderEvent) -> Result<(), TransitionError>
+//!   read offset=233 limit=7 · in impl Order 194-271 · crate domain [domain]
+//! uses (3): transition order.rs:153-180 fn · OrderEvent order.rs:104-109 enum · …
+//! used by (2 in 2 items): crates/adapters/src/mem.rs:61 in method MemRepo::apply · …
+//! tests that reach it (4): fills_accumulate_until_filled overfill_is_rejected…
+//!   run: cargo test -p domain -- fills_accumulate_until_filled overfill_is_rejected…
+//! ```
+//!
+//! A target is a name (`apply`), a qualified name (`Order::apply`), `~text`, a name in one
+//! file (`src/order.rs:apply`), or a place (`path:line`, as compiler output gives it): the
+//! innermost item at that line.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::time::Instant;
+
+use crate::error::{Error, Result};
+use crate::exact::{self, Exact};
+use crate::index::{File, Index, Item, Kind};
+use crate::query::{self, Options};
+
+/// Lines in each list at most: enough to act on, never a dump.
+const LIST: usize = 12;
+/// How far the search for tests goes.
+const TEST_DEPTH: usize = 4;
+
+pub(crate) fn run(
+    repo: &Path,
+    target: &str,
+    options: &Options,
+    started: Instant,
+) -> Result<String> {
+    let index = query::open(repo)?;
+    let found = resolve(&index, target, options);
+    let mut out = String::new();
+    match found.as_slice() {
+        [] => {
+            return Err(Error::usage(&format!(
+                "nothing matches {target}: try hydra find ~{target}, or give path:line"
+            )));
+        }
+        [(file_at, item_at)] => {
+            let crates = query::crates(repo);
+            let exact = exact::load(repo);
+            let view = View {
+                repo,
+                index: &index,
+                exact: exact.as_deref(),
+            };
+            describe(&mut out, &view, &crates, *file_at, *item_at);
+        }
+        many => {
+            // Ambiguous: list the candidates, so the next call is exact.
+            writeln!(
+                out,
+                "{} items match {target}; ask again with one of:",
+                many.len()
+            )
+            .ok();
+            for (file_at, item_at) in many.iter().take(LIST) {
+                if let (Some(file), Some(item)) = (
+                    index.files.get(*file_at),
+                    query::item_at_of(&index, *file_at, *item_at),
+                ) {
+                    writeln!(
+                        out,
+                        "  {}  ({}:{})",
+                        query::item_line(file, item),
+                        file.path,
+                        item.start
+                    )
+                    .ok();
+                }
+            }
+        }
+    }
+    query::footer(&mut out, &format!("ctx {target}"), &index, started);
+    Ok(out)
+}
+
+/// The items a target names. Tests are left out unless nothing else matches; `--path` and
+/// `--kind` narrow as everywhere else.
+pub(crate) fn resolve(index: &Index, target: &str, options: &Options) -> Vec<(usize, usize)> {
+    if let Some((path, line)) = place(target) {
+        return index
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.path == path)
+            .filter_map(|(file_at, file)| innermost(file, line).map(|item_at| (file_at, item_at)))
+            .collect();
+    }
+    // `path.rs:name`: a name inside one file (names repeat across modules).
+    let (in_file, target) = match target.split_once(".rs:") {
+        Some((path, name)) if name.parse::<u32>().is_err() => (Some(format!("{path}.rs")), name),
+        Some(_) | None => (None, target),
+    };
+    let keep = |item: &Item, file: &File| {
+        in_file.as_deref().is_none_or(|path| file.path == path)
+            && query::matches(item, target)
+            && options.kind.is_none_or(|kind| kind == item.kind)
+            && options
+                .path
+                .as_deref()
+                .is_none_or(|p| file.path.starts_with(p.trim_start_matches("./")))
+    };
+    let all: Vec<(usize, usize)> = index
+        .files
+        .iter()
+        .enumerate()
+        .flat_map(|(file_at, file)| {
+            file.items
+                .iter()
+                .enumerate()
+                .filter(move |(_, item)| keep(item, file))
+                .map(move |(item_at, _)| (file_at, item_at))
+        })
+        .collect();
+    let code: Vec<(usize, usize)> = all
+        .iter()
+        .copied()
+        .filter(|(f, i)| {
+            query::item_at_of(index, *f, *i)
+                .is_some_and(|item| !item.test && item.kind != Kind::Impl)
+        })
+        .collect();
+    if code.is_empty() { all } else { code }
+}
+
+/// `path:line` or `path:line:column`.
+fn place(target: &str) -> Option<(&str, u32)> {
+    let mut parts = target.split(':');
+    let path = parts.next()?;
+    let line = parts.next()?.parse().ok()?;
+    Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
+        .then_some((path, line))
+}
+
+pub(crate) fn innermost(file: &File, line: u32) -> Option<usize> {
+    file.items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.kind != Kind::Variant && item.start <= line && line <= item.end)
+        .min_by_key(|(_, item)| item.end.saturating_sub(item.start))
+        .map(|(at, _)| at)
+}
+
+/// What answers a question about an item: the code index, and the exact index when there is
+/// one.
+struct View<'a> {
+    repo: &'a Path,
+    index: &'a Index,
+    exact: Option<&'a Exact>,
+}
+
+fn describe(
+    out: &mut String,
+    view: &View<'_>,
+    crates: &[query::Crate],
+    file_at: usize,
+    item_at: usize,
+) {
+    let index = view.index;
+    let (Some(file), Some(item)) = (
+        index.files.get(file_at),
+        query::item_at_of(index, file_at, item_at),
+    ) else {
+        return;
+    };
+    writeln!(out, "def {}", query::item_line(file, item)).ok();
+    let around = file
+        .items
+        .iter()
+        // The smallest item that holds this one, of any kind: a nested fn is "in" the
+        // method around it, not in the impl around both.
+        .filter(|outer| {
+            outer.kind != Kind::Variant
+                && outer.start <= item.start
+                && item.end <= outer.end
+                && !std::ptr::eq(*outer, item)
+        })
+        .min_by_key(|outer| outer.end.saturating_sub(outer.start))
+        .map_or_else(String::new, |outer| {
+            let label = if outer.kind == Kind::Impl && !outer.owner.is_empty() {
+                format!("impl {} for {}", outer.owner, outer.name)
+            } else {
+                format!("{} {}", outer.kind.name(), outer.qualified())
+            };
+            format!(" · in {label} {}-{}", outer.start, outer.end)
+        });
+    let owner = query::owner_of(crates, &file.path);
+    let krate = owner.map_or_else(String::new, |c| {
+        format!(" · crate {} [{}]", c.name, c.role.name())
+    });
+    writeln!(
+        out,
+        "  {}{around}{krate} · file {} lines",
+        item.window(),
+        file.lines
+    )
+    .ok();
+    // Exact when rust-analyzer resolved this file as it is now and knows the item's symbol.
+    if let Some(exact) = view.exact
+        && exact.fresh(view.repo, &file.path)
+        && let Some(symbol) = symbol_of(exact, file, item)
+    {
+        let graph = Graph::new(view, exact);
+        graph.uses(out, file, item);
+        graph.used_by(out, symbol, item);
+        graph.tests(out, crates, symbol);
+        return;
+    }
+    let why = match view.exact {
+        None => "no exact index: hydra exact",
+        Some(exact) if !exact.fresh(view.repo, &file.path) => "file changed since hydra exact",
+        Some(_) => "rust-analyzer has no symbol for it",
+    };
+    writeln!(out, "resolved by name ({why})").ok();
+    uses(out, index, file, item);
+    used_by(out, index, item);
+    tests(out, index, crates, file_at, item_at);
+}
+
+/// The symbol rust-analyzer defines at the item's name: the definition occurrence on the
+/// item's first lines whose last descriptor is the item's name.
+fn symbol_of(exact: &Exact, file: &File, item: &Item) -> Option<u32> {
+    let seen = exact.file(&file.path)?;
+    seen.occurrences
+        .iter()
+        .filter(|o| {
+            o.definition
+                && o.line >= item.start
+                && o.line <= item.start.saturating_add(3).min(item.end)
+        })
+        .find(|o| exact::names(exact.symbol(o.symbol), &item.name))
+        .map(|o| o.symbol)
+}
+
+/// The exact graph: who uses a symbol, what an item uses, which tests reach it, with the
+/// code index giving each place its item.
+struct Graph<'a> {
+    view: &'a View<'a>,
+    exact: &'a Exact,
+    /// Each code-index file by path.
+    files: std::collections::HashMap<&'a str, usize>,
+    /// Paths whose exact occurrences no longer match the file.
+    stale: BTreeSet<&'a str>,
+    /// Paths rust-analyzer did not see (outside its workspace, such as a separate fuzz crate).
+    unseen: usize,
+}
+
+impl<'a> Graph<'a> {
+    fn new(view: &'a View<'a>, exact: &'a Exact) -> Self {
+        let files = view
+            .index
+            .files
+            .iter()
+            .enumerate()
+            .map(|(at, file)| (file.path.as_str(), at))
+            .collect();
+        let stale: BTreeSet<&str> = view
+            .index
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .filter(|path| exact.file(path).is_some() && !exact.fresh(view.repo, path))
+            .collect();
+        let unseen = view
+            .index
+            .files
+            .iter()
+            .filter(|file| exact.file(&file.path).is_none())
+            .count();
+        Self {
+            view,
+            exact,
+            files,
+            stale,
+            unseen,
+        }
+    }
+
+    /// The items holding a non-defining occurrence of `symbol` in fresh files, and the count
+    /// of occurrences outside any item (imports).
+    fn holders(&self, symbol: u32) -> (BTreeSet<(usize, usize)>, usize) {
+        let mut holders = BTreeSet::new();
+        let mut imports = 0_usize;
+        for seen in &self.exact.files {
+            if self.stale.contains(seen.path.as_str()) {
+                continue;
+            }
+            let Some(&file_at) = self.files.get(seen.path.as_str()) else {
+                continue;
+            };
+            let Some(file) = self.view.index.files.get(file_at) else {
+                continue;
+            };
+            for occurrence in seen
+                .occurrences
+                .iter()
+                .filter(|o| o.symbol == symbol && !o.definition)
+            {
+                match innermost(file, occurrence.line) {
+                    Some(item_at) => {
+                        holders.insert((file_at, item_at));
+                    }
+                    None => imports = imports.saturating_add(1),
+                }
+            }
+        }
+        (holders, imports)
+    }
+
+    fn item(&self, (file_at, item_at): (usize, usize)) -> Option<(&'a File, &'a Item)> {
+        let file = self.view.index.files.get(file_at)?;
+        Some((file, file.items.get(item_at)?))
+    }
+
+    /// The symbol defined by an item, when its file is fresh.
+    fn symbol_at(&self, at: (usize, usize)) -> Option<u32> {
+        let (file, item) = self.item(at)?;
+        if self.stale.contains(file.path.as_str()) {
+            return None;
+        }
+        symbol_of(self.exact, file, item)
+    }
+
+    fn uses(&self, out: &mut String, file: &File, item: &Item) {
+        let Some(seen) = self.exact.file(&file.path) else {
+            return;
+        };
+        // Where each symbol is defined, in a workspace file the code index knows.
+        let mut defined: std::collections::HashMap<u32, (usize, u32)> =
+            std::collections::HashMap::new();
+        for other in &self.exact.files {
+            let Some(&file_at) = self.files.get(other.path.as_str()) else {
+                continue;
+            };
+            for occurrence in other.occurrences.iter().filter(|o| o.definition) {
+                defined
+                    .entry(occurrence.symbol)
+                    .or_insert((file_at, occurrence.line));
+            }
+        }
+        let mut seen_symbols = BTreeSet::new();
+        let mut seen_items: BTreeSet<(usize, u32)> = BTreeSet::new();
+        let mut lines: Vec<String> = Vec::new();
+        let mut total = 0_usize;
+        for occurrence in &seen.occurrences {
+            if occurrence.definition
+                || occurrence.line < item.start
+                || occurrence.line > item.end
+                || !seen_symbols.insert(occurrence.symbol)
+            {
+                continue;
+            }
+            let Some(&(def_file_at, def_line)) = defined.get(&occurrence.symbol) else {
+                continue; // std or a dependency
+            };
+            let Some(def_file) = self.view.index.files.get(def_file_at) else {
+                continue;
+            };
+            let Some(def) = innermost(def_file, def_line).and_then(|at| def_file.items.get(at))
+            else {
+                continue;
+            };
+            if (std::ptr::eq(def_file, file) && def.start == item.start)
+                || !seen_items.insert((def_file_at, def.start))
+            {
+                continue;
+            }
+            total = total.saturating_add(1);
+            if lines.len() < LIST {
+                let short = short_path(&def_file.path, &file.path);
+                lines.push(format!(
+                    "{} {short}:{}-{} {}",
+                    def.qualified(),
+                    def.start,
+                    def.end,
+                    def.kind.name()
+                ));
+            }
+        }
+        if total > 0 {
+            let more = if total > lines.len() {
+                format!(" · {} more", total.saturating_sub(lines.len()))
+            } else {
+                String::new()
+            };
+            writeln!(out, "uses (exact, {total}): {}{more}", lines.join(" · ")).ok();
+        }
+    }
+
+    fn used_by(&self, out: &mut String, symbol: u32, item: &Item) {
+        let (holders, imports) = self.holders(symbol);
+        let mut code: Vec<String> = Vec::new();
+        let mut in_tests: Vec<String> = Vec::new();
+        for at in &holders {
+            let Some((file, holder)) = self.item(*at) else {
+                continue;
+            };
+            if holder.start == item.start && holder.name == item.name {
+                continue;
+            }
+            let line = format!(
+                "{}:{}-{} {} {}",
+                file.path,
+                holder.start,
+                holder.end,
+                holder.kind.name(),
+                holder.qualified()
+            );
+            if holder.test {
+                in_tests.push(format!("{line} [{}]", test_label(&file.path)));
+            } else {
+                code.push(line);
+            }
+        }
+        let mut stale = String::new();
+        if !self.stale.is_empty() {
+            write!(
+                stale,
+                ", {} changed files not counted: hydra exact",
+                self.stale.len()
+            )
+            .ok();
+        }
+        if self.unseen > 0 {
+            write!(
+                stale,
+                ", {} files outside rust-analyzer's workspace",
+                self.unseen
+            )
+            .ok();
+        }
+        let imports_note = if imports == 0 {
+            String::new()
+        } else {
+            format!(", {imports} imports")
+        };
+        let count = code.len().saturating_add(in_tests.len());
+        if count == 0 {
+            writeln!(
+                out,
+                "used by (exact): nothing in the workspace{imports_note}{stale}"
+            )
+            .ok();
+            return;
+        }
+        let tests_note = if in_tests.is_empty() {
+            String::new()
+        } else {
+            format!(", {} in tests", in_tests.len())
+        };
+        writeln!(
+            out,
+            "used by (exact, {count} items{tests_note}{imports_note}{stale}):"
+        )
+        .ok();
+        for line in code.iter().chain(in_tests.iter()).take(LIST) {
+            writeln!(out, "  {line}").ok();
+        }
+        if count > LIST {
+            writeln!(out, "  · {} more", count.saturating_sub(LIST)).ok();
+        }
+    }
+
+    /// Tests reached through exact uses of uses, and the command that runs them.
+    fn tests(&self, out: &mut String, crates: &[query::Crate], symbol: u32) {
+        let found = self.reach_tests(symbol);
+        report_tests(
+            out,
+            &found
+                .iter()
+                .filter_map(|at| self.item(*at))
+                .collect::<Vec<_>>(),
+            crates,
+            "exact",
+        );
+    }
+
+    /// The test entry points that reach `symbol` through exact uses of uses.
+    fn reach_tests(&self, symbol: u32) -> BTreeSet<(usize, usize)> {
+        let mut seen_symbols: BTreeSet<u32> = BTreeSet::from([symbol]);
+        let mut frontier: Vec<u32> = vec![symbol];
+        let mut found: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for _ in 0..TEST_DEPTH {
+            let mut next = Vec::new();
+            for current in &frontier {
+                let (holders, _) = self.holders(*current);
+                for at in holders {
+                    let Some((_, holder)) = self.item(at) else {
+                        continue;
+                    };
+                    if holder.test_fn {
+                        found.insert(at);
+                    } else if !holder.test
+                        && let Some(up) = self.symbol_at(at)
+                        && seen_symbols.insert(up)
+                    {
+                        next.push(up);
+                    }
+                    // `parse` resolves to the standard library, not to `from_str`: the trait
+                    // entry is followed by its call-site name.
+                    if !holder.test {
+                        for caller in query::trait_callers(self.view.index, at) {
+                            match self.item(caller) {
+                                Some((_, c)) if c.test_fn => {
+                                    found.insert(caller);
+                                }
+                                Some(_) => {
+                                    if let Some(up) = self.symbol_at(caller)
+                                        && seen_symbols.insert(up)
+                                    {
+                                        next.push(up);
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        found
+    }
+}
+
+/// How an answer was resolved.
+pub(crate) const EXACT: &str = "exact";
+pub(crate) const BY_NAME: &str = "by name";
+
+/// What kind of non-production code a path holds.
+fn test_label(path: &str) -> &'static str {
+    if path.split('/').any(|part| part == "benches") {
+        "bench"
+    } else if path.split('/').any(|part| part == "examples") {
+        "example"
+    } else {
+        "test"
+    }
+}
+
+/// Who uses an item and which tests reach it, and how that was resolved.
+#[derive(Default)]
+pub(crate) struct Neighbours {
+    pub(crate) callers: BTreeSet<(usize, usize)>,
+    pub(crate) tests: BTreeSet<(usize, usize)>,
+    pub(crate) how: &'static str,
+}
+
+/// The items that use the item at `at`, and the tests that reach it: exact when its file is
+/// fresh in the exact index and rust-analyzer knows its symbol, otherwise by name.
+pub(crate) fn neighbours(
+    repo: &Path,
+    index: &Index,
+    exact: Option<&Exact>,
+    at: (usize, usize),
+) -> Neighbours {
+    let view = View { repo, index, exact };
+    let Some((file, item)) = index
+        .files
+        .get(at.0)
+        .and_then(|file| Some((file, file.items.get(at.1)?)))
+    else {
+        return Neighbours {
+            how: BY_NAME,
+            ..Neighbours::default()
+        };
+    };
+    if let Some(exact) = exact
+        && exact.fresh(repo, &file.path)
+        && let Some(symbol) = symbol_of(exact, file, item)
+    {
+        let graph = Graph::new(&view, exact);
+        let (mut callers, _) = graph.holders(symbol);
+        callers.remove(&at);
+        return Neighbours {
+            callers,
+            tests: graph.reach_tests(symbol),
+            how: EXACT,
+        };
+    }
+    let levels = query::reach(index, vec![at], TEST_DEPTH);
+    let callers = levels
+        .first()
+        .map_or_else(BTreeSet::new, |level| level.iter().copied().collect());
+    let tests = levels
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|(f, i)| query::item_at_of(index, *f, *i).is_some_and(|t| t.test_fn))
+        .collect();
+    Neighbours {
+        callers,
+        tests,
+        how: BY_NAME,
+    }
+}
+
+pub(crate) fn report_tests(
+    out: &mut String,
+    tests: &[(&File, &Item)],
+    crates: &[query::Crate],
+    how: &str,
+) {
+    let mut by_crate: std::collections::BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
+        std::collections::BTreeMap::new();
+    for (file, item) in tests {
+        let owner = query::owner_of(crates, &file.path);
+        let krate = owner.map_or_else(String::new, |c| c.name.clone());
+        let dir = owner.map_or("", |c| c.dir.as_str());
+        let entry = by_crate.entry(krate).or_default();
+        entry.0.insert(item.name.clone());
+        entry.1.insert(selector(&file.path, dir));
+    }
+    let count: usize = by_crate.values().map(|(names, _)| names.len()).sum();
+    if count == 0 {
+        writeln!(
+            out,
+            "tests that reach it ({how}): none within {TEST_DEPTH} steps — it owes one"
+        )
+        .ok();
+        return;
+    }
+    writeln!(out, "tests that reach it ({how}, {count}):").ok();
+    for (krate, (names, selectors)) in &by_crate {
+        let package = if krate.is_empty() {
+            String::new()
+        } else {
+            format!(" -p {krate}")
+        };
+        if names.len() <= LIST {
+            let filters: Vec<&str> = names.iter().map(String::as_str).collect();
+            writeln!(out, "  run: cargo test{package} -- {}", filters.join(" ")).ok();
+            continue;
+        }
+        let all = selectors.iter().any(String::is_empty);
+        let filters: Vec<&str> = selectors
+            .iter()
+            .filter(|s| !s.is_empty())
+            .filter(|s| {
+                !selectors.iter().any(|other| {
+                    !other.is_empty() && *other != **s && s.starts_with(other.as_str())
+                })
+            })
+            .map(String::as_str)
+            .collect();
+        if all || filters.len() > LIST / 2 {
+            writeln!(
+                out,
+                "  run: cargo test{package}   (they span most of the crate)"
+            )
+            .ok();
+        } else {
+            writeln!(out, "  run: cargo test{package} -- {}", filters.join(" ")).ok();
+        }
+    }
+}
+
+/// The workspace items this item names, each where it is defined.
+fn uses(out: &mut String, index: &Index, file: &File, item: &Item) {
+    let mut named: BTreeSet<u32> = file
+        .refs
+        .iter()
+        .filter(|r| r.line >= item.start && r.line <= item.end)
+        .map(|r| r.name)
+        .collect();
+    // Inside a method, `self.other()` names the method's own type without spelling it.
+    if let Some(own) = (item.kind == Kind::Method && !item.owner.is_empty())
+        .then(|| index.id(&item.owner))
+        .flatten()
+    {
+        named.insert(own);
+    }
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut total = 0_usize;
+    for reference in file.refs.iter() {
+        if reference.line < item.start || reference.line > item.end || !seen.insert(reference.name)
+        {
+            continue;
+        }
+        // The items that define the name, from the index's own table (built once).
+        let candidates: Vec<(&File, &Item)> = index
+            .definitions(reference.name)
+            .filter_map(|(f, i)| Some((index.files.get(f)?, index.files.get(f)?.items.get(i)?)))
+            .filter(|(def_file, def)| !(std::ptr::eq(*def_file, file) && def.start == item.start))
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        // One definition: that one. Several: the one whose owner this item also names; if
+        // none or several qualify, the name is ambiguous and printed as such, never guessed.
+        let owned: Vec<&(&File, &Item)> = candidates
+            .iter()
+            .filter(|(_, d)| {
+                !d.owner.is_empty() && index.id(&d.owner).is_some_and(|o| named.contains(&o))
+            })
+            .collect();
+        // One candidate is the answer only when nothing else could be meant: a method is a
+        // guess unless its type is named here (`v.len()` on a `Vec` is not `Buffer::len`).
+        let sure = |(_, d): &(&File, &Item)| {
+            d.kind != Kind::Method
+                || index
+                    .id(&d.owner)
+                    .is_some_and(|owner| named.contains(&owner))
+        };
+        // Several definitions and no owner to tell them apart: the one in this file, else the
+        // one in this crate's directory, is what a name written here means.
+        let top = |path: &str| path.split("/src/").next().unwrap_or("").to_owned();
+        let local: Vec<&(&File, &Item)> = candidates
+            .iter()
+            .filter(|(f, d)| sure(&(f, d)) && f.path == file.path)
+            .collect();
+        let near: Vec<&(&File, &Item)> = candidates
+            .iter()
+            .filter(|(f, d)| sure(&(f, d)) && top(&f.path) == top(&file.path))
+            .collect();
+        let chosen: Option<(&File, &Item)> = match (candidates.as_slice(), owned.as_slice()) {
+            (_, [only]) => Some(**only),
+            ([only], _) if sure(only) => Some(*only),
+            ([_], _) => continue,
+            _ => match (local.as_slice(), near.as_slice()) {
+                ([only], _) | (_, [only]) => Some(**only),
+                _ => None,
+            },
+        };
+        let Some((def_file, def)) = chosen else {
+            let Some((_, first)) = candidates.first() else {
+                continue;
+            };
+            if crate::index::PRELUDE.contains(&first.name.as_str()) {
+                continue;
+            }
+            total = total.saturating_add(1);
+            if lines.len() < LIST {
+                lines.push(format!("{} ×{} (ambiguous)", first.name, candidates.len()));
+            }
+            continue;
+        };
+        // A name every crate uses says nothing; a variant counts only when its enum is named
+        // in the same item (a bare `None` is not `SearchResult::None`).
+        if crate::index::PRELUDE.contains(&def.name.as_str())
+            || (def.kind == Kind::Variant
+                && !index
+                    .id(&def.owner)
+                    .is_some_and(|owner| named.contains(&owner)))
+        {
+            continue;
+        }
+        total = total.saturating_add(1);
+        if lines.len() < LIST {
+            let short = short_path(&def_file.path, &file.path);
+            lines.push(format!(
+                "{} {short}:{}-{} {}",
+                def.qualified(),
+                def.start,
+                def.end,
+                def.kind.name()
+            ));
+        }
+    }
+    if total > 0 {
+        let more = if total > lines.len() {
+            format!(" · {} more", total.saturating_sub(lines.len()))
+        } else {
+            String::new()
+        };
+        writeln!(out, "uses ({total}): {}{more}", lines.join(" · ")).ok();
+    }
+}
+
+/// Where the item's name is used, outside the item itself: code before tests, because the
+/// callers a change can break come first. A `use` line names the item without using it; it is
+/// counted, not listed.
+fn used_by(out: &mut String, index: &Index, item: &Item) {
+    let Some(id) = index.id(&item.name) else {
+        writeln!(out, "used by: nothing in the workspace").ok();
+        return;
+    };
+    // For a method, a use is certain when the item it sits in also names the method's type;
+    // otherwise it may be another type's method of the same name.
+    let owner = query::owner_to_name(index, item);
+    let mut code: Vec<String> = Vec::new();
+    let mut in_tests: Vec<String> = Vec::new();
+    let mut maybe = 0_usize;
+    let mut total = 0_usize;
+    let mut imports = 0_usize;
+    let mut holders: BTreeSet<(String, u32)> = BTreeSet::new();
+    let postings = index.postings();
+    // The items that name the owner: one slice, read once, instead of a scan per use.
+    let with_owner: Option<std::collections::HashSet<(usize, usize)>> =
+        owner.map(|owner| query::naming_owner(index, &item.owner, owner));
+    for [file_at, holder_at, line] in postings.of(id) {
+        let Some(file) = usize::try_from(file_at)
+            .ok()
+            .and_then(|at| index.files.get(at))
+        else {
+            continue;
+        };
+        let holder = (holder_at != crate::index::NO_HOLDER)
+            .then(|| file.items.get(usize::try_from(holder_at).ok()?))
+            .flatten();
+        {
+            let reference_line = line;
+            if holder.is_some_and(|h| h.start == item.start && h.name == item.name) {
+                continue;
+            }
+            total = total.saturating_add(1);
+            let Some(holder) = holder else {
+                imports = imports.saturating_add(1);
+                continue;
+            };
+            let at = (
+                usize::try_from(file_at).unwrap_or(usize::MAX),
+                usize::try_from(holder_at).unwrap_or(usize::MAX),
+            );
+            if with_owner.as_ref().is_some_and(|set| !set.contains(&at)) {
+                maybe = maybe.saturating_add(1);
+                continue;
+            }
+            if holders.insert((file.path.clone(), holder.start)) {
+                let line = format!(
+                    "{}:{} in {} {}",
+                    file.path,
+                    reference_line,
+                    holder.kind.name(),
+                    holder.qualified()
+                );
+                if holder.test {
+                    in_tests.push(format!("{line} [{}]", test_label(&file.path)));
+                } else {
+                    code.push(line);
+                }
+            }
+        }
+    }
+    let maybe_note = if maybe == 0 {
+        String::new()
+    } else {
+        format!(", {maybe} more by name only (no mention of {})", item.owner)
+    };
+    if holders.is_empty() {
+        writeln!(out, "used by: nothing certain in the workspace{maybe_note}").ok();
+        return;
+    }
+    let tests_note = if in_tests.is_empty() {
+        String::new()
+    } else {
+        format!(", {} in tests", in_tests.len())
+    };
+    let imports_note = if imports == 0 {
+        String::new()
+    } else {
+        format!(", {imports} imports")
+    };
+    writeln!(
+        out,
+        "used by ({} items{tests_note}{imports_note}{maybe_note}):",
+        holders.len()
+    )
+    .ok();
+    let shown = holders.len().min(LIST);
+    for line in code.iter().chain(in_tests.iter()).take(LIST) {
+        writeln!(out, "  {line}").ok();
+    }
+    if holders.len() > shown {
+        writeln!(
+            out,
+            "  · {} more: hydra refs {}",
+            holders.len().saturating_sub(shown),
+            item.qualified()
+        )
+        .ok();
+    }
+}
+
+/// The tests that reach the item through uses of uses, and the command that runs exactly
+/// them.
+fn tests(out: &mut String, index: &Index, crates: &[query::Crate], file_at: usize, item_at: usize) {
+    let levels = query::reach(index, vec![(file_at, item_at)], TEST_DEPTH);
+    let found: Vec<(&File, &Item)> = levels
+        .iter()
+        .flatten()
+        .filter_map(|(f, i)| Some((index.files.get(*f)?, query::item_at_of(index, *f, *i)?)))
+        .filter(|(_, item)| item.test_fn)
+        .collect();
+    report_tests(out, &found, crates, "by name");
+}
+
+/// What selects a file's tests in `cargo test -- <filter>`: its module path inside the crate
+/// (`algorithms::myers::`), or `--test <name>` for an integration test file.
+fn selector(path: &str, crate_dir: &str) -> String {
+    let inside = path
+        .strip_prefix(crate_dir)
+        .unwrap_or(path)
+        .trim_start_matches('/');
+    if let Some(test) = inside.strip_prefix("tests/") {
+        let name = test
+            .split('/')
+            .next()
+            .unwrap_or(test)
+            .trim_end_matches(".rs");
+        return format!("--test {name}");
+    }
+    let module = inside
+        .trim_start_matches("src/")
+        .trim_end_matches(".rs")
+        .trim_end_matches("/mod")
+        .replace('/', "::");
+    if matches!(module.as_str(), "lib" | "main") {
+        String::new()
+    } else {
+        format!("{module}::")
+    }
+}
+
+/// A definition's path, shortened to its file name when it is in the same file.
+fn short_path<'a>(path: &'a str, from: &str) -> &'a str {
+    if path == from {
+        path.rsplit('/').next().unwrap_or(path)
+    } else {
+        path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Options, run};
+    use std::time::Instant;
+
+    fn repo(name: &str) -> std::path::PathBuf {
+        let dir = crate::testutil::temp_dir(name);
+        let write = |file: &str, text: &str| {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"core\"\n[package.metadata.kit]\nrole = \"domain\"\n",
+        );
+        write(
+            "crates/core/src/lib.rs",
+            "pub struct Book;\n\nimpl Book {\n    pub fn price(&self, n: u8) -> u8 {\n        double(n)\n    }\n}\n\nfn double(n: u8) -> u8 {\n    n.saturating_mul(2)\n}\n\npub fn quote(b: &Book) -> u8 {\n    b.price(1)\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn quotes() {\n        assert_eq!(super::quote(&super::Book), 2);\n    }\n}\n",
+        );
+        dir
+    }
+
+    fn options() -> Options {
+        Options {
+            path: None,
+            kind: None,
+            budget: 60,
+            depth: 3,
+        }
+    }
+
+    #[test]
+    fn one_answer_holds_the_window_the_uses_the_users_and_the_tests() {
+        let repo = repo("ctx-one");
+        let text = run(&repo, "Book::price", &options(), Instant::now()).unwrap();
+        assert!(
+            text.starts_with("def crates/core/src/lib.rs:4-6 pub method Book::price"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  read offset=4 limit=3 · in impl Book 3-7 · crate core [domain] · file 23 lines\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("uses (1): double lib.rs:9-11 fn\n"), "{text}");
+        assert!(
+            text.contains("used by (1 items):\n  crates/core/src/lib.rs:14 in fn quote\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  run: cargo test -p core -- quotes\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn many_tests_are_selected_by_module() {
+        assert_eq!(
+            super::selector("crates/x/src/algorithms/myers.rs", "crates/x"),
+            "algorithms::myers::"
+        );
+        assert_eq!(super::selector("src/text/mod.rs", ""), "text::");
+        assert_eq!(super::selector("tests/udiff.rs", ""), "--test udiff");
+        assert_eq!(super::selector("src/lib.rs", ""), "");
+    }
+
+    #[test]
+    fn tests_reach_through_parse_and_windows_start_at_the_docs() {
+        let dir = crate::testutil::temp_dir("ctx-fromstr");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "pub struct Level(u8);\n\nimpl std::str::FromStr for Level {\n    type Err = ();\n    fn from_str(s: &str) -> Result<Self, ()> {\n        numeric(s).map(Level)\n    }\n}\n\n/// Parses a number.\n/// Two doc lines.\n#[inline]\nfn numeric(s: &str) -> Result<u8, ()> {\n    fn digit(s: &str) -> Result<u8, ()> {\n        s.parse().map_err(|_| ())\n    }\n    digit(s)\n}\n\npub fn count(v: &[u8]) -> usize {\n    v.len()\n}\n\npub struct Buffer;\n\nimpl Buffer {\n    pub fn len(&self) -> usize {\n        0\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn parses() {\n        let level: super::Level = \"3\".parse().unwrap();\n        assert_eq!(level.0, 3);\n    }\n}\n",
+        )
+        .unwrap();
+        let text = run(&dir, "numeric", &options(), Instant::now()).unwrap();
+        // Docs and attribute included, closing brace included: lines 10 to 18.
+        assert!(text.contains("  read offset=10 limit=9 · "), "{text}");
+        // `"3".parse()` with `Level` named reaches `from_str`, and so `numeric`.
+        assert!(
+            text.contains("tests that reach it (by name, 1):\n  run: cargo test -- parses"),
+            "{text}"
+        );
+        // A nested fn is in the fn around it.
+        let nested = run(&dir, "src/lib.rs:digit", &options(), Instant::now()).unwrap();
+        assert!(nested.contains("· in fn numeric 13-18 ·"), "{nested}");
+        // `v.len()` on a slice is not `Buffer::len`.
+        let count = run(&dir, "count", &options(), Instant::now()).unwrap();
+        assert!(!count.contains("Buffer::len"), "{count}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_name_in_one_file_is_a_target() {
+        let repo = repo("ctx-in-file");
+        std::fs::write(
+            repo.join("crates/core/src/other.rs"),
+            "pub fn double(n: u8) -> u8 {\n    n\n}\n",
+        )
+        .unwrap();
+        let both = run(&repo, "double", &options(), Instant::now()).unwrap();
+        assert!(both.contains("2 items match double"), "{both}");
+        let one = run(
+            &repo,
+            "crates/core/src/other.rs:double",
+            &options(),
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(
+            one.starts_with("def crates/core/src/other.rs:1-3 pub fn double"),
+            "{one}"
+        );
+    }
+
+    #[test]
+    fn a_place_from_compiler_output_is_a_target() {
+        let repo = repo("ctx-place");
+        let text = run(
+            &repo,
+            "crates/core/src/lib.rs:10:5",
+            &options(),
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(
+            text.starts_with("def crates/core/src/lib.rs:9-11 fn double"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_name_lists_the_candidates() {
+        let repo = repo("ctx-many");
+        let text = run(&repo, "~o", &options(), Instant::now()).unwrap();
+        assert!(
+            text.contains("items match ~o; ask again with one of:"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_untested_item_is_said_to_owe_a_test() {
+        let dir = crate::testutil::temp_dir("ctx-untested");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn lonely() {}\n").unwrap();
+        let text = run(&dir, "lonely", &options(), Instant::now()).unwrap();
+        assert!(
+            text.contains("tests that reach it (by name): none within"),
+            "{text}"
+        );
+        assert!(text.contains("used by: nothing in the workspace"), "{text}");
+    }
+}

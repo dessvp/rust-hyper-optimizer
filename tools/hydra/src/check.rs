@@ -1,8 +1,21 @@
 //! The scoped lint report: the gate's clippy passes, reduced to the problems that sit in files
-//! the current work changed. Read-only: no `--fix`, nothing written into the repository
-//! beyond cargo's own build directory.
+//! the current work changed, and every compile error anywhere. Read-only: no `--fix`, nothing
+//! written into the repository beyond cargo's own build directory.
+//!
+//! Each problem is placed in the code index before it is printed, so the reader can act on it
+//! without opening anything to find out where it is:
+//!
+//! ```text
+//! crates/domain/src/order.rs · method Order::apply 120-158 · read offset=119 limit=39
+//!   133:17 error [E0308] mismatched types: expected `u64`, found `i64`  → `u64::try_from(n)?`
+//!     expected due to this
+//!     def Quantity crates/domain/src/order.rs:20-25 pub struct Quantity(u64)
+//! ```
+//!
+//! Problems are grouped by the item they sit in (one read fixes them all), errors first.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
@@ -12,6 +25,7 @@ use serde_json::Value;
 
 use crate::error::{Error, Report, Result};
 use crate::fingerprint::elapsed;
+use crate::index::{File, Index, Kind};
 
 /// Mirrors `RELAXED_IN_TESTS` in the template's `gate.sh`.
 const RELAXED_IN_TESTS: &str = "clippy::unwrap_used clippy::expect_used clippy::panic
@@ -25,19 +39,42 @@ const MAX_PROBLEMS: usize = 40;
 /// Lines of compile errors printed at most.
 const MAX_ERROR_LINES: usize = 60;
 
-/// One lint finding, ordered by place.
+/// One finding of the compiler or of clippy, ordered by place.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Problem {
     file: String,
     line: u64,
     column: u64,
     text: String,
+    /// A compile error, not a lint.
+    error: bool,
+    /// The primary label and the compiler's notes, one line each.
+    detail: Vec<String>,
+    /// The compiler's own fix, when it offers one it is confident enough in.
+    suggested: Vec<Suggested>,
+    /// The bytes of its primary span.
+    bytes: (usize, usize),
+}
+
+/// One edit of a compiler suggestion: bytes `start..end` of `file` become `text`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Suggested {
+    pub(crate) file: String,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) text: String,
 }
 
 enum Item {
     Problem(Problem),
+    /// A compile error with no place in a source file: its rendered text.
     Error(String),
 }
+
+/// Notes and labels shown under a problem at most.
+const MAX_DETAIL: usize = 3;
+/// Definitions shown under a problem at most.
+const MAX_DEFS: usize = 3;
 
 /// What the compiler messages of one or more passes contain.
 #[derive(Default)]
@@ -46,8 +83,157 @@ struct Parsed {
     errors: Vec<String>,
 }
 
-pub(crate) fn run(repo: &Path, base: Option<&str>, started: Instant) -> Result<Report> {
+/// Which lint problems to list. By default those in the files the work changed; with a path,
+/// every problem under it, changed or not (the burn-down of an adopted codebase, one module at
+/// a time); with a lint, only that lint.
+#[derive(Default)]
+pub(crate) struct Focus {
+    /// One item (as `hydra ctx` names it): every problem inside its lines, nested items included.
+    pub(crate) target: Option<String>,
+    pub(crate) path: Option<String>,
+    pub(crate) lint: Option<String>,
+    /// Problems listed at most (0: no limit).
+    pub(crate) budget: Option<usize>,
+    /// The lint's places as rewrite patterns, grouped by shape, instead of one by one.
+    pub(crate) shapes: bool,
+    /// Only the lint problems the last `--new` check of this repository did not have: what an
+    /// edit added. Compile errors are always shown.
+    pub(crate) new: bool,
+}
+
+/// The lines of one item, and how to name it.
+#[derive(Clone, Debug)]
+struct Span {
+    path: String,
+    start: u32,
+    end: u32,
+    label: String,
+}
+
+impl Span {
+    fn holds(&self, problem: &Problem) -> bool {
+        problem.file == self.path
+            && u64::from(self.start) <= problem.line
+            && problem.line <= u64::from(self.end)
+    }
+}
+
+/// What a check answers for: one item, everything under a path, or the change in progress
+/// (the changed files, with the items the diff touches first).
+enum Scope {
+    Item(Span),
+    Path(String),
+    Changed(Vec<Span>),
+}
+
+impl Scope {
+    fn holds(&self, problem: &Problem, changed: &BTreeSet<String>) -> bool {
+        match self {
+            Self::Item(span) => span.holds(problem),
+            Self::Path(prefix) => problem.file.starts_with(prefix.as_str()),
+            Self::Changed(_) => changed.contains(&problem.file),
+        }
+    }
+}
+
+impl Focus {
+    fn lint_holds(&self, problem: &Problem) -> bool {
+        self.lint
+            .as_deref()
+            .is_none_or(|lint| problem.text.contains(lint))
+    }
+}
+
+/// The scope a focus names, checked before anything runs: a target that is not exactly one
+/// item, or a path that does not exist, is an error, never an empty all-clear.
+fn scope(repo: &Path, base: Option<&str>, focus: &Focus, index: Option<&Index>) -> Result<Scope> {
+    if let Some(target) = focus.target.as_deref() {
+        let index = index.ok_or_else(|| Error::usage("no code index: cannot find the item"))?;
+        let options = crate::query::Options {
+            path: None,
+            kind: None,
+            budget: 0,
+            depth: 0,
+        };
+        let found = crate::ctx::resolve(index, target, &options);
+        let [(file_at, item_at)] = found.as_slice() else {
+            return Err(Error::usage(&format!(
+                "{} items match {target}: name exactly one (Owner::name, path.rs:name, or path:line)",
+                found.len()
+            )));
+        };
+        let file = index
+            .files
+            .get(*file_at)
+            .ok_or_else(|| Error::usage("item not found"))?;
+        let item = file
+            .items
+            .get(*item_at)
+            .ok_or_else(|| Error::usage("item not found"))?;
+        return Ok(Scope::Item(Span {
+            path: file.path.clone(),
+            start: item.start,
+            end: item.end,
+            label: format!(
+                "{} {} {}-{}",
+                item.kind.name(),
+                item.qualified(),
+                item.start,
+                item.end
+            ),
+        }));
+    }
+    if let Some(path) = focus.path.as_deref() {
+        let path = path.trim_start_matches("./");
+        if path.contains(".rs:") {
+            return Err(Error::usage(&format!(
+                "{path} is an item, not a path: check it with target={path}"
+            )));
+        }
+        if !repo.join(path).exists() {
+            return Err(Error::usage(&format!("no file or directory at {path}")));
+        }
+        return Ok(Scope::Path(path.to_owned()));
+    }
+    // The change in progress: the items the diff touches, so their problems come first.
+    let Some(index) = index else {
+        return Ok(Scope::Changed(Vec::new()));
+    };
+    let spans = crate::brief::from_commit(repo, base)
+        .and_then(|(from, _)| crate::brief::changed_lines(repo, from.as_deref()))
+        .map_or_else(
+            |_| Vec::new(),
+            |lines| {
+                let (items, _) = crate::brief::changed_items(&index.files, &lines);
+                items
+                    .iter()
+                    .filter_map(|(f, i)| {
+                        let file = index.files.get(*f)?;
+                        let item = file.items.get(*i)?;
+                        Some(Span {
+                            path: file.path.clone(),
+                            start: item.start,
+                            end: item.end,
+                            label: format!("{} {}", item.kind.name(), item.qualified()),
+                        })
+                    })
+                    .collect()
+            },
+        );
+    Ok(Scope::Changed(spans))
+}
+
+pub(crate) fn run(
+    repo: &Path,
+    base: Option<&str>,
+    focus: &Focus,
+    started: Instant,
+) -> Result<Report> {
     let changed = changed_files(repo, base)?;
+    // Placing each problem costs a warm index load (milliseconds); without an index the
+    // report is still complete, only without places and definitions.
+    let index = crate::query::open_items(repo).ok();
+    let scope = scope(repo, base, focus, index.as_deref())?;
     let mut parsed = Parsed::default();
     let mut stderr_tail = String::new();
     for tests in [false, true] {
@@ -65,7 +251,180 @@ pub(crate) fn run(repo: &Path, base: Option<&str>, started: Instant) -> Result<R
         // Cargo itself failed (a manifest, the lock file): its words are the only report.
         parsed.errors.push(stderr_tail);
     }
-    Ok(report(&parsed, &changed, started))
+    if focus.shapes {
+        return shapes(repo, &parsed, &changed, focus, &scope, started);
+    }
+    let known = if focus.new {
+        keep_new(repo, &mut parsed, index.as_deref())?
+    } else {
+        0
+    };
+    let mut done = report(&parsed, &changed, focus, &scope, index.as_deref(), started);
+    if known > 0 {
+        write!(
+            done.text,
+            " · {known} lint problems were already there and are not shown"
+        )
+        .ok();
+    }
+    Ok(done)
+}
+
+/// One lint problem as two checks compare it: its file, the item it sits in, and its words. Not
+/// its line: an edit above it moves it without making it new.
+fn problem_key(problem: &Problem, index: Option<&Index>) -> String {
+    let item = index
+        .and_then(|index| index.files.iter().find(|file| file.path == problem.file))
+        .and_then(|file| holder(file, problem.line))
+        .map_or_else(String::new, crate::index::Item::qualified);
+    format!(
+        "{}\t{item}\t{}",
+        problem.file,
+        problem.text.replace(['\t', '\n'], " ")
+    )
+}
+
+/// Drops from `parsed` the lint problems the last `--new` check of this repository had, records
+/// the current ones for next time, and says how many were dropped. Per file, item and words, as
+/// many as there were before are old; the rest are what the edit added.
+fn keep_new(repo: &Path, parsed: &mut Parsed, index: Option<&Index>) -> Result<usize> {
+    let at = crate::state::dir_for(repo)?.join("check-last.tsv");
+    let mut before: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for line in std::fs::read_to_string(&at).unwrap_or_default().lines() {
+        let count = before.entry(line.to_owned()).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+    let mut now: Vec<String> = Vec::new();
+    let mut hidden = 0_usize;
+    let mut kept = BTreeSet::new();
+    for problem in std::mem::take(&mut parsed.problems) {
+        if problem.error {
+            kept.insert(problem);
+            continue;
+        }
+        let key = problem_key(&problem, index);
+        now.push(key.clone());
+        match before.get_mut(&key) {
+            Some(count) if *count > 0 => {
+                *count = count.saturating_sub(1);
+                hidden = hidden.saturating_add(1);
+            }
+            _ => {
+                kept.insert(problem);
+            }
+        }
+    }
+    parsed.problems = kept;
+    let partial = at.with_extension("partial");
+    std::fs::write(&partial, now.join("\n"))?;
+    std::fs::rename(&partial, &at)?;
+    Ok(hidden)
+}
+
+/// Kinds of shape listed at most.
+const SHAPES: usize = 30;
+
+/// One lint's places in scope, grouped by the rewrite pattern of their source text, the most
+/// frequent first, each with an example and the `at:` of its places.
+fn shapes(
+    repo: &Path,
+    parsed: &Parsed,
+    changed: &BTreeSet<String>,
+    focus: &Focus,
+    scope: &Scope,
+    started: Instant,
+) -> Result<Report> {
+    let Some(lint) = focus.lint.as_deref() else {
+        return Err(Error::usage(
+            "shapes are of one lint: give --lint (lint=) too",
+        ));
+    };
+    let mut sources: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    // shape → (example, file → lines)
+    let mut found: BTreeMap<String, (String, BTreeMap<String, BTreeSet<u64>>)> = BTreeMap::new();
+    let mut places = 0_usize;
+    for problem in parsed.problems.iter().filter(|problem| {
+        // Shapes are for burning a lint down: with no path or item, the whole code.
+        !problem.error
+            && focus.lint_holds(problem)
+            && (matches!(scope, Scope::Changed(_)) || scope.holds(problem, changed))
+    }) {
+        let source = sources.entry(problem.file.as_str()).or_insert_with(|| {
+            std::fs::read_to_string(repo.join(&problem.file)).unwrap_or_default()
+        });
+        let Some(text) = source.get(problem.bytes.0..problem.bytes.1) else {
+            continue;
+        };
+        let Some(shape) = crate::shape::of(text) else {
+            continue;
+        };
+        places = places.saturating_add(1);
+        let entry = found.entry(shape).or_insert_with(|| {
+            (
+                text.split_whitespace().collect::<Vec<_>>().join(" "),
+                BTreeMap::new(),
+            )
+        });
+        entry
+            .1
+            .entry(problem.file.clone())
+            .or_default()
+            .insert(problem.line);
+    }
+    if places == 0 {
+        return Ok(Report {
+            text: format!(
+                "no {lint} problem {} {}",
+                match scope {
+                    Scope::Changed(_) => "anywhere in the code".to_owned(),
+                    Scope::Path(prefix) => format!("under {prefix}"),
+                    Scope::Item(span) => format!("in {}", span.path),
+                },
+                elapsed(started)
+            ),
+            code: 0,
+        });
+    }
+    let count =
+        |files: &BTreeMap<String, BTreeSet<u64>>| files.values().map(BTreeSet::len).sum::<usize>();
+    let mut ranked: Vec<_> = found.into_iter().collect();
+    ranked.sort_by(|a, b| {
+        count(&b.1.1)
+            .cmp(&count(&a.1.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut out = format!(
+        "{lint}: {places} places in {} shapes, each a rewrite pattern (most first). Answer them with one hydra_rewrite of several rules:\n",
+        ranked.len()
+    );
+    for (shape, (example, files)) in ranked.iter().take(SHAPES) {
+        let at: Vec<String> = files
+            .iter()
+            .map(|(file, lines)| {
+                let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
+                format!("{file}:{}", lines.join(","))
+            })
+            .collect();
+        let example: String = example.chars().take(90).collect();
+        writeln!(
+            out,
+            "  ×{} {shape}    e.g. `{example}`
+      at: {}",
+            count(files),
+            at.join(" ")
+        )
+        .ok();
+    }
+    if ranked.len() > SHAPES {
+        writeln!(
+            out,
+            "  … {} more shapes",
+            ranked.len().saturating_sub(SHAPES)
+        )
+        .ok();
+    }
+    out.push_str(&elapsed(started));
+    Ok(Report { text: out, code: 1 })
 }
 
 /// The arguments of one clippy pass, the gate's own.
@@ -108,6 +467,35 @@ fn merge(into: &mut Parsed, from: Parsed) {
 }
 
 /// Reads cargo's JSON lines in parallel and keeps the lint findings and the compile errors.
+/// The compile errors in cargo's JSON output: `(file, line, first line of the message)`.
+/// A compile error at its place, with the compiler's own notes and help, one line each.
+pub(crate) struct Compiled {
+    pub(crate) file: String,
+    pub(crate) line: u64,
+    pub(crate) column: u64,
+    /// `[code] message`, with the compiler's suggested fix when it has one.
+    pub(crate) text: String,
+    pub(crate) detail: Vec<String>,
+    /// The compiler's own fix, every edit of it, when it offers one.
+    pub(crate) suggested: Vec<Suggested>,
+}
+
+pub(crate) fn compile_errors(stdout: &str, repo: &Path) -> Vec<Compiled> {
+    parse(stdout, repo)
+        .problems
+        .into_iter()
+        .filter(|problem| problem.error)
+        .map(|problem| Compiled {
+            file: problem.file,
+            line: problem.line,
+            column: problem.column,
+            text: problem.text,
+            detail: problem.detail,
+            suggested: problem.suggested,
+        })
+        .collect()
+}
+
 fn parse(stdout: &str, repo: &Path) -> Parsed {
     let items: Vec<Item> = stdout
         .par_lines()
@@ -141,7 +529,13 @@ fn item(line: &str, repo: &Path) -> Option<Item> {
             if rendered.starts_with("error: aborting due to") {
                 return None;
             }
-            Some(Item::Error(rendered.trim_end().to_owned()))
+            match problem(message, repo) {
+                Some(found) => Some(Item::Problem(Problem {
+                    error: true,
+                    ..found
+                })),
+                None => Some(Item::Error(rendered.trim_end().to_owned())),
+            }
         }
         "warning" => problem(message, repo).map(Item::Problem),
         _ => None,
@@ -162,6 +556,14 @@ fn problem(message: &Value, repo: &Path) -> Option<Problem> {
     );
     let line = span.get("line_start")?.as_u64()?;
     let column = span.get("column_start")?.as_u64()?;
+    // Older or hand-made messages may carry no byte offsets: the problem stands without them.
+    let byte = |key: &str| {
+        span.get(key)
+            .and_then(Value::as_u64)
+            .and_then(|at| usize::try_from(at).ok())
+            .unwrap_or(0)
+    };
+    let bytes = (byte("byte_start"), byte("byte_end"));
     let code = message
         .get("code")
         .and_then(|code| code.get("code"))
@@ -175,12 +577,94 @@ fn problem(message: &Value, repo: &Path) -> Option<Problem> {
         .unwrap_or("");
     let fix = suggestion(message);
     let text = format!("[{code}] {first}{}", fix_text(fix));
+    let mut detail: Vec<String> = Vec::new();
+    if let Some(label) = span.get("label").and_then(Value::as_str)
+        && !label.is_empty()
+    {
+        detail.push(label.to_owned());
+    }
+    for child in message
+        .get("children")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let level = child.get("level").and_then(Value::as_str).unwrap_or("note");
+        if let Some(text) = child.get("message").and_then(Value::as_str)
+            && let Some(first) = text.lines().next()
+            && !first.is_empty()
+            // The lint's own documentation link and the "implied by" line carry no fact.
+            && !first.starts_with("for further information")
+            && !first.contains("implied by")
+            && !first.starts_with("to override")
+            && !first.starts_with("requested on the command line")
+            && !first.contains("on by default")
+        {
+            detail.push(format!("{level}: {first}"));
+        }
+    }
+    detail.truncate(MAX_DETAIL);
+    let suggested = suggested(message, repo);
     Some(Problem {
         file,
         line,
         column,
         text,
+        error: false,
+        detail,
+        suggested,
+        bytes,
     })
+}
+
+/// The compiler's first suggestion it marks machine-applicable or maybe-incorrect, every edit of
+/// it: one alternative, never a mix. Placeholder suggestions (`/* Type */`) are not fixes.
+fn suggested(message: &Value, repo: &Path) -> Vec<Suggested> {
+    let children = message.get("children").and_then(Value::as_array);
+    for child in children.into_iter().flatten() {
+        let spans: Vec<&Value> = child
+            .get("spans")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|span| {
+                span.get("suggested_replacement")
+                    .is_some_and(Value::is_string)
+            })
+            .collect();
+        if spans.is_empty() {
+            continue;
+        }
+        let confident = spans.iter().all(|span| {
+            matches!(
+                span.get("suggestion_applicability").and_then(Value::as_str),
+                Some("MachineApplicable" | "MaybeIncorrect")
+            )
+        });
+        if !confident {
+            continue;
+        }
+        let edits: Option<Vec<Suggested>> = spans
+            .iter()
+            .map(|span| {
+                let file = span.get("file_name")?.as_str()?;
+                let file = Path::new(file).strip_prefix(repo).map_or_else(
+                    |_| file.to_owned(),
+                    |relative| relative.to_string_lossy().into_owned(),
+                );
+                Some(Suggested {
+                    file,
+                    start: usize::try_from(span.get("byte_start")?.as_u64()?).ok()?,
+                    end: usize::try_from(span.get("byte_end")?.as_u64()?).ok()?,
+                    text: span.get("suggested_replacement")?.as_str()?.to_owned(),
+                })
+            })
+            .collect();
+        if let Some(edits) = edits {
+            return edits;
+        }
+    }
+    Vec::new()
 }
 
 /// The first suggested replacement among the message's children.
@@ -204,12 +688,42 @@ fn fix_text(fix: Option<&str>) -> String {
     }
 }
 
-fn report(parsed: &Parsed, changed: &BTreeSet<String>, started: Instant) -> Report {
-    let (mine, others): (Vec<&Problem>, Vec<&Problem>) = parsed
-        .problems
-        .iter()
-        .partition(|problem| changed.contains(&problem.file));
+fn report(
+    parsed: &Parsed,
+    changed: &BTreeSet<String>,
+    focus: &Focus,
+    scope: &Scope,
+    index: Option<&Index>,
+    started: Instant,
+) -> Report {
+    let limit = match focus.budget {
+        Some(0) => usize::MAX,
+        Some(budget) => budget,
+        None => MAX_PROBLEMS,
+    };
+    let (errors, warnings): (Vec<&Problem>, Vec<&Problem>) =
+        parsed.problems.iter().partition(|problem| problem.error);
     let mut lines: Vec<String> = Vec::new();
+    // Under a path, what is there per lint first: the next lint to burn down is a choice.
+    if let Scope::Path(prefix) = scope {
+        let in_path: Vec<&Problem> = warnings
+            .iter()
+            .copied()
+            .filter(|p| p.file.starts_with(prefix.as_str()))
+            .collect();
+        // Every lint here, also when one is asked for: the next one to burn down is a choice.
+        let every = if focus.lint.is_some() {
+            " (every lint)"
+        } else {
+            ""
+        };
+        lines.push(format!("under {prefix}{every}: {}", per_lint(&in_path)));
+    }
+    let (mut mine, others): (Vec<&Problem>, Vec<&Problem>) = warnings
+        .into_iter()
+        .filter(|problem| focus.lint_holds(problem))
+        .partition(|problem| scope.holds(problem, changed));
+    // Errors without a place in the source (a manifest, a linker): their own words.
     for error in &parsed.errors {
         for line in error.lines() {
             if lines.len() >= MAX_ERROR_LINES {
@@ -218,30 +732,322 @@ fn report(parsed: &Parsed, changed: &BTreeSet<String>, started: Instant) -> Repo
             lines.push(line.to_owned());
         }
     }
-    for problem in mine.iter().take(MAX_PROBLEMS) {
-        lines.push(format!(
-            "{}:{}:{} {}",
-            problem.file, problem.line, problem.column, problem.text
-        ));
-    }
-    let hidden = mine.len().saturating_sub(MAX_PROBLEMS);
-    let more = if hidden > 0 {
-        format!(" ({hidden} more not shown)")
-    } else {
-        String::new()
+    let where_ = match scope {
+        Scope::Item(span) => format!("in {}", span.label),
+        Scope::Path(prefix) => format!("under {prefix}"),
+        Scope::Changed(_) => String::from("in changed files"),
     };
+    if let Scope::Changed(spans) = scope
+        && !spans.is_empty()
+    {
+        lines.push(changed_items_first(spans, &mut mine, &errors));
+    }
+    if let Scope::Item(span) = scope
+        && mine.is_empty()
+        && !errors.iter().any(|p| span.holds(p))
+    {
+        lines.push(format!("{}: 0 problems", span.label));
+    }
+    let shown: Vec<&Problem> = errors
+        .iter()
+        .copied()
+        .chain(mine.iter().copied().take(limit))
+        .collect();
+    lines.extend(grouped(&shown, index));
+    let hidden: Vec<&Problem> = mine.iter().copied().skip(limit).collect();
+    let more = if hidden.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " ({} more not shown: {})",
+            hidden.len(),
+            hidden_by_item(&hidden, index)
+        )
+    };
+    let tokens = lines
+        .iter()
+        .map(|line| line.len().saturating_add(1))
+        .sum::<usize>()
+        .div_ceil(4);
     lines.push(format!(
-        "check: {} in changed files{more}, {} in unchanged files (not listed), {} compile errors, {}",
+        "check: {} compile errors, {} {}problems {where_}{more}, {} elsewhere (not listed), {} ~{tokens} tokens",
+        errors.len().saturating_add(parsed.errors.len()),
         mine.len(),
+        focus.lint.as_deref().map_or_else(|| "lint ".to_owned(), |lint| format!("{lint} ")),
         others.len(),
-        parsed.errors.len(),
         elapsed(started)
     ));
-    let code = u8::from(!mine.is_empty() || !parsed.errors.is_empty());
+    let code = u8::from(!mine.is_empty() || !errors.is_empty() || !parsed.errors.is_empty());
     Report {
         text: lines.join("\n"),
         code,
     }
+}
+
+/// The change in progress: whether the items the diff touches are clean, said first, and
+/// their problems moved ahead of the rest of the changed files.
+fn changed_items_first(spans: &[Span], mine: &mut Vec<&Problem>, errors: &[&Problem]) -> String {
+    let in_items = |problem: &Problem| spans.iter().any(|span| span.holds(problem));
+    mine.sort_by_key(|problem| !in_items(problem));
+    let dirty: BTreeSet<&str> = spans
+        .iter()
+        .filter(|span| mine.iter().any(|p| span.holds(p)) || errors.iter().any(|p| span.holds(p)))
+        .map(|span| span.label.as_str())
+        .collect();
+    let count = mine.iter().filter(|problem| in_items(problem)).count();
+    if dirty.is_empty() {
+        let names: Vec<&str> = spans
+            .iter()
+            .take(6)
+            .map(|span| span.label.as_str())
+            .collect();
+        let more = if spans.len() > names.len() {
+            " …"
+        } else {
+            ""
+        };
+        return format!(
+            "your changed items: 0 problems ({} items: {}{more})",
+            spans.len(),
+            names.join(", ")
+        );
+    }
+    let names: Vec<&str> = dirty.iter().take(6).copied().collect();
+    format!(
+        "your changed items: {count} lint problems in {} of {} items ({})",
+        dirty.len(),
+        spans.len(),
+        names.join(", ")
+    )
+}
+
+/// `45 clippy::x · 9 clippy::y`: problems per lint, most first.
+fn per_lint(problems: &[&Problem]) -> String {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for problem in problems {
+        let lint = problem
+            .text
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+            .to_owned();
+        let entry = counts.entry(lint).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+    let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut shown = ranked
+        .iter()
+        .take(8)
+        .map(|(lint, n)| format!("{n} {lint}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    // A list cut short says so, with what it leaves out: the totals must add up.
+    if ranked.len() > 8 {
+        let rest: usize = ranked.iter().skip(8).map(|(_, n)| n).sum();
+        write!(
+            shown,
+            " · {rest} more in {} other lints",
+            ranked.len().saturating_sub(8)
+        )
+        .ok();
+    }
+    shown
+}
+
+/// Where the problems not shown are: `fn a (3), impl B (2), …`, so asking for one is one call.
+fn hidden_by_item(hidden: &[&Problem], index: Option<&Index>) -> String {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for problem in hidden {
+        let file = index.and_then(|index| index.files.iter().find(|f| f.path == problem.file));
+        let label = file
+            .and_then(|file| {
+                holder(file, problem.line).map(|item| format!("{}:{}", file.path, item.qualified()))
+            })
+            .unwrap_or_else(|| problem.file.clone());
+        let entry = counts.entry(label).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+    let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let names: Vec<String> = ranked
+        .iter()
+        .take(6)
+        .map(|(label, n)| format!("{label} ({n})"))
+        .collect();
+    let rest = if ranked.len() > names.len() {
+        ", …"
+    } else {
+        ""
+    };
+    format!("{}{rest}", names.join(", "))
+}
+
+/// The problems grouped by the item that holds them, groups with errors first: a header that
+/// says exactly which lines to read, then each problem with its notes and the definitions of
+/// the names it mentions.
+fn grouped(problems: &[&Problem], index: Option<&Index>) -> Vec<String> {
+    // (no errors?, file, item start) → (header, problems)
+    let mut groups: BTreeMap<(bool, String, u64), (String, Vec<&Problem>)> = BTreeMap::new();
+    for problem in problems {
+        let file = index.and_then(|index| index.files.iter().find(|f| f.path == problem.file));
+        let holder = file.and_then(|file| holder(file, problem.line));
+        let start = holder.map_or(0, |item| u64::from(item.start));
+        let header = holder.map_or_else(
+            || format!("{} · outside any item", problem.file),
+            |item| {
+                format!(
+                    "{} · {} {} {}-{} · {}",
+                    problem.file,
+                    item.kind.name(),
+                    item.qualified(),
+                    item.start,
+                    item.end,
+                    item.window()
+                )
+            },
+        );
+        let entry = groups
+            .entry((true, problem.file.clone(), start))
+            .or_insert_with(|| (header, Vec::new()));
+        entry.1.push(problem);
+    }
+    // Move groups that hold an error to the front.
+    let mut ordered: Vec<(bool, String, Vec<&Problem>)> = groups
+        .into_values()
+        .map(|(header, list)| (!list.iter().any(|p| p.error), header, list))
+        .collect();
+    ordered.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let mut out = Vec::new();
+    for (_, header, list) in ordered {
+        out.push(header);
+        // Problems that say the same thing are one line: the message once, then every place
+        // (`130:9 144:9,48`: columns of one line joined), then their notes once.
+        let mut buckets: Vec<(&Problem, Vec<&Problem>)> = Vec::new();
+        for problem in &list {
+            let same = buckets.iter_mut().find(|(first, _)| {
+                !problem.error
+                    && !first.error
+                    && first.text == problem.text
+                    && first.detail == problem.detail
+            });
+            match same {
+                Some((_, members)) => members.push(problem),
+                None => buckets.push((problem, vec![problem])),
+            }
+        }
+        for (first, members) in buckets {
+            let level = if first.error { "error " } else { "" };
+            if let [only] = members.as_slice() {
+                out.push(format!(
+                    "  {}:{} {level}{}",
+                    only.line, only.column, only.text
+                ));
+            } else {
+                out.push(format!(
+                    "  {level}{} ×{}: {}",
+                    first.text,
+                    members.len(),
+                    places(&members)
+                ));
+            }
+            for note in &first.detail {
+                out.push(format!("    {note}"));
+            }
+            // Definitions help with a compile error (the types and functions it is about); a
+            // lint's help only names the std methods to use instead.
+            if first.error
+                && let Some(index) = index
+            {
+                for line in definitions(first, index) {
+                    out.push(format!("    {line}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `130:9 132:9 144:9,48`: each line once, its columns joined.
+fn places(problems: &[&Problem]) -> String {
+    let mut by_line: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for problem in problems {
+        by_line
+            .entry(problem.line)
+            .or_default()
+            .push(problem.column);
+    }
+    by_line
+        .iter()
+        .map(|(line, columns)| {
+            let columns: Vec<String> = columns.iter().map(u64::to_string).collect();
+            format!("{line}:{}", columns.join(","))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The innermost item of `file` that holds `line`.
+fn holder(file: &File, line: u64) -> Option<&crate::index::Item> {
+    let line = u32::try_from(line).ok()?;
+    file.items
+        .iter()
+        .filter(|item| item.kind != Kind::Variant && item.start <= line && line <= item.end)
+        .min_by_key(|item| item.end.saturating_sub(item.start))
+}
+
+/// `def <name> <path>:<start>-<end> <signature>` for each name in backticks in the problem's
+/// text and notes that the index defines (outside tests), the item it sits in excepted.
+fn definitions(problem: &Problem, index: &Index) -> Vec<String> {
+    let mut quoted: Vec<String> = Vec::new();
+    for text in std::iter::once(&problem.text).chain(problem.detail.iter()) {
+        for (at, code) in text.split('`').enumerate() {
+            if at % 2 == 0 {
+                continue;
+            }
+            for word in code.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+                let first = word.chars().next();
+                if first.is_some_and(|c| c.is_alphabetic() || c == '_')
+                    && word.len() > 1
+                    && !crate::index::PRELUDE.contains(&word)
+                    && !quoted.iter().any(|known| known == word)
+                {
+                    quoted.push(word.to_owned());
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for name in quoted {
+        let found: Vec<(&File, &crate::index::Item)> = index
+            .items()
+            .filter(|(file, item)| {
+                item.name == name
+                    && !item.test
+                    && item.kind.is_callable()
+                    // Not the item the problem sits in.
+                    && !(file.path == problem.file
+                        && u64::from(item.start) <= problem.line
+                        && problem.line <= u64::from(item.end))
+            })
+            .take(2)
+            .collect();
+        for (file, item) in found {
+            if out.len() >= MAX_DEFS {
+                return out;
+            }
+            out.push(format!(
+                "def {} {}:{}-{} {}",
+                item.qualified(),
+                file.path,
+                item.start,
+                item.end,
+                item.signature
+            ));
+        }
+    }
+    out
 }
 
 /// The `.rs` files that differ: committed against the base, uncommitted, and untracked.
@@ -357,6 +1163,10 @@ mod tests {
                 line: i,
                 column: 1,
                 text: "[x] y".into(),
+                error: false,
+                detail: Vec::new(),
+                suggested: Vec::new(),
+                bytes: (0, 0),
             });
         }
         parsed.problems.insert(Problem {
@@ -364,16 +1174,43 @@ mod tests {
             line: 1,
             column: 1,
             text: "[x] y".into(),
+            error: false,
+            detail: Vec::new(),
+            suggested: Vec::new(),
+            bytes: (0, 0),
         });
         let changed: BTreeSet<String> = ["a.rs".to_owned()].into();
-        let done = report(&parsed, &changed, Instant::now());
-        assert_eq!(done.code, 1);
-        assert_eq!(done.text.lines().count(), 41);
-        assert!(
-            done.text
-                .contains("50 in changed files (10 more not shown), 1 in unchanged")
+        let done = report(
+            &parsed,
+            &changed,
+            &Focus::default(),
+            &Scope::Changed(Vec::new()),
+            None,
+            Instant::now(),
         );
-        let clean = report(&parsed, &BTreeSet::new(), Instant::now());
+        assert_eq!(done.code, 1);
+        // One group header, the 40 identical problems as one line of places, the summary.
+        assert_eq!(done.text.lines().count(), 3, "{}", done.text);
+        assert!(
+            done.text.contains("  [x] y ×40: 0:1 1:1 2:1"),
+            "{}",
+            done.text
+        );
+        assert!(
+            done.text.contains(
+                "50 lint problems in changed files (10 more not shown: a.rs (10)), 1 elsewhere"
+            ),
+            "{}",
+            done.text
+        );
+        let clean = report(
+            &parsed,
+            &BTreeSet::new(),
+            &Focus::default(),
+            &Scope::Changed(Vec::new()),
+            None,
+            Instant::now(),
+        );
         assert_eq!(clean.code, 0);
         assert_eq!(clean.text.lines().count(), 1);
     }
@@ -384,8 +1221,13 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(
             dir.join("Cargo.toml"),
-            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-             [lints.clippy]\nunwrap_used = \"deny\"\n",
+            format!(
+                "[package]\nname = \"probe_{}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [lints.clippy]\nunwrap_used = \"deny\"\n",
+                // A package name of its own: fixtures may share one build directory, and a
+                // shared name would let one fixture's cached diagnostics stand in for another's.
+                name.replace('-', "_")
+            ),
         )
         .unwrap();
         let body = "pub fn f(x: Option<u8>) -> u8 {\n    x.unwrap()\n}\n";
@@ -405,6 +1247,119 @@ mod tests {
     }
 
     #[test]
+    fn new_shows_only_what_the_last_check_did_not_have() {
+        let dir = fixture("check-new");
+        let new = Focus {
+            path: Some("src".into()),
+            new: true,
+            ..Focus::default()
+        };
+        // The first check has nothing to compare with: both problems are new.
+        let first = run(&dir, None, &new, Instant::now()).unwrap();
+        assert!(
+            first.text.contains("src/a.rs") && first.text.contains("src/b.rs"),
+            "{}",
+            first.text
+        );
+        // Nothing changed: nothing new, and the old ones are counted, not listed.
+        let again = run(&dir, None, &new, Instant::now()).unwrap();
+        assert!(!again.text.contains("src/a.rs ·"), "{}", again.text);
+        assert!(
+            again
+                .text
+                .ends_with("· 2 lint problems were already there and are not shown"),
+            "{}",
+            again.text
+        );
+        // An edit that adds one more, with the old one moved down a line: only the new one shows.
+        std::fs::write(
+            dir.join("src/a.rs"),
+            "// moved\npub fn f(x: Option<u8>) -> u8 {\n    x.unwrap()\n}\npub fn g(x: Option<u8>) -> u8 {\n    x.unwrap()\n}\n",
+        )
+        .unwrap();
+        let edited = run(&dir, None, &new, Instant::now()).unwrap();
+        assert!(edited.text.contains("fn g"), "{}", edited.text);
+        assert!(!edited.text.contains("fn f "), "{}", edited.text);
+        assert!(
+            edited
+                .text
+                .ends_with("· 2 lint problems were already there and are not shown"),
+            "{}",
+            edited.text
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_scope_that_does_not_exist_is_an_error_never_an_all_clear() {
+        let dir = fixture("check-target");
+        let item = |target: &str| Focus {
+            target: Some(target.into()),
+            ..Focus::default()
+        };
+        let path = |path: &str| Focus {
+            path: Some(path.into()),
+            ..Focus::default()
+        };
+        let one = run(&dir, None, &item("src/a.rs:f"), Instant::now()).unwrap();
+        assert_eq!(one.code, 1, "{}", one.text);
+        assert!(
+            one.text.contains("1 lint problems in fn f 1-3"),
+            "{}",
+            one.text
+        );
+        assert!(one.text.contains("src/a.rs · fn f 1-3"), "{}", one.text);
+        for (focus, says) in [
+            (item("no_such_item"), "0 items match no_such_item"),
+            (item("f"), "2 items match f"),
+            (
+                path("src/nowhere.rs"),
+                "no file or directory at src/nowhere.rs",
+            ),
+            (
+                path("src/a.rs:f"),
+                "is an item, not a path: check it with target=src/a.rs:f",
+            ),
+        ] {
+            let Err(error) = run(&dir, None, &focus, Instant::now()) else {
+                panic!("{says}: answered instead of refusing");
+            };
+            assert!(error.to_string().contains(says), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_compile_error_comes_placed_with_the_definitions_it_names() {
+        let dir = fixture("check-placed");
+        std::fs::write(
+            dir.join("src/b.rs"),
+            "/// A count.\npub struct Quantity(pub u8);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/a.rs"),
+            "/// Makes one.\npub fn make() -> crate::b::Quantity {\n    let n: u8 = 1;\n    n\n}\n",
+        )
+        .unwrap();
+        let done = run(&dir, None, &Focus::default(), Instant::now()).unwrap();
+        assert_eq!(done.code, 1, "{}", done.text);
+        let text = &done.text;
+        assert!(
+            text.contains("src/a.rs · fn make 2-5 · read offset=1 limit=5\n  4:5 error [E0308] mismatched types"),
+            "{text}"
+        );
+        assert!(
+            text.contains("    expected `Quantity`, found `u8`"),
+            "{text}"
+        );
+        assert!(
+            text.contains("    def Quantity src/b.rs:2-2 pub struct Quantity(pub u8);"),
+            "{text}"
+        );
+        assert!(text.contains("check: 1 compile errors"), "{text}");
+    }
+
+    #[test]
     fn only_problems_in_changed_files_are_listed() {
         let dir = fixture("check-scope");
         git(&dir, &["checkout", "-q", "-b", "work"]);
@@ -416,25 +1371,29 @@ mod tests {
         git(&dir, &["add", "-A"]);
         git(&dir, &["commit", "-q", "-m", "work"]);
 
-        let done = run(&dir, Some("main"), Instant::now()).unwrap();
+        let done = run(&dir, Some("main"), &Focus::default(), Instant::now()).unwrap();
         assert_eq!(done.code, 1, "{}", done.text);
         assert!(
-            done.text.contains("src/a.rs:2:5 [clippy::unwrap_used]"),
+            done.text.contains(
+                "src/a.rs · fn f 1-3 · read offset=1 limit=3\n  2:5 [clippy::unwrap_used]"
+            ),
             "{}",
             done.text
         );
         assert!(!done.text.contains("src/b.rs"), "{}", done.text);
         assert!(
-            done.text.contains("1 in changed files, 1 in unchanged"),
+            done.text
+                .contains("1 lint problems in changed files, 1 elsewhere"),
             "{}",
             done.text
         );
 
         // Without a base only uncommitted work counts, and nothing is uncommitted.
-        let none = run(&dir, None, Instant::now()).unwrap();
+        let none = run(&dir, None, &Focus::default(), Instant::now()).unwrap();
         assert_eq!(none.code, 0, "{}", none.text);
         assert!(
-            none.text.contains("0 in changed files, 2 in unchanged"),
+            none.text
+                .contains("0 lint problems in changed files, 2 elsewhere"),
             "{}",
             none.text
         );
@@ -450,8 +1409,13 @@ mod tests {
             "pub mod a;\npub mod b;\npub mod c;\n",
         )
         .unwrap();
-        let more = run(&dir, None, Instant::now()).unwrap();
-        assert!(more.text.contains("src/c.rs:2:5"), "{}", more.text);
+        let more = run(&dir, None, &Focus::default(), Instant::now()).unwrap();
+        assert!(
+            more.text
+                .contains("src/c.rs · fn g 1-3 · read offset=1 limit=3\n  2:5 "),
+            "{}",
+            more.text
+        );
         let status = std::process::Command::new("git")
             .arg("-C")
             .arg(&dir)
@@ -470,7 +1434,7 @@ mod tests {
             "pub fn f() -> u8 {\n    missing()\n}\n",
         )
         .unwrap();
-        let done = run(&dir, None, Instant::now()).unwrap();
+        let done = run(&dir, None, &Focus::default(), Instant::now()).unwrap();
         assert_eq!(done.code, 1);
         assert!(
             done.text.contains("cannot find function `missing`"),

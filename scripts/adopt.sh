@@ -59,10 +59,10 @@ place() { # place <template-file> <path-in-repo>
 for f in rust-toolchain.toml rustfmt.toml clippy.toml deny.toml gate.sh AGENTS.md CLAUDE.md; do
     place "$T/$f" "$f"
 done
-place "$T/.github/workflows/ci.yml" ".github/workflows/gate.yml"
 place "$T/.claude/settings.json" ".claude/settings.json"
 chmod +x "$REPO/gate.sh"
 install_agent_hooks "$KIT" "$REPO"
+install_git_backstop "$KIT" "$REPO"
 for ignored in /.gate-pass /.gate-run; do
     grep -qxF "$ignored" "$REPO/.gitignore" 2>/dev/null || printf '%s\n' "$ignored" >>"$REPO/.gitignore"
 done
@@ -136,6 +136,17 @@ if command -v jq >/dev/null 2>&1; then
         echo "note: no license, and may be published: ${UNLICENSED}" >&2
         echo "      cargo deny (a full gate step) fails on these. Add license = \"<SPDX id>\" or publish = false to their Cargo.toml." >&2
     fi
+fi
+
+# The kit forbids `unsafe` in every target, tests and benches included, so code like a counting
+# allocator in a bench stops compiling, and the gate's test step fails until it is moved. That
+# is the owner's decision; say so now rather than at the first gate run.
+UNSAFE_AT="$(grep -rlE '(^|[^a-zA-Z_"])unsafe[[:space:]]+(\{|fn|impl|trait|extern)' --include='*.rs' . 2>/dev/null |
+    grep -vE '^\./(target|docs)/' | head -5 | tr '\n' ' ')"
+if [ -n "$UNSAFE_AT" ]; then
+    echo "note: unsafe code in: ${UNSAFE_AT}" >&2
+    echo "      The kit forbids unsafe in every target, so these stop compiling and the gate's test step fails." >&2
+    echo "      Remove it, or quarantine it in a crate of its own (docs/rust-kit/security.md, \"unsafe\")." >&2
 fi
 
 ./gate.sh relock >/dev/null

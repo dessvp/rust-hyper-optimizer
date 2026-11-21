@@ -384,6 +384,47 @@ mod tests {
         }
     }
 
+    /// The invariant spelled out row by row, independently of `is_consistent`: a property test
+    /// that uses the function as its own oracle cannot catch a change to it.
+    #[test]
+    fn restore_accepts_exactly_these_rows() {
+        use OrderState::{Cancelled, Filled, Open, PartiallyFilled};
+        let rows = [
+            (Open, 0, true),
+            (Open, 1, false),
+            (PartiallyFilled, 0, false),
+            (PartiallyFilled, 1, true),
+            (PartiallyFilled, 2, true),
+            (PartiallyFilled, 3, false),
+            (Filled, 2, false),
+            (Filled, 3, true),
+            (Cancelled, 0, true),
+            (Cancelled, 2, true),
+            (Cancelled, 3, false),
+        ];
+        for (state, filled, accepted) in rows {
+            let restored = Order::restore(
+                OrderId::new(Uuid::nil()),
+                Symbol::try_new("X").unwrap(),
+                Quantity::try_new(3).unwrap(),
+                filled,
+                state,
+            );
+            assert_eq!(
+                restored.is_ok(),
+                accepted,
+                "{state:?} with {filled} of 3 filled"
+            );
+        }
+    }
+
+    /// The wire names are a contract with every client and every stored row.
+    #[test]
+    fn wire_names_are_stable() {
+        let names: Vec<&str> = OrderState::ALL.iter().map(|state| state.as_str()).collect();
+        assert_eq!(names, ["open", "partially_filled", "filled", "cancelled"]);
+    }
+
     #[test]
     fn fills_accumulate_until_filled() {
         let mut order = order(10);
@@ -412,6 +453,25 @@ mod tests {
             })
         );
         assert_eq!(order.filled(), 7);
+    }
+
+    /// Each allowed character class on its own, so dropping any one of them is noticed.
+    #[test]
+    fn symbol_accepts_every_allowed_character_class() {
+        for raw in ["ABC", "123", "A_B", "A-B", "X9_Y-Z"] {
+            assert_eq!(Symbol::try_new(raw).unwrap().as_ref(), raw);
+        }
+        for raw in ["A.B", "A/B", "Ä"] {
+            assert!(Symbol::try_new(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn an_order_id_prints_as_its_uuid() {
+        assert_eq!(
+            OrderId::new(Uuid::nil()).to_string(),
+            "00000000-0000-0000-0000-000000000000"
+        );
     }
 
     #[test]

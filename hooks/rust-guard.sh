@@ -33,7 +33,7 @@ command -v jq >/dev/null 2>&1 || {
 [ "${RUST_GUARD:-on}" = "off" ] && exit 0
 
 CWD="" SESSION="none" TOOL="" FILE="" CMD="" ACTIVE="false" PROMPT="" LIMIT=""
-eval "$(jq -r '@sh "CWD=\(.cwd // "") SESSION=\((.session_id // "none") | gsub("[^A-Za-z0-9._-]"; "_")) TOOL=\(.tool_name // "") FILE=\(.tool_input.file_path // .tool_input.notebook_path // "") CMD=\((.tool_input.command // "")[0:4000]) ACTIVE=\(.stop_hook_active // false) PROMPT=\((.prompt // "")[0:2000]) LIMIT=\(.tool_input.limit // "")"' 2>/dev/null)"
+eval "$(jq -r '@sh "CWD=\(.cwd // "") SESSION=\((.session_id // "none") | gsub("[^A-Za-z0-9._-]"; "_")) TOOL=\(.tool_name // "") FILE=\(.tool_input.file_path // .tool_input.notebook_path // "") CMD=\((.tool_input.command // "")[0:4000]) ACTIVE=\(.stop_hook_active // false) PROMPT=\((.prompt // "")[0:2000]) LIMIT=\(.tool_input.limit // "") HREPO=\(.tool_input.repo // "")"' 2>/dev/null)"
 [ -n "$CWD" ] || CWD="${CLAUDE_PROJECT_DIR:-$PWD}"
 case "$CWD" in ?*/) CWD="${CWD%/}" ;; esac
 
@@ -62,7 +62,7 @@ STATE="${TMPDIR:-/tmp}/rust-guard-${UID:-0}"
 [ -d "$STATE" ] || mkdir -p "$STATE" 2>/dev/null
 SCRATCH="${RUST_GUARD_SCRATCH-/tmp:/private/tmp:/var/folders:/private/var/folders}"
 PUSHES="${RUST_GUARD_PUSHES:-2}"
-POLICY='gate.sh, clippy.toml, deny.toml, rust-toolchain.toml, rustfmt.toml, .cargo/config.toml, .claude/settings.json, .claude/hooks/, the lint and profile tables in Cargo.toml'
+POLICY='gate.sh, clippy.toml, deny.toml, rust-toolchain.toml, rustfmt.toml, .cargo/config.toml, .claude/settings.json, .claude/hooks/, .githooks/, the lint and profile tables in Cargo.toml'
 
 # ── answers ──────────────────────────────────────────────────────────────────
 deny() {
@@ -114,6 +114,14 @@ is_gate() { # the gate.sh in directory $1 is this kit's
         n=$((n + 1))
     done <"$1/gate.sh"
     return 1
+}
+hydra_target() { # R = the directory a hydra tool call works on: its `repo` argument, else the session's
+    case "$HREPO" in
+        '') R="$CWD" ;;
+        /*) R="$HREPO" ;;
+        *) R="$CWD/$HREPO" ;;
+    esac
+    [ -d "$R" ] && R="$(cd "$R" && pwd)"
 }
 gate_root() { # R = nearest ancestor of $1 that is under this kit's gate
     local d="$1"
@@ -262,7 +270,7 @@ do_session() {
         root="$R"
         remember "$root"
         status="$(cd "$root" && ./gate.sh verified 2>&1 | head -1)"
-        context SessionStart "Rust gate: this repository ($root) is under the rust-hyper-optimizer gate. AGENTS.md there is the contract: read it before changing code. Work is done only when ./gate.sh prints GATE PASS, and a Stop hook holds you to that. Policy files ($POLICY) and the commands ./gate.sh relock and ./gate.sh baseline belong to the owner: never touch them, fix the code instead. ./gate.sh setup installs tools: run it only when the user says so. AGENTS.md says to run ./gate.sh: here that is \"$KIT_SHOWN/scripts/hydra\" gate <repo> [--fast] (the same gate, reported short, and cached when the tree already passed); a hook refuses running ./gate.sh or raw clippy by hand. Also: hydra check (lint problems in the files you changed), hydra audit (design rules, milliseconds), hydra map <repo> --path <dir> (the public surface instead of reading files: a Rust file over 300 lines is not read whole), hydra count <target> and hydra split <target> (merge-request size) instead of git or wc. Current state: $status"
+        context SessionStart "Rust gate: this repository ($root) is under the rust-hyper-optimizer gate. AGENTS.md there is the contract: read it before changing code. Work is done only when ./gate.sh prints GATE PASS, and a Stop hook holds you to that. Policy files ($POLICY) and the commands ./gate.sh relock and ./gate.sh baseline belong to the owner: never touch them, fix the code instead. ./gate.sh setup installs tools: run it only when the user says so. AGENTS.md says to run ./gate.sh: here that is \"$KIT_SHOWN/scripts/hydra\" gate <repo> [--fast] (the same gate, reported short, and cached when the tree already passed); a hook refuses running ./gate.sh or raw clippy by hand. Work loop, in this order: (1) hydra graph <repo> once, for the crates and their roles. (2) Before reading or changing any item: hydra ctx <name|Owner::name|path:line> <repo>. One answer gives its exact span and the read window (offset/limit), what it uses, who uses it and the tests that reach it, with the cargo test command; read only that window. (3) After editing: hydra check <repo> (compile and lint problems in changed files, each placed in its item, with the definitions it names), then the tests ctx named, then hydra mutants <repo> (changed code no test notices), then hydra gate <repo>. Also: hydra find <name>, hydra refs <name>, hydra outline <file>, hydra impact <name>, hydra grep <pattern> instead of grep/rg/cat; hydra exact <repo> once per session makes ctx type-exact (rust-analyzer), and every answer says whether it was resolved exactly or by name. hydra audit (design rules, milliseconds), hydra map <repo> --path <dir> (a Rust file over 300 lines is not read whole), hydra count <target> and hydra split <target> (merge-request size) instead of git or wc. Current state: $status"
     fi
     scratch "$CWD" && exit 0
     if cargo_root "$CWD"; then
@@ -285,7 +293,7 @@ do_prompt() {
     fi
     [ -n "$KIT" ] || exit 0
     if printf '%s' "$PROMPT" | grep -Eiq '(^|[^a-z])(rust|cargo|tokio|axum|tonic|sqlx|rustc|clippy)([^a-z]|$)|\.rs([^a-z]|$)|Cargo\.toml'; then
-        context UserPromptSubmit "Rust gate: Rust work goes through the rust-hyper-optimizer skill ($KIT_SHOWN/SKILL.md — read it first). New project: \"$KIT_SHOWN/scripts/new-project.sh\" <dir> [--name <binary>] [--no-pg], in a directory outside the kit folder. Existing repository: \"$KIT_SHOWN/scripts/adopt.sh\" <repo>. Hand-written Cargo.toml files, cargo new, and Rust edits outside a gated repository are blocked by a hook."
+        context UserPromptSubmit "Rust gate: Rust work goes through the rust-hyper-optimizer skill ($KIT_SHOWN/SKILL.md — read it first). New project: \"$KIT_SHOWN/scripts/new-project.sh\" <dir> [--kind service|lib|cli|worker|engine] [--name <binary>] [--no-pg], in a directory outside the kit folder. Existing repository: \"$KIT_SHOWN/scripts/adopt.sh\" <repo>. Hand-written Cargo.toml files, cargo new, and Rust edits outside a gated repository are blocked by a hook."
     fi
     exit 0
 }
@@ -295,7 +303,10 @@ RE_RELOCK='gate\.sh["'"'"']?[[:space:]]+(relock|baseline)([[:space:];&|]|$)'
 # Work the local speed tool does in milliseconds, which the model would otherwise do with
 # many shell steps and read back as pages of text.
 RE_GIT_COUNT='git[[:space:]]([^|;&]*[[:space:]])?diff[[:space:]][^|;&]*--(shortstat|numstat|stat)'
-RE_GATE_RUN='gate\.sh["'"'"']?([[:space:]]+fast)?[[:space:]]*($|[;&|<>]|[0-9]>)'
+# Only where gate.sh is the command being run: at the start or after a separator, after a
+# shell or wrapper (with its flags), after variable assignments. A command that merely names
+# the file (grep, sed, an editor, a copy) is not a gate run.
+RE_GATE_RUN='(^|[;&|(]|(bash|sh|zsh|time|nohup|exec)([[:space:]]+-[A-Za-z]+)*[[:space:]])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*("[^"]*gate\.sh"|'"'"'[^'"'"']*gate\.sh'"'"'|[^[:space:];&|"'"'"']*gate\.sh)([[:space:]]+(fast|mutants))?[[:space:]]*($|[;&|<>]|[0-9]>)'
 RE_CLIPPY='(^|[;&|[:space:]])cargo[[:space:]]+(\+[^[:space:]]+[[:space:]]+)?clippy([[:space:]]|$)'
 RE_CAT_ONE='^[[:space:]]*(cat|bat|less)[[:space:]]+[^|;&<>]*\.rs[[:space:]]*$'
 # A source file longer than this is read through its map, then in parts.
@@ -303,6 +314,8 @@ BIG_FILE=300
 RE_FIND_RS='(^|[;&|[:space:]])find[[:space:]][^|;&]*-name[[:space:]]+["'"'"']?\*\.rs'
 RE_WC_RS='(wc[[:space:]]+-l|xargs[[:space:]]+wc)'
 RE_CAT_ALL='(find|git[[:space:]]+ls-files)[^|]*\.rs[^|]*\|[[:space:]]*xargs[[:space:]]+(cat|head)'
+RE_PUSH_SKIP='(^|[;&|[:space:]])git[[:space:]]([^;&|]*[[:space:]])?push[[:space:]]([^;&|]*[[:space:]])?--no-verify'
+RE_HOOKS_PATH='core\.hooksPath'
 RE_CARGO_NEW='(^|[;&|[:space:]])cargo[[:space:]]+(new|init)([[:space:]]|$)'
 
 # A long Rust source file is not read whole: its map shows what it offers, and the part
@@ -325,6 +338,22 @@ big_file_check() { # big_file_check <path>
 do_pre() {
     local path dir real root rel base first
     case "$TOOL" in
+        mcp__hydra__hydra_edit | mcp__hydra__hydra_rename | mcp__hydra__hydra_rewrite)
+            # hydra's own edits land in the session's repository, or the one its `repo`
+            # argument names. They are edits like any other: only under the gate, and the
+            # repository is remembered so that the Stop hook holds the turn to the gate. hydra
+            # itself refuses policy files and ungated repositories as well; this is the guard
+            # saying it first.
+            hydra_target || deny "hydra's repo argument names no directory: $HREPO"
+            local target="$R"
+            if [ -z "$HREPO" ]; then [ "$CWD_IN_KIT" -eq 1 ] && exit 0; fi
+            switched_off "$target" && exit 0
+            if gate_root "$target"; then
+                remember "$R"
+                exit 0
+            fi
+            deny "hydra edits only repositories under the gate. Adopt this one first: \"$KIT_SHOWN/scripts/adopt.sh\" <repo>, then read AGENTS.md there."
+            ;;
         Edit | Write | MultiEdit | NotebookEdit)
             [ -n "$FILE" ] || exit 0
             case "$FILE" in
@@ -350,7 +379,7 @@ do_pre() {
                 rel="${path#"$root"/}"
                 case "$rel" in
                     gate.sh | clippy.toml | deny.toml | rust-toolchain.toml | rustfmt.toml | .cargo/config.toml | \
-                        .gate-lock | .gate-baseline | .gate-pass | .gate-run | .claude/settings.json | .claude/hooks/*)
+                        .gate-lock | .gate-baseline | .gate-pass | .gate-run | .claude/settings.json | .claude/hooks/* | .githooks/*)
                         deny "$rel is part of the locked gate policy and belongs to the repository owner. Fix the code so it satisfies the rule; do not change the rule. If the rule itself is wrong for this task, stop and ask the user (only they run ./gate.sh relock)."
                         ;;
                     .sqlx/*)
@@ -370,7 +399,7 @@ do_pre() {
                 deny "This Rust repository ($R) is not under the gate, so Rust edits here are blocked. Run: \"$KIT_SHOWN/scripts/adopt.sh\" \"$R\" (it refuses a dirty git tree: commit or stash first), then read AGENTS.md and docs/rust-kit/refactor.md there and continue. (If the user wants this repository left alone, they create .rust-gate-off in it themselves.)"
             fi
             if [ "$base" = "Cargo.toml" ]; then
-                deny "New Rust projects are scaffolded, not hand-written. Run: \"$KIT_SHOWN/scripts/new-project.sh\" <dir> [--name <binary>] [--no-pg] with a directory outside the kit folder — then read AGENTS.md there and replace the example slice. Read $KIT_SHOWN/SKILL.md first if you have not."
+                deny "New Rust projects are scaffolded, not hand-written. Run: \"$KIT_SHOWN/scripts/new-project.sh\" <dir> [--kind service|lib|cli|worker|engine] [--name <binary>] [--no-pg] with a directory outside the kit folder — then read AGENTS.md there and replace the example slice. Read $KIT_SHOWN/SKILL.md first if you have not."
             fi
             exit 0
             ;;
@@ -412,11 +441,18 @@ do_pre() {
                 fi
                 deny "./gate.sh relock and ./gate.sh baseline are the repository owner's commands: they accept a policy change or reset the lint ratchet. Do not run them to make a failure go away. Fix the code; if the policy really must change, stop and ask the user to run the command themselves."
             fi
+            # The pre-push hook is the backstop: it is neither skipped nor routed around.
+            if [[ "$CMD" =~ $RE_PUSH_SKIP ]]; then
+                deny "git push --no-verify skips the pre-push hook, the check that nothing leaves this checkout without a passing gate. Run the full gate (hydra gate) and push normally; if the push must go out unverified, the user does it."
+            fi
+            if [[ "$CMD" =~ $RE_HOOKS_PATH ]]; then
+                deny "core.hooksPath decides whether the pre-push backstop runs; it is the repository owner's setting. Leave it as it is."
+            fi
             if [[ "$CMD" =~ $RE_CARGO_NEW ]]; then
                 [ "$CWD_IN_KIT" -eq 0 ] && gate_root "$CWD" && exit 0 # a new member crate inside a gated workspace
                 scratch "$CWD" && exit 0
                 [ -n "$KIT" ] || exit 0
-                deny "New Rust projects are scaffolded, not created with cargo new. Run: \"$KIT_SHOWN/scripts/new-project.sh\" <dir> [--name <binary>] [--no-pg] with a directory outside the kit folder — then read AGENTS.md there."
+                deny "New Rust projects are scaffolded, not created with cargo new. Run: \"$KIT_SHOWN/scripts/new-project.sh\" <dir> [--kind service|lib|cli|worker|engine] [--name <binary>] [--no-pg] with a directory outside the kit folder — then read AGENTS.md there."
             fi
             if [ -n "$KIT" ]; then
                 if [[ "$CMD" =~ $RE_GIT_COUNT ]]; then
@@ -528,11 +564,38 @@ EOF
     tell_user "⚠ Rust gate NOT passed in $pending ($detail). Claude stopped with unverified changes — do not treat this work as done."
 }
 
+# After an edit: the compile and lint problems it left, placed in their items, handed back
+# without being asked for (SWE-agent's lint-on-edit, measured as fewer failed edits). Silent
+# when there are none, outside a gated repository, or without the kit's hydra.
+do_post() {
+    local root="" out
+    [ -n "$KIT" ] || exit 0
+    case "$TOOL" in
+        mcp__hydra__hydra_edit | mcp__hydra__hydra_rename | mcp__hydra__hydra_rewrite)
+            hydra_target && gate_root "$R" && root="$R"
+            ;;
+        Edit | Write | MultiEdit)
+            case "$FILE" in *.rs) ;; *) exit 0 ;; esac
+            existing_dir "${FILE%/*}"
+            gate_root "$R" && root="$R"
+            ;;
+        *) exit 0 ;;
+    esac
+    [ -n "$root" ] || exit 0
+    switched_off "$root" && exit 0
+    out="$("$KIT/scripts/hydra" check "$root" --new --budget 15 2>/dev/null)" && exit 0
+    [ -n "$out" ] || exit 0
+    # A context field holds at most 10,000 characters; the answer is kept far below that.
+    context PostToolUse "hydra check after this edit (fix these before going on):
+$(printf '%s' "$out" | head -c 2000)"
+}
+
 case "$EVENT" in
     session) do_session ;;
     prompt) do_prompt ;;
     pre) do_pre ;;
+    post) do_post ;;
     stop) do_stop ;;
-    *) echo "usage: rust-guard.sh session|prompt|pre|stop  (reads the hook JSON on stdin)" >&2 ;;
+    *) echo "usage: rust-guard.sh session|prompt|pre|post|stop  (reads the hook JSON on stdin)" >&2 ;;
 esac
 exit 0

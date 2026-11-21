@@ -9,37 +9,38 @@ edition = "2024"
 rust-version = "1.100"
 publish = false
 
-# Only crates that a member actually uses live here (cargo denies unused entries).
+# Only crates that a member actually uses live here (cargo denies unused entries). A line
+# tagged `kit:kind <kinds>` is kept only in a project of one of those kinds.
 # Verified pins + feature sets for the rest of the stack: docs/rust-kit/stack.md.
 [workspace.dependencies]
-adapters = { path = "crates/adapters" }
-domain = { path = "crates/domain" }
+adapters = { path = "crates/adapters" }  # kit:kind service
+domain = { path = "crates/domain" }  # kit:kind service,cli,worker,engine
 
-axum = { version = "0.8.9", default-features = false, features = ["json", "matched-path", "query"] }
-clap = { version = "4.6", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
+axum = { version = "0.8.9", default-features = false, features = ["json", "matched-path", "query"] }  # kit:kind service
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }  # kit:kind service,cli,worker,engine
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
-hyper = { version = "1.12", default-features = false, features = ["http1", "server"] }
-hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "server", "server-graceful", "service", "http1"] }
-metrics = { version = "0.24", default-features = false }
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
-mimalloc = { version = "0.1.52", default-features = false }
+hyper = { version = "1.12", default-features = false, features = ["http1", "server"] }  # kit:kind service
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "server", "server-graceful", "service", "http1"] }  # kit:kind service
+metrics = { version = "0.24", default-features = false }  # kit:kind service
+metrics-exporter-prometheus = { version = "0.18", default-features = false }  # kit:kind service
+mimalloc = { version = "0.1.52", default-features = false }  # kit:kind service,worker,engine
 nutype = { version = "0.8", default-features = false, features = ["std"] }
-parking_lot = { version = "0.13", default-features = false }
+parking_lot = { version = "0.13", default-features = false }  # kit:kind service
 proptest = { version = "1.12", default-features = false, features = ["std"] }
-secrecy = { version = "0.10", default-features = false }
-serde = { version = "1.0", default-features = false, features = ["std", "derive"] }
-serde_json = { version = "1.0", default-features = false, features = ["std"] }
+secrecy = { version = "0.10", default-features = false }  # kit:kind service
+serde = { version = "1.0", default-features = false, features = ["std", "derive"] }  # kit:kind service
+serde_json = { version = "1.0", default-features = false, features = ["std"] }  # kit:kind service
 # kit:pg-begin
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "uuid"] }
 # kit:pg-end
-subtle = { version = "2.6", default-features = false }
+subtle = { version = "2.6", default-features = false }  # kit:kind service
 thiserror = { version = "2.0", default-features = false, features = ["std"] }
-tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
-tokio-util = { version = "0.7.20", default-features = false, features = ["rt"] }
-tower = { version = "0.5.3", default-features = false, features = ["limit", "load-shed", "util"] }
-tower-http = { version = "0.7.1", default-features = false, features = ["limit", "request-id", "sensitive-headers", "timeout", "trace"] }
-tracing = { version = "0.1.44", default-features = false, features = ["std", "attributes", "release_max_level_info"] }
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "json", "env-filter", "smallvec", "tracing-log"] }
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util", "io-std"] }  # kit:kind service,worker
+tokio-util = { version = "0.7.20", default-features = false, features = ["rt"] }  # kit:kind service,worker
+tower = { version = "0.5.3", default-features = false, features = ["limit", "load-shed", "util"] }  # kit:kind service
+tower-http = { version = "0.7.1", default-features = false, features = ["limit", "request-id", "sensitive-headers", "timeout", "trace"] }  # kit:kind service
+tracing = { version = "0.1.44", default-features = false, features = ["std", "attributes", "release_max_level_info"] }  # kit:kind service,worker
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "json", "env-filter", "smallvec", "tracing-log"] }  # kit:kind service,worker
 uuid = { version = "1.29", default-features = false, features = ["std"] }
 
 # ── Zero-escape lints ────────────────────────────────────────────────────────

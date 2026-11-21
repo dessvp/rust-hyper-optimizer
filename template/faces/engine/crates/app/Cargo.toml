@@ -1,0 +1,25 @@
+[package]
+name = "app"
+description = "Low-latency engine: binary frames in, a single writer over a dense table, no locks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.kit]
+role = "app"
+
+[lints]
+workspace = true
+
+[dependencies]
+domain.workspace = true
+
+clap.workspace = true
+mimalloc.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[[bin]]
+name = "app"
+path = "src/main.rs"

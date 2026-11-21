@@ -57,7 +57,12 @@ hook blocks you, do what it says.
 
 ## Where code goes
 
-| Crate | Holds | Never |
+The rules follow each crate's role, not its name: `[package.metadata.kit] role = "domain"`
+(or `adapters`, `app`, `other`) in its `Cargo.toml`. Without it, a crate named `domain`,
+`adapters` or `app` has that role. A project of another shape (a library, a CLI, an engine)
+names its pure core `role = "domain"` and gets the same guarantees.
+
+| Role | Holds | Never |
 |---|---|---|
 | `domain` | entities, newtypes, state machines, pure functions, port traits | I/O, async runtime, clock, RNG, logging, wire formats |
 | `adapters` | handlers, DTOs, SQL, clients, telemetry; `TryFrom<Dto>` into domain types | business rules |
@@ -108,7 +113,10 @@ arithmetic: the gate relaxes exactly that family there and nowhere else.
   allocation, clone, `dyn` or lock; one change at a time; keep it only if the benchmark wins.
 - **Verification** (`verification.md`): each new invariant gets a proptest, each
   transition function a Kani proof, each parser of untrusted bytes a fuzz target, each
-  query path a `#[sqlx::test]`.
+  query path a `#[sqlx::test]`. The full gate then mutates the changed code of the pure
+  crates (role `domain`) and fails on every change no test notices: write the test that
+  catches it, with an oracle of its own (a property test that calls the function it checks
+  catches nothing). `#[mutants::skip]` is an escape and is counted like `#[expect]`.
 - **Existing code** (`refactor.md`): baseline first, then burn the gate's list down by category.
 
 ## Done

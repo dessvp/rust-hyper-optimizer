@@ -1,0 +1,24 @@
+[package]
+name = "app"
+description = "Command-line front end: arguments and standard input in, domain calls, results out."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.kit]
+role = "app"
+
+[lints]
+workspace = true
+
+[dependencies]
+domain.workspace = true
+
+clap.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[[bin]]
+name = "app"
+path = "src/main.rs"

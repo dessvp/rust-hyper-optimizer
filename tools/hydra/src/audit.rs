@@ -35,7 +35,7 @@ pub(crate) fn run(repo: &Path, started: Instant) -> Report {
     let layered: Vec<(Layer, &Path)> = files
         .iter()
         .filter(|relative| !relative.starts_with("docs") && !relative.starts_with(".claude"))
-        .filter_map(|relative| layer_of(relative).map(|layer| (layer, relative.as_path())))
+        .filter_map(|relative| layer_of(repo, relative).map(|layer| (layer, relative.as_path())))
         .collect();
     let sources: Vec<(Layer, String, String)> = layered
         .par_iter()
@@ -73,7 +73,10 @@ pub(crate) fn run(repo: &Path, started: Instant) -> Report {
     }
 }
 
-fn layer_of(relative: &Path) -> Option<Layer> {
+/// The layer of a source file: the role of the crate that holds its `src` directory, as the
+/// gate decides it (`[package.metadata.kit] role`, else the crate's name when that is
+/// `domain`, `adapters` or `app`).
+fn layer_of(repo: &Path, relative: &Path) -> Option<Layer> {
     let parts: Vec<&str> = relative
         .components()
         .filter_map(|part| match part {
@@ -85,12 +88,13 @@ fn layer_of(relative: &Path) -> Option<Layer> {
         })
         .collect();
     let at = parts.iter().position(|part| *part == "src")?;
-    let owner = parts.get(at.checked_sub(1)?)?;
-    match *owner {
-        "domain" => Some(Layer::Domain),
-        "adapters" => Some(Layer::Adapters),
-        "app" => Some(Layer::App),
-        _ => None,
+    let crate_dir: std::path::PathBuf = parts.iter().take(at).collect();
+    let manifest = std::fs::read_to_string(repo.join(crate_dir).join("Cargo.toml")).ok()?;
+    match crate::roles::role(&manifest)? {
+        crate::roles::Role::Domain => Some(Layer::Domain),
+        crate::roles::Role::Adapters => Some(Layer::Adapters),
+        crate::roles::Role::App => Some(Layer::App),
+        crate::roles::Role::Other => None,
     }
 }
 
@@ -180,6 +184,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hydra-audit-docs-{}", std::process::id()));
         write(
             &dir,
+            "crates/domain/Cargo.toml",
+            "[package]\nname = \"domain\"\n",
+        );
+        write(
+            &dir,
             "crates/domain/src/lib.rs",
             "lifecycle::lifecycle! {}\n",
         );
@@ -201,6 +210,54 @@ mod tests {
             "//! Machine: m because r\nlifecycle::lifecycle! {}\n",
         );
         assert_eq!(run(&dir, Instant::now()).code, 0);
+    }
+
+    #[test]
+    fn the_role_not_the_name_decides_which_rules_apply() {
+        let dir = std::env::temp_dir().join(format!("hydra-audit-roles-{}", std::process::id()));
+        // A pure core under another name is held to the Machine rule.
+        write(
+            &dir,
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"matching-core\"\n[package.metadata.kit]\nrole = \"domain\"\n",
+        );
+        write(&dir, "crates/core/src/lib.rs", "lifecycle::lifecycle! {}\n");
+        // An edge under another name owns its data.
+        write(
+            &dir,
+            "crates/gateway/Cargo.toml",
+            "[package]\nname = \"gateway\"\n[package.metadata.kit]\nrole = \"adapters\"\n",
+        );
+        write(
+            &dir,
+            "crates/gateway/src/lib.rs",
+            "pub struct View<'a>(&'a str);\n",
+        );
+        // A crate named app that declares itself `other` is not checked.
+        write(
+            &dir,
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\n[package.metadata.kit]\nrole = \"other\"\n",
+        );
+        write(
+            &dir,
+            "crates/app/src/lib.rs",
+            "pub struct Free<'a>(&'a str);\n",
+        );
+        let report = run(&dir, Instant::now());
+        assert_eq!(report.code, 1, "{}", report.text);
+        assert!(
+            report.text.contains("crates/core/src/lib.rs"),
+            "{}",
+            report.text
+        );
+        assert!(
+            report.text.contains("crates/gateway/src/lib.rs:1"),
+            "{}",
+            report.text
+        );
+        assert!(!report.text.contains("crates/app/"), "{}", report.text);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

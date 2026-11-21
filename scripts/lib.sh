@@ -16,6 +16,24 @@ strip_markers() { # strip_markers <file> <pg: 1|0>
     rm -f "$1.kit-tmp"
 }
 
+# Workspace dependency lines tagged `# kit:kind <kind>[,<kind>…]` exist only in projects of
+# those kinds (cargo refuses an unused workspace dependency). The tag itself is removed.
+strip_kinds() { # strip_kinds <file> <kind>
+    awk -v kind="$2" '
+        match($0, /[[:space:]]*# kit:kind [a-z,]+[[:space:]]*$/) {
+            kinds = substr($0, RSTART, RLENGTH)
+            sub(/^[[:space:]]*# kit:kind /, "", kinds)
+            sub(/[[:space:]]*$/, "", kinds)
+            if (index("," kinds ",", "," kind ",") == 0) next
+            print substr($0, 1, RSTART - 1)
+            next
+        }
+        { print }
+    ' "$1" >"$1.kit-tmp"
+    cat "$1.kit-tmp" >"$1"
+    rm -f "$1.kit-tmp"
+}
+
 strip_tree() { # strip_tree <dir> <pg: 1|0>
     find "$1" -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.yml' -o -name '*.sql' \) \
         -not -path '*/.sqlx/*' | while IFS= read -r file; do
@@ -110,4 +128,24 @@ install_agent_hooks() { # install_agent_hooks <kit> <project>
     mkdir -p "$2/.claude/hooks"
     cp "$1/hooks/rust-guard.sh" "$2/.claude/hooks/rust-guard.sh"
     chmod +x "$2/.claude/hooks/rust-guard.sh"
+}
+
+# The backstop that needs no forge: a pre-push hook that refuses to send anything the full
+# gate has not passed. Git runs it from .githooks/ once core.hooksPath points there. A
+# repository that already routes its hooks elsewhere keeps its setting and is told how to
+# chain the gate's hook in.
+install_git_backstop() { # install_git_backstop <kit> <project>
+    local project="${2:?}" current
+    mkdir -p "$project/.githooks"
+    if [ ! -e "$project/.githooks/pre-push" ]; then
+        cp "$1/template/.githooks/pre-push" "$project/.githooks/pre-push"
+        chmod +x "$project/.githooks/pre-push"
+    fi
+    git -C "$project" rev-parse --git-dir >/dev/null 2>&1 || return 0
+    current="$(git -C "$project" config --get core.hooksPath 2>/dev/null || true)"
+    if [ -z "$current" ] || [ "$current" = ".githooks" ]; then
+        git -C "$project" config core.hooksPath .githooks
+    else
+        echo "note: core.hooksPath is already $current; add .githooks/pre-push to it so pushes need a passing gate" >&2
+    fi
 }

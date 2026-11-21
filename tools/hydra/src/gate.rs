@@ -13,24 +13,59 @@ use crate::state;
 /// Lines of a failure section printed at most.
 const MAX_SECTION_LINES: usize = 60;
 
-pub(crate) fn run(repo: &Path, fast: bool, started: Instant) -> Result<Report> {
+/// Which run of the gate: the full gate, its inner loop, or only its mutation step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Full,
+    Fast,
+    Mutants,
+}
+
+impl Mode {
+    /// The argument the gate takes, if any.
+    const fn arg(self) -> Option<&'static str> {
+        match self {
+            Self::Full => None,
+            Self::Fast => Some("fast"),
+            Self::Mutants => Some("mutants"),
+        }
+    }
+
+    const fn record(self) -> &'static str {
+        match self {
+            Self::Full => "gate-full.verdict",
+            Self::Fast => "gate-fast.verdict",
+            Self::Mutants => "gate-mutants.verdict",
+        }
+    }
+}
+
+pub(crate) fn run(repo: &Path, mode: Mode, started: Instant) -> Result<Report> {
+    run_fixing(repo, mode, true, started)
+}
+
+/// The gate, with or without clippy's mechanical fixes. Without them (`GATE_NO_FIX=1`), the
+/// gate only reports: in an adopted repository a fixing run can rewrite whole files, which a
+/// scoped task should not do as a side effect of a check.
+pub(crate) fn run_fixing(repo: &Path, mode: Mode, fix: bool, started: Instant) -> Result<Report> {
     let dir = state::dir_for(repo)?;
-    run_in(repo, &dir, fast, started)
+    NO_FIX.set(!fix);
+    run_in(repo, &dir, mode, started)
+}
+
+thread_local! {
+    static NO_FIX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `run` with the state directory given, so that tests keep to their own.
-fn run_in(repo: &Path, dir: &Path, fast: bool, started: Instant) -> Result<Report> {
+fn run_in(repo: &Path, dir: &Path, mode: Mode, started: Instant) -> Result<Report> {
     let script = repo.join("gate.sh");
     if !script.is_file() {
         return Err(Error::usage(
             "no gate.sh in the repository: there is no gate to run",
         ));
     }
-    let record = dir.join(if fast {
-        "gate-fast.verdict"
-    } else {
-        "gate-full.verdict"
-    });
+    let record = dir.join(mode.record());
     let before = fingerprint::compute(repo, dir).digest;
     if let Some(verdict) = cached(&record, &before) {
         return Ok(Report::ok(format!(
@@ -41,8 +76,11 @@ fn run_in(repo: &Path, dir: &Path, fast: bool, started: Instant) -> Result<Repor
 
     let mut command = Command::new("bash");
     command.arg(&script).current_dir(repo).stdin(Stdio::null());
-    if fast {
-        command.arg("fast");
+    if NO_FIX.get() {
+        command.env("GATE_NO_FIX", "1");
+    }
+    if let Some(arg) = mode.arg() {
+        command.arg(arg);
     }
     let output = command.output()?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -78,7 +116,16 @@ fn run_in(repo: &Path, dir: &Path, fast: bool, started: Instant) -> Result<Repor
                 .extend(stderr.lines().take(MAX_SECTION_LINES).map(str::to_owned));
         }
     }
-    let mut lines = summary.lines;
+    let mut lines = if code == 0 {
+        summary.lines
+    } else {
+        // Each problem gets the item it sits in and the exact lines to read; without an index
+        // the lines are shown as the gate printed them.
+        match crate::query::open_items(repo) {
+            Ok(index) => placed(&summary.lines, &index),
+            Err(_) => summary.lines,
+        }
+    };
     if let Some(times) = summary.times {
         lines.push(times);
     }
@@ -90,6 +137,52 @@ fn run_in(repo: &Path, dir: &Path, fast: bool, started: Instant) -> Result<Repor
         text: lines.join("\n"),
         code,
     })
+}
+
+/// `path:line:col …` lines and compile errors' ` --> path:line:col` lines, followed by where
+/// that is: `  ↳ fn name 10-40 · read offset=9 limit=31`.
+fn placed(lines: &[String], index: &crate::index::Index) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        out.push(line.clone());
+        let location = line
+            .trim_start()
+            .strip_prefix("--> ")
+            .unwrap_or(line)
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        let mut parts = location.splitn(3, ':');
+        let (Some(path), Some(number)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Ok(number) = number.parse::<u32>() else {
+            continue;
+        };
+        let Some(file) = index.files.iter().find(|file| file.path == path) else {
+            continue;
+        };
+        let holder = file
+            .items
+            .iter()
+            .filter(|item| {
+                item.kind != crate::index::Kind::Variant
+                    && item.start <= number
+                    && number <= item.end
+            })
+            .min_by_key(|item| item.end.saturating_sub(item.start));
+        if let Some(item) = holder {
+            out.push(format!(
+                "  ↳ {} {} {}-{} · {}",
+                item.kind.name(),
+                item.qualified(),
+                item.start,
+                item.end,
+                item.window()
+            ));
+        }
+    }
+    out
 }
 
 /// The recorded verdict line when it was recorded at exactly this fingerprint.
@@ -126,6 +219,10 @@ fn summarise(output: &str) -> Summary {
         } else if line.starts_with("GATE PASS")
             || line.starts_with("GATE FAIL")
             || line.starts_with("GATE BLOCKED")
+            || line.starts_with("MUTANTS PASS")
+            || line.starts_with("MUTANTS FAIL")
+            || line.starts_with("ARCH PASS")
+            || line.starts_with("ARCH FAIL")
         {
             summary.verdict = Some(line.to_owned());
             in_section = false;
@@ -200,7 +297,7 @@ mod tests {
     #[test]
     fn a_pass_is_cached_until_something_changes() {
         let (repo, state, count) = fixture("gate-cache", 0);
-        let first = run_in(&repo, &state, false, Instant::now()).unwrap();
+        let first = run_in(&repo, &state, Mode::Full, Instant::now()).unwrap();
         assert_eq!(first.code, 0);
         assert!(
             first
@@ -212,7 +309,7 @@ mod tests {
         assert!(!first.text.contains("chatter"), "{}", first.text);
         assert_eq!(runs(&count), 1);
 
-        let second = run_in(&repo, &state, false, Instant::now()).unwrap();
+        let second = run_in(&repo, &state, Mode::Full, Instant::now()).unwrap();
         assert_eq!(second.code, 0);
         assert!(
             second
@@ -225,26 +322,26 @@ mod tests {
 
         // The gate rewrote src/lib.rs on the first run; the record is of the rewritten tree.
         std::fs::write(repo.join("src/lib.rs"), "pub fn g() {}\n").unwrap();
-        run_in(&repo, &state, false, Instant::now()).unwrap();
+        run_in(&repo, &state, Mode::Full, Instant::now()).unwrap();
         assert_eq!(runs(&count), 2, "a changed source invalidates");
 
         // The fast gate has a record of its own.
-        run_in(&repo, &state, true, Instant::now()).unwrap();
+        run_in(&repo, &state, Mode::Fast, Instant::now()).unwrap();
         assert_eq!(runs(&count), 3);
         assert_eq!(
             std::fs::read_to_string(&count).unwrap().lines().last(),
             Some("fast")
         );
-        run_in(&repo, &state, true, Instant::now()).unwrap();
+        run_in(&repo, &state, Mode::Fast, Instant::now()).unwrap();
         assert_eq!(runs(&count), 3);
     }
 
     #[test]
     fn a_change_to_the_gate_or_its_lock_invalidates() {
         let (repo, state, count) = fixture("gate-policy", 0);
-        run_in(&repo, &state, false, Instant::now()).unwrap();
+        run_in(&repo, &state, Mode::Full, Instant::now()).unwrap();
         std::fs::write(repo.join(".gate-lock"), "locked\n").unwrap();
-        run_in(&repo, &state, false, Instant::now()).unwrap();
+        run_in(&repo, &state, Mode::Full, Instant::now()).unwrap();
         assert_eq!(runs(&count), 2);
         std::fs::write(
             repo.join("gate.sh"),
@@ -254,14 +351,14 @@ mod tests {
             ),
         )
         .unwrap();
-        run_in(&repo, &state, false, Instant::now()).unwrap();
+        run_in(&repo, &state, Mode::Full, Instant::now()).unwrap();
         assert_eq!(runs(&count), 3);
     }
 
     #[test]
     fn a_failure_prints_its_section_and_is_never_cached() {
         let (repo, state, count) = fixture("gate-fail", 1);
-        let first = run_in(&repo, &state, false, Instant::now()).unwrap();
+        let first = run_in(&repo, &state, Mode::Full, Instant::now()).unwrap();
         assert_eq!(first.code, 1);
         let lines: Vec<&str> = first.text.lines().collect();
         assert_eq!(
@@ -270,7 +367,13 @@ mod tests {
             "{}",
             first.text
         );
-        assert!(first.text.contains("src/lib.rs:1:1 [clippy::x] bad"));
+        assert!(
+            first
+                .text
+                .contains("src/lib.rs:1:1 [clippy::x] bad\n  ↳ fn f 1-1 · read offset=1 limit=1"),
+            "{}",
+            first.text
+        );
         assert!(first.text.contains("times: lint 1s"));
         assert!(
             lines
@@ -279,16 +382,16 @@ mod tests {
         );
         assert!(!first.text.contains("compiling"));
         assert!(!first.text.contains("Fix what is listed"));
-        run_in(&repo, &state, false, Instant::now()).unwrap();
+        run_in(&repo, &state, Mode::Full, Instant::now()).unwrap();
         assert_eq!(runs(&count), 2, "a failure is run again");
     }
 
     #[test]
     fn a_failure_removes_an_earlier_record_and_exit_codes_pass_through() {
         let (repo, state, count) = fixture("gate-flip", 0);
-        run_in(&repo, &state, false, Instant::now()).unwrap();
+        run_in(&repo, &state, Mode::Full, Instant::now()).unwrap();
         write_gate(&repo, &count, 1);
-        let failed = run_in(&repo, &state, false, Instant::now()).unwrap();
+        let failed = run_in(&repo, &state, Mode::Full, Instant::now()).unwrap();
         assert_eq!(failed.code, 1);
         assert!(!state.join("gate-full.verdict").exists());
         std::fs::write(
@@ -296,7 +399,7 @@ mod tests {
             "echo 'A gate run is already in progress in this checkout (pid 1).'\nexit 3\n",
         )
         .unwrap();
-        let busy = run_in(&repo, &state, false, Instant::now()).unwrap();
+        let busy = run_in(&repo, &state, Mode::Full, Instant::now()).unwrap();
         assert_eq!(busy.code, 3);
         assert!(busy.text.contains("already in progress"), "{}", busy.text);
     }
@@ -305,7 +408,9 @@ mod tests {
     fn no_gate_is_a_usage_error() {
         let (repo, state, _) = fixture("gate-none", 0);
         std::fs::remove_file(repo.join("gate.sh")).unwrap();
-        let error = run_in(&repo, &state, false, Instant::now()).err().unwrap();
+        let error = run_in(&repo, &state, Mode::Full, Instant::now())
+            .err()
+            .unwrap();
         assert_eq!(error.code(), 2);
     }
 

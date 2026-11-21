@@ -98,3 +98,24 @@ pub trait OrderRepo: Send + Sync + 'static {
         limit: PageLimit,
     ) -> impl Future<Output = Result<Page, Self::Error>> + Send;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Cursor, PageLimit};
+
+    #[test]
+    fn a_cursor_gives_back_the_position_it_was_made_from() {
+        for raw in [i64::MIN, -1, 0, 1, 42, i64::MAX] {
+            assert_eq!(Cursor::new(raw).get(), raw);
+        }
+        assert!(Cursor::new(1) < Cursor::new(2));
+    }
+
+    #[test]
+    fn a_page_is_never_empty_or_unbounded() {
+        assert!(PageLimit::try_new(0).is_err());
+        assert!(PageLimit::try_new(1).is_ok());
+        assert!(PageLimit::try_new(100).is_ok());
+        assert!(PageLimit::try_new(101).is_err());
+    }
+}

@@ -4,20 +4,42 @@
 # the build output live in the cache directory, and the tool's own records in its state
 # directory (HYDRA_STATE, default ~/.local/state/hydra).
 #
-#   scripts/hydra fp [repo]               fingerprint of sources, manifests, lock and SQL
-#   scripts/hydra map [repo]              the public surface, one line per item
-#   scripts/hydra count <target> [repo]   changed lines against <target>
-#   scripts/hydra check [repo] [--base <branch>]
-#                                         the gate's clippy passes, only the problems in files
-#                                         that changed (against <branch>, uncommitted, untracked)
-#   scripts/hydra split <target> [repo] [--files]
-#                                         merge-request split proposal: parts of about 1,500-2,000 lines
-#   scripts/hydra gate [repo] [--fast]    ./gate.sh with a short report; a pass that is still true
-#                                         (same fingerprint, gate.sh and lock included) is cached
+#   scripts/hydra --help                  every command, one line each. The ones the model works with:
+#   scripts/hydra ctx <name|Owner::name|path:line> [repo]   one item: window, uses, users, tests
+#   scripts/hydra brief [repo]            the change in progress: items, what it can break, tests
+#   scripts/hydra check [repo] [--path P] [--lint L]   compile and lint problems, placed
+#   scripts/hydra exact [repo]            make answers type-exact (rust-analyzer, seconds)
+#   scripts/hydra rename <item> <new> [repo] [--apply]   a type-exact rename everywhere
+#   scripts/hydra gate [repo] [--fast]    the gate, reported short and cached
 set -eu
-KIT="$(cd -P "$(dirname "$0")/.." && pwd)"
+# Everything up to the exec uses shell builtins only: a warm call costs a few stat calls, not
+# a process per step. (cd -P resolves the skills link to the kit's real folder.)
+HERE="$PWD"
+cd -P "${0%/*}/.." && KIT="$PWD" && cd "$HERE"
 SRC="$KIT/tools/hydra"
 CACHE="${HYDRA_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/rust-hyper-optimizer}"
+CURRENT="$CACHE/bin/hydra-current"
+# Fast path: the current build is newer than every source file.
+if [ -x "$CURRENT" ]; then
+    stale=0
+    for f in "$SRC/Cargo.toml" "$SRC/Cargo.lock" "$SRC/rust-toolchain.toml" "$SRC"/src/*.rs; do
+        if [ "$f" -nt "$CURRENT" ]; then stale=1; break; fi
+    done
+    [ "$stale" -eq 0 ] && exec "$CURRENT" "$@"
+    # An MCP client gives a server seconds to start, and a build takes longer: serve from the
+    # build there is, and build the new one beside it for the next session.
+    if [ "${1:-}" = "mcp" ] && [ "${HYDRA_REBUILD:-}" != "now" ]; then
+        mkdir -p "$CACHE"
+        (HYDRA_REBUILD=now nohup "$0" --help >"$CACHE/rebuild.log" 2>&1 &)
+        exec "$CURRENT" "$@"
+    fi
+fi
+# Slow path: name the build by the sources' content, build it if it does not exist yet. A mark
+# of the moment the sources were read: the build is as new as that, never as its copy.
+mkdir -p "$CACHE/bin"
+MARK="$CACHE/bin/.read-$$"
+: >"$MARK"
+trap 'rm -f "$MARK"' EXIT
 KEY="$(cat "$SRC/Cargo.toml" "$SRC/Cargo.lock" "$SRC/rust-toolchain.toml" "$SRC"/src/*.rs | cksum | awk '{ print $1 "-" $2 }')"
 BIN="$CACHE/bin/hydra-$KEY"
 if [ ! -x "$BIN" ]; then
@@ -29,6 +51,12 @@ if [ ! -x "$BIN" ]; then
     cp "$CACHE/hydra-target/release/hydra" "$TMP"
     mv -f "$TMP" "$BIN"
     # Older builds are of no use any more.
-    for old in "$CACHE"/bin/hydra-*; do [ "$old" = "$BIN" ] || rm -f "$old"; done
+    for old in "$CACHE"/bin/hydra-*; do
+        case "$old" in "$BIN" | "$CURRENT" | "$CURRENT".*) ;; *) rm -f "$old" ;; esac
+    done
 fi
-exec "$BIN" "$@"
+# The current build takes the time its sources were read: a source changed while it was being
+# built is newer, so the next call builds again instead of running stale code.
+cp "$BIN" "$CURRENT.$$" && touch -r "$MARK" "$CURRENT.$$" && mv -f "$CURRENT.$$" "$CURRENT"
+rm -f "$MARK"
+exec "$CURRENT" "$@"

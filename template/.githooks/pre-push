@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# pre-push: nothing leaves this checkout that the full gate has not passed.
+#
+# Installed by the kit (git config core.hooksPath .githooks). It is part of the gate's locked
+# policy: an edit to it fails the gate until the owner runs ./gate.sh relock.
+#
+# A push is allowed when every ref it sends is the checked-out commit, the working tree holds
+# nothing uncommitted or untracked, and `./gate.sh verified` says that tree is exactly what
+# passed the full gate. Deleting a remote ref is always allowed.
+set -u
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 1
+cd "$root" || exit 1
+[ -x ./gate.sh ] || exit 0
+
+head="$(git rev-parse HEAD 2>/dev/null)" || {
+    echo "pre-push: there is no commit to push yet."
+    exit 1
+}
+zero="0000000000000000000000000000000000000000"
+while read -r local_ref local_sha remote_ref remote_sha; do
+    : "$remote_ref" "$remote_sha"
+    [ "$local_sha" = "$zero" ] && continue # a deletion
+    if [ "$local_sha" != "$head" ]; then
+        echo "pre-push: $local_ref is not the checked-out commit, so the gate has not judged it."
+        echo "Check it out, run the full gate there, and push it from there."
+        exit 1
+    fi
+done
+
+if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+    echo "pre-push: the working tree has uncommitted or untracked changes, so what the gate"
+    echo "judged is not what would be pushed. Commit or stash them, run the full gate, push again."
+    git status --short 2>/dev/null | head -10
+    exit 1
+fi
+
+if ! verdict="$(./gate.sh verified)"; then
+    echo "pre-push: $verdict"
+    echo "Run the full gate (./gate.sh, or hydra gate) until it prints GATE PASS, then push again."
+    exit 1
+fi
+echo "pre-push: $verdict"
+exit 0

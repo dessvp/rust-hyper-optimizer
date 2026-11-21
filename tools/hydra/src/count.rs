@@ -1,6 +1,7 @@
 //! Changed lines against a target branch, counted the way the kit's rules say: lines added
 //! plus lines removed, without generated files and without files that are only deleted.
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
@@ -88,25 +89,102 @@ fn new_path(name: &str) -> String {
 
 pub(crate) fn run(target: &str, repo: &Path, started: Instant) -> Result<String> {
     let mut files = per_file(target, repo)?;
-    let added = files
-        .iter()
-        .fold(0_u64, |sum, file| sum.saturating_add(file.added));
-    let removed = files
-        .iter()
-        .fold(0_u64, |sum, file| sum.saturating_add(file.removed));
+    let (added, removed) = totals(&files);
     files.sort_by_key(|file| std::cmp::Reverse(file.lines()));
     let largest: Vec<String> = files
         .iter()
         .take(3)
         .map(|file| format!("{}({})", file.path, file.lines()))
         .collect();
-    Ok(format!(
-        "count {} lines (+{added} -{removed}) in {} files; largest {} {}",
+    let mut out = format!(
+        "count {} lines (+{added} -{removed}) in {} files committed against {target}",
         added.saturating_add(removed),
         files.len(),
-        largest.join(" "),
-        elapsed(started)
-    ))
+    );
+    if !largest.is_empty() {
+        write!(out, "; largest {}", largest.join(" ")).ok();
+    }
+    // Work not committed yet is what an agent usually means by "my change": counted apart, so
+    // the merge-request count above stays what a reviewer will see.
+    let worktree = with_worktree(target, repo)?;
+    let (w_added, w_removed) = totals(&worktree);
+    if (w_added, w_removed, worktree.len()) != (added, removed, files.len()) {
+        write!(
+            out,
+            "; with uncommitted and untracked work: {} lines (+{w_added} -{w_removed}) in {} files",
+            w_added.saturating_add(w_removed),
+            worktree.len()
+        )
+        .ok();
+    }
+    out.push(' ');
+    out.push_str(&elapsed(started));
+    Ok(out)
+}
+
+fn totals(files: &[FileCount]) -> (u64, u64) {
+    files.iter().fold((0_u64, 0_u64), |(a, r), file| {
+        (a.saturating_add(file.added), r.saturating_add(file.removed))
+    })
+}
+
+/// The change from where the work left `target` to the working tree, untracked files
+/// included (each counted as added lines), with the same exclusions as the committed count.
+fn with_worktree(target: &str, repo: &Path) -> Result<Vec<FileCount>> {
+    let base = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["merge-base", target, "HEAD"])
+        .output()?;
+    let from = if base.status.success() {
+        String::from_utf8_lossy(&base.stdout).trim().to_owned()
+    } else {
+        target.to_owned()
+    };
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["diff", "--numstat", "--diff-filter=d", &from])
+        .args(["--", ".", ":!*.lock", ":!.sqlx", ":!docs/rust-kit"])
+        .output()?;
+    let mut files: Vec<FileCount> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let (Some(a), Some(r), Some(name)) = (fields.next(), fields.next(), fields.next())
+            else {
+                return None;
+            };
+            Some(FileCount {
+                added: a.parse::<u64>().unwrap_or(0),
+                removed: r.parse::<u64>().unwrap_or(0),
+                path: new_path(name),
+            })
+        })
+        .collect();
+    let untracked = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ".",
+            ":!*.lock",
+            ":!.sqlx",
+            ":!docs/rust-kit",
+        ])
+        .output()?;
+    for path in String::from_utf8_lossy(&untracked.stdout).lines() {
+        let lines = std::fs::read_to_string(repo.join(path)).map_or(0, |text| text.lines().count());
+        files.push(FileCount {
+            added: u64::try_from(lines).unwrap_or(u64::MAX),
+            removed: 0,
+            path: path.to_owned(),
+        });
+    }
+    Ok(files)
 }
 
 #[cfg(test)]

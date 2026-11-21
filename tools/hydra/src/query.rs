@@ -1,0 +1,1004 @@
+//! Questions answered from the code index, each in as few lines as carry the answer: where an
+//! item is (`find`), where it is used (`refs`), what a file holds (`outline`), what a change
+//! to it can reach (`impact`), and how the workspace hangs together (`graph`).
+//!
+//! Every location is `path:start-end` or `path:line:column`, so the reader opens exactly the
+//! lines it needs (an offset and a limit) and nothing else. Every answer has a line budget:
+//! over it, the answer says how much was left out and how to narrow it.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt::Write as _;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::Instant;
+
+use crate::error::{Error, Result};
+use crate::fingerprint::elapsed;
+use crate::index::{self, File, Index, Item, Kind};
+use crate::roles;
+use crate::state;
+use crate::walk;
+
+/// What narrows an answer.
+pub(crate) struct Options {
+    /// Only files whose path starts with this.
+    pub(crate) path: Option<String>,
+    /// Only items of this kind.
+    pub(crate) kind: Option<Kind>,
+    /// Lines of answer at most; 0 means no limit.
+    pub(crate) budget: usize,
+    /// How far `impact` follows uses of uses.
+    pub(crate) depth: usize,
+}
+
+impl Options {
+    pub(crate) const DEFAULT_BUDGET: usize = 60;
+    pub(crate) const DEFAULT_DEPTH: usize = 3;
+
+    fn keeps(&self, file: &File) -> bool {
+        self.path
+            .as_deref()
+            .map(|prefix| prefix.trim_start_matches("./"))
+            .is_none_or(|prefix| file.path.starts_with(prefix))
+    }
+}
+
+thread_local! {
+    /// The last index loaded in this process, with whether it holds references. A resident
+    /// process (`hydra mcp`) answers from it while it still holds; a one-shot command loads once
+    /// and never asks again.
+    static CACHE: std::cell::RefCell<Option<(std::path::PathBuf, bool, Rc<Index>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The index of `repo`, from memory when it still holds, else from the state directory.
+pub(crate) fn open(repo: &Path) -> Result<Rc<Index>> {
+    cached(repo, true)
+}
+
+/// The index without references, for answers that only need items (faster when warm).
+pub(crate) fn open_items(repo: &Path) -> Result<Rc<Index>> {
+    cached(repo, false)
+}
+
+fn cached(repo: &Path, with_refs: bool) -> Result<Rc<Index>> {
+    let kept = CACHE.with_borrow(|cache| {
+        cache
+            .as_ref()
+            .filter(|(path, refs, _)| path == repo && (*refs || !with_refs))
+            .map(|(_, _, index)| Rc::clone(index))
+    });
+    if let Some(index) = kept
+        && index.still_fresh(repo)
+    {
+        return Ok(index);
+    }
+    let dir = state::dir_for(repo)?;
+    let index = Rc::new(if with_refs {
+        index::load(repo, &dir)
+    } else {
+        index::load_items(repo, &dir)
+    });
+    CACHE.set(Some((repo.to_path_buf(), with_refs, Rc::clone(&index))));
+    Ok(index)
+}
+
+/// The last line of every answer: what was searched, how long it took, what it costs to read.
+pub(crate) fn footer(out: &mut String, what: &str, index: &Index, started: Instant) {
+    let tokens = out.len().div_ceil(4);
+    write!(
+        out,
+        "{what} · {} files indexed ({} parsed now) {} ~{tokens} tokens{}",
+        index.files.len(),
+        index.parsed_now,
+        elapsed(started),
+        index.note
+    )
+    .ok();
+}
+
+/// Lines shown so far against the budget; `false` once it is spent.
+struct Budget {
+    left: usize,
+    unlimited: bool,
+    dropped: usize,
+}
+
+impl Budget {
+    fn new(lines: usize) -> Self {
+        Self {
+            left: lines,
+            unlimited: lines == 0,
+            dropped: 0,
+        }
+    }
+
+    fn take(&mut self) -> bool {
+        if self.unlimited {
+            return true;
+        }
+        if let Some(left) = self.left.checked_sub(1) {
+            self.left = left;
+            true
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+            false
+        }
+    }
+
+    fn note(&self, out: &mut String, how: &str) {
+        if self.dropped > 0 {
+            writeln!(out, "… {} more not shown: {how}", self.dropped).ok();
+        }
+    }
+}
+
+/// `name`, `Owner::name`, or `~text` (any item whose qualified name contains `text`, in any
+/// case).
+pub(crate) fn matches(item: &Item, query: &str) -> bool {
+    if let Some(text) = query.strip_prefix('~') {
+        return item
+            .qualified()
+            .to_lowercase()
+            .contains(&text.to_lowercase());
+    }
+    match query.rsplit_once("::") {
+        Some((owner, name)) => item.name == name && item.owner == owner,
+        None => item.name == query,
+    }
+}
+
+pub(crate) fn item_line(file: &File, item: &Item) -> String {
+    let visibility = if item.public { "pub " } else { "" };
+    let test = if item.test { " [test]" } else { "" };
+    format!(
+        "{}:{}-{} {visibility}{} {}{test}  {}",
+        file.path,
+        item.start,
+        item.end,
+        item.kind.name(),
+        item.qualified(),
+        item.signature
+    )
+}
+
+// ── find ─────────────────────────────────────────────────────────────────────
+
+pub(crate) fn find(
+    repo: &Path,
+    query: &str,
+    options: &Options,
+    started: Instant,
+) -> Result<String> {
+    let index = open_items(repo)?;
+    let mut out = String::new();
+    let mut budget = Budget::new(options.budget);
+    let mut count = 0_usize;
+    for (file, item) in index.items() {
+        if options.keeps(file)
+            && options.kind.is_none_or(|kind| kind == item.kind)
+            && matches(item, query)
+        {
+            count = count.saturating_add(1);
+            if budget.take() {
+                writeln!(out, "{}", item_line(file, item)).ok();
+            }
+        }
+    }
+    budget.note(&mut out, "narrow with --kind <kind> or --path <dir>");
+    unparsed(&mut out, &index, options);
+    footer(
+        &mut out,
+        &format!("find {query}: {count} items"),
+        &index,
+        started,
+    );
+    Ok(out)
+}
+
+/// Files that do not parse cannot answer; say which, so silence is never mistaken for absence.
+pub(crate) fn unparsed(out: &mut String, index: &Index, options: &Options) {
+    let bad: Vec<&str> = index
+        .files
+        .iter()
+        .filter(|file| !file.parsed && options.keeps(file))
+        .map(|file| file.path.as_str())
+        .collect();
+    if !bad.is_empty() {
+        writeln!(
+            out,
+            "not indexed ({} files do not parse): {}",
+            bad.len(),
+            bad.iter().take(5).copied().collect::<Vec<_>>().join(", ")
+        )
+        .ok();
+    }
+}
+
+// ── refs ─────────────────────────────────────────────────────────────────────
+
+pub(crate) fn refs(
+    repo: &Path,
+    query: &str,
+    options: &Options,
+    started: Instant,
+) -> Result<String> {
+    let index = open(repo)?;
+    // `Owner::name` narrows uses to the name; the owner is shown in the definitions line.
+    let name = query.rsplit("::").next().unwrap_or(query);
+    let definitions = index
+        .items()
+        .filter(|(_, item)| matches(item, query))
+        .count();
+    let wanted = index.id(name);
+    let mut out = String::new();
+    let mut budget = Budget::new(options.budget);
+    let mut total = 0_usize;
+    let mut holders: HashSet<(usize, Option<u32>)> = HashSet::new();
+    let mut files = 0_usize;
+    for (at, file) in index.files.iter().enumerate() {
+        if !options.keeps(file) {
+            continue;
+        }
+        // One line per source line: `L12:5,30 in fn make`.
+        let mut lines: BTreeMap<u32, (Vec<u32>, Option<u32>)> = BTreeMap::new();
+        let Some(id) = wanted else { break };
+        for reference in file.refs.iter().filter(|r| r.name == id) {
+            let entry = lines
+                .entry(reference.line)
+                .or_insert_with(|| (Vec::new(), reference.item));
+            entry.0.push(reference.column);
+            total = total.saturating_add(1);
+            holders.insert((at, reference.item));
+        }
+        if lines.is_empty() {
+            continue;
+        }
+        files = files.saturating_add(1);
+        if budget.take() {
+            writeln!(out, "{}", file.path).ok();
+        }
+        for (line, (columns, holder)) in &lines {
+            if !budget.take() {
+                continue;
+            }
+            let columns: Vec<String> = columns.iter().map(u32::to_string).collect();
+            let within = holder
+                .and_then(|h| file.items.get(usize::try_from(h).ok()?))
+                .map_or_else(String::new, |item| {
+                    let test = if item.test { " [test]" } else { "" };
+                    format!(" in {} {}{test}", item.kind.name(), item.qualified())
+                });
+            writeln!(out, "  L{line}:{}{within}", columns.join(",")).ok();
+        }
+    }
+    budget.note(&mut out, "narrow with --path <dir>");
+    unparsed(&mut out, &index, options);
+    footer(
+        &mut out,
+        &format!(
+            "refs {name}: {total} uses in {} items, {files} files; {definitions} definitions",
+            holders.len()
+        ),
+        &index,
+        started,
+    );
+    Ok(out)
+}
+
+// ── outline ──────────────────────────────────────────────────────────────────
+
+pub(crate) fn outline(
+    repo: &Path,
+    target: &str,
+    options: &Options,
+    started: Instant,
+) -> Result<String> {
+    let index = open_items(repo)?;
+    let target = target.trim_start_matches("./");
+    let wanted: Vec<&File> = index
+        .files
+        .iter()
+        .filter(|file| {
+            file.path == target
+                || file
+                    .path
+                    .starts_with(&format!("{}/", target.trim_end_matches('/')))
+        })
+        .collect();
+    if wanted.is_empty() {
+        return Err(Error::usage(&format!(
+            "no indexed Rust file at or under {target} (paths are relative to the repository)"
+        )));
+    }
+    let mut out = String::new();
+    let mut budget = Budget::new(options.budget);
+    for file in &wanted {
+        if budget.take() {
+            let note = if file.parsed { "" } else { " (does not parse)" };
+            writeln!(out, "{} ({} lines){note}", file.path, file.lines).ok();
+        }
+        // Enclosing items (`impl`, `mod`, `trait`) indent what they contain; variants are
+        // folded into their enum's line.
+        let mut open: Vec<u32> = Vec::new();
+        for item in &file.items {
+            if item.kind == Kind::Variant || options.kind.is_some_and(|kind| kind != item.kind) {
+                continue;
+            }
+            while open.last().is_some_and(|end| item.start > *end) {
+                open.pop();
+            }
+            let depth = open.len().saturating_add(1);
+            if matches!(item.kind, Kind::Impl | Kind::Mod | Kind::Trait) {
+                open.push(item.end);
+            }
+            if !budget.take() {
+                continue;
+            }
+            let variants: Vec<&str> = if item.kind == Kind::Enum {
+                file.items
+                    .iter()
+                    .filter(|v| {
+                        v.kind == Kind::Variant
+                            && v.owner == item.name
+                            && v.start >= item.start
+                            && v.end <= item.end
+                    })
+                    .map(|v| v.name.as_str())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let visibility = if item.public { "pub " } else { "" };
+            let test = if item.test { " [test]" } else { "" };
+            let label = if item.kind == Kind::Impl && !item.owner.is_empty() {
+                format!("impl {} for {}", item.owner, item.name)
+            } else {
+                format!("{visibility}{} {}", item.kind.name(), item.name)
+            };
+            let tail = if variants.is_empty() {
+                String::new()
+            } else {
+                format!(" {{ {} }}", variants.join(", "))
+            };
+            writeln!(
+                out,
+                "{:indent$}{}-{} {label}{tail}{test}",
+                "",
+                item.start,
+                item.end,
+                indent = depth.saturating_mul(2)
+            )
+            .ok();
+        }
+    }
+    budget.note(&mut out, "outline one file, or --kind <kind>");
+    footer(
+        &mut out,
+        &format!("outline {target}: {} files", wanted.len()),
+        &index,
+        started,
+    );
+    Ok(out)
+}
+
+// ── impact ───────────────────────────────────────────────────────────────────
+
+/// Everything that uses `query`, and what uses that, up to `depth` steps: the code a change
+/// can break, and the tests that exercise it.
+pub(crate) fn impact(
+    repo: &Path,
+    query: &str,
+    options: &Options,
+    started: Instant,
+) -> Result<String> {
+    let index = open(repo)?;
+    let start: Vec<(usize, usize)> = located(&index, |item| matches(item, query));
+    if start.is_empty() {
+        return Err(Error::usage(&format!(
+            "no item matches {query} (try hydra find ~{query})"
+        )));
+    }
+    let levels = reach(&index, start, options.depth);
+    let mut out = String::new();
+    let mut budget = Budget::new(options.budget);
+    let mut tests: BTreeSet<String> = BTreeSet::new();
+    for (depth, level) in levels.iter().enumerate() {
+        let (in_tests, in_code): (Vec<_>, Vec<_>) = level
+            .iter()
+            .filter_map(|(f, i)| Some((index.files.get(*f)?, item_at_of(&index, *f, *i)?)))
+            .partition(|(_, item)| item.test);
+        for (_, item) in &in_tests {
+            tests.insert(item.name.clone());
+        }
+        if budget.take() {
+            writeln!(
+                out,
+                "depth {}: {} in code, {} in tests",
+                depth.saturating_add(1),
+                in_code.len(),
+                in_tests.len()
+            )
+            .ok();
+        }
+        for (file, item) in in_code {
+            if budget.take() {
+                writeln!(out, "  {}", item_line(file, item)).ok();
+            }
+        }
+    }
+    if !tests.is_empty() && budget.take() {
+        let names: Vec<&str> = tests.iter().map(String::as_str).collect();
+        writeln!(
+            out,
+            "tests that reach it ({}): {}",
+            names.len(),
+            names.join(" ")
+        )
+        .ok();
+    }
+    budget.note(&mut out, "lower --depth, or --budget 0 for all");
+    let total: usize = levels.iter().map(Vec::len).sum();
+    footer(
+        &mut out,
+        &format!(
+            "impact {query}: {total} items within {} steps (by name: common names over-count)",
+            levels.len()
+        ),
+        &index,
+        started,
+    );
+    Ok(out)
+}
+
+/// The items that use the `start` items, and what uses those, one level per step, up to
+/// `depth` steps. Tests end a path: nothing calls a test.
+pub(crate) fn reach(
+    index: &Index,
+    start: Vec<(usize, usize)>,
+    depth: usize,
+) -> Vec<Vec<(usize, usize)>> {
+    let postings = index.postings();
+    let mut seen: BTreeSet<(usize, usize)> = start.iter().copied().collect();
+    let mut frontier: Vec<(usize, usize)> = start;
+    let mut levels: Vec<Vec<(usize, usize)>> = Vec::new();
+    for _ in 0..depth {
+        let mut next: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for (file_at, item_at) in &frontier {
+            let Some(item) = item_at_of(index, *file_at, *item_at) else {
+                continue;
+            };
+            if !item.kind.is_callable() || item.test {
+                continue;
+            }
+            // A trait method the standard library calls by another name (`parse` for
+            // `FromStr::from_str`): reached from every item that spells that name and names the
+            // type.
+            for user in trait_callers(index, (*file_at, *item_at)) {
+                if seen.insert(user) {
+                    next.insert(user);
+                }
+            }
+            // A name nobody spells has no direct users (a trait entry often has none).
+            let Some(id) = index.id(&item.name) else {
+                continue;
+            };
+            // A method is used by an item only when that item also names the method's type;
+            // otherwise the use is another type's method of the same name.
+            let owner = owner_to_name(index, item);
+            let with_owner: Option<HashSet<(usize, usize)>> =
+                owner.map(|owner| naming_owner(index, &item.owner, owner));
+            for user in holders(postings.of(id)) {
+                if with_owner.as_ref().is_some_and(|set| !set.contains(&user)) {
+                    continue;
+                }
+                if seen.insert(user) {
+                    next.insert(user);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next.iter().copied().collect();
+        levels.push(frontier.clone());
+    }
+    levels
+}
+
+/// Trait methods the standard library calls under another name: (trait, method, how calls are
+/// spelled). `"42".parse::<Color>()` reaches `<Color as FromStr>::from_str`.
+const TRAIT_ENTRIES: [(&str, &str, &str); 4] = [
+    ("FromStr", "from_str", "parse"),
+    ("From", "from", "into"),
+    ("TryFrom", "try_from", "try_into"),
+    ("Display", "fmt", "to_string"),
+];
+
+/// The trait an item's enclosing `impl` implements (an `impl` item's owner is its trait).
+pub(crate) fn trait_of(index: &Index, (file_at, item_at): (usize, usize)) -> Option<&str> {
+    let file = index.files.get(file_at)?;
+    let item = file.items.get(item_at)?;
+    file.items
+        .iter()
+        .filter(|outer| {
+            outer.kind == Kind::Impl && outer.start <= item.start && item.end <= outer.end
+        })
+        .min_by_key(|outer| outer.end.saturating_sub(outer.start))
+        .map(|outer| outer.owner.as_str())
+        .filter(|name| !name.is_empty())
+}
+
+/// The items that reach a standard trait method through its call-site name: they spell the
+/// name (`parse`) and name the type (`Color`), as `"x".parse::<Color>()` and
+/// `let c: Color = s.parse()` do.
+pub(crate) fn trait_callers(index: &Index, at: (usize, usize)) -> Vec<(usize, usize)> {
+    let Some(item) = item_at_of(index, at.0, at.1) else {
+        return Vec::new();
+    };
+    if item.kind != Kind::Method || item.owner.is_empty() {
+        return Vec::new();
+    }
+    let Some(trait_name) = trait_of(index, at) else {
+        return Vec::new();
+    };
+    let Some((_, _, spelled)) = TRAIT_ENTRIES
+        .iter()
+        .find(|(t, method, _)| *t == trait_name && *method == item.name)
+    else {
+        return Vec::new();
+    };
+    let (Some(call), Some(owner)) = (index.id(spelled), index.id(&item.owner)) else {
+        return Vec::new();
+    };
+    let postings = index.postings();
+    let naming_type: HashSet<(usize, usize)> = holders(postings.of(owner)).collect();
+    let mut users: Vec<(usize, usize)> = holders(postings.of(call))
+        .filter(|user| naming_type.contains(user) && *user != at)
+        .collect();
+    users.sort_unstable();
+    users.dedup();
+    users
+}
+
+/// Method names the standard library and most crates also define: a call by one of these names
+/// says nothing about which type's method it is.
+const COMMON_METHODS: [&str; 48] = [
+    "len",
+    "is_empty",
+    "push",
+    "pop",
+    "get",
+    "get_mut",
+    "insert",
+    "remove",
+    "contains",
+    "iter",
+    "iter_mut",
+    "into_iter",
+    "next",
+    "map",
+    "and_then",
+    "unwrap_or",
+    "as_ref",
+    "as_mut",
+    "to_string",
+    "to_owned",
+    "as_str",
+    "as_slice",
+    "new",
+    "with_capacity",
+    "clear",
+    "extend",
+    "sort",
+    "first",
+    "last",
+    "split",
+    "join",
+    "find",
+    "parse",
+    "write",
+    "read",
+    "flush",
+    "fmt",
+    "eq",
+    "cmp",
+    "partial_cmp",
+    "hash",
+    "borrow",
+    "deref",
+    "drop",
+    "take",
+    "replace",
+    "build",
+    "run",
+];
+
+/// The type a method's callers must name for a call by its name to count as a use of it, or
+/// `None` when the name alone is enough: the only definition of that name in the workspace,
+/// and not a common method name.
+pub(crate) fn owner_to_name(index: &Index, item: &Item) -> Option<u32> {
+    if item.kind != Kind::Method || item.owner.is_empty() {
+        return None;
+    }
+    let unique = index
+        .id(&item.name)
+        .is_some_and(|id| index.definitions(id).nth(1).is_none());
+    if unique && !COMMON_METHODS.contains(&item.name.as_str()) {
+        return None;
+    }
+    index.id(&item.owner)
+}
+
+/// The items in which a call of one of `owner_name`'s methods means that type's method: those
+/// that spell the type, and the type's own methods, where `self.method()` names it implicitly.
+pub(crate) fn naming_owner(index: &Index, owner_name: &str, owner: u32) -> HashSet<(usize, usize)> {
+    let postings = index.postings();
+    let mut set: HashSet<(usize, usize)> = holders(postings.of(owner)).collect();
+    set.extend(located(index, |item| {
+        item.kind == Kind::Method && item.owner == owner_name
+    }));
+    set
+}
+
+/// The items that hold the given postings (imports, outside every item, left out).
+pub(crate) fn holders(
+    postings: impl Iterator<Item = [u32; 3]>,
+) -> impl Iterator<Item = (usize, usize)> {
+    postings.filter_map(|[file, holder, _]| {
+        (holder != index::NO_HOLDER)
+            .then(|| Some((usize::try_from(file).ok()?, usize::try_from(holder).ok()?)))
+            .flatten()
+    })
+}
+
+pub(crate) fn located(index: &Index, keep: impl Fn(&Item) -> bool) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    for (file_at, file) in index.files.iter().enumerate() {
+        for (item_at, item) in file.items.iter().enumerate() {
+            if keep(item) {
+                found.push((file_at, item_at));
+            }
+        }
+    }
+    found
+}
+
+pub(crate) fn item_at_of(index: &Index, file: usize, item: usize) -> Option<&Item> {
+    index.files.get(file)?.items.get(item)
+}
+
+// ── graph ────────────────────────────────────────────────────────────────────
+
+/// One crate of the workspace, from its manifest.
+pub(crate) struct Crate {
+    pub(crate) name: String,
+    pub(crate) dir: String,
+    pub(crate) role: roles::Role,
+    deps: BTreeSet<String>,
+}
+
+/// The crates found last in this process, with the size and time of each manifest.
+type KeptCrates = Option<(
+    std::path::PathBuf,
+    Vec<(std::path::PathBuf, Option<(u64, u128)>)>,
+    Rc<Vec<Crate>>,
+)>;
+
+thread_local! {
+    static CRATES: std::cell::RefCell<KeptCrates> = const { std::cell::RefCell::new(None) };
+}
+
+/// Every crate under `repo`, from memory while no manifest changed and no directory gained
+/// or lost one (the index's own freshness check covers directories).
+pub(crate) fn crates(repo: &Path) -> Rc<Vec<Crate>> {
+    let kept = CRATES.with_borrow(|cache| {
+        cache.as_ref().and_then(|(root, manifests, crates)| {
+            let same = root == repo
+                && manifests
+                    .iter()
+                    .all(|(path, stamp)| index::modified_ns(path) == *stamp);
+            same.then(|| Rc::clone(crates))
+        })
+    });
+    let listing_held = CACHE.with_borrow(|cache| {
+        cache
+            .as_ref()
+            .is_some_and(|(root, _, index)| root == repo && index.listing == "watch")
+    });
+    if let Some(crates) = kept
+        && listing_held
+    {
+        return crates;
+    }
+    let found = Rc::new(scan_crates(repo));
+    let manifests = found
+        .iter()
+        .map(|krate| {
+            let path = repo.join(&krate.dir).join("Cargo.toml");
+            let stamp = index::modified_ns(&path);
+            (path, stamp)
+        })
+        .collect();
+    CRATES.set(Some((repo.to_path_buf(), manifests, Rc::clone(&found))));
+    found
+}
+
+/// Every crate under `repo`, by directory; the reference copy in `docs/` and agent worktrees
+/// in `.claude/` are not the workspace.
+fn scan_crates(repo: &Path) -> Vec<Crate> {
+    let manifests = walk::files(repo, |path| {
+        path.file_name().is_some_and(|n| n == "Cargo.toml")
+    });
+    let mut crates: Vec<Crate> = manifests
+        .iter()
+        .filter(|relative| !relative.starts_with("docs") && !relative.starts_with(".claude"))
+        .filter_map(|relative| {
+            let text = std::fs::read_to_string(repo.join(relative)).ok()?;
+            let role = roles::role(&text)?;
+            let name = package_name(&text)?;
+            let dir = relative
+                .parent()
+                .map_or_else(String::new, |parent| parent.display().to_string());
+            Some(Crate {
+                name,
+                dir,
+                role,
+                deps: dependency_names(&text),
+            })
+        })
+        .collect();
+    crates.sort_by(|a, b| a.dir.cmp(&b.dir));
+    crates
+}
+
+/// The workspace in a few lines: each crate, its role, what it depends on inside the
+/// workspace, and its size from the index.
+pub(crate) fn graph(repo: &Path, options: &Options, started: Instant) -> Result<String> {
+    let index = open_items(repo)?;
+    let crates = crates(repo);
+    let names: HashSet<String> = crates.iter().map(|c| c.name.clone()).collect();
+    let mut out = String::new();
+    let mut budget = Budget::new(options.budget);
+    for krate in crates.iter() {
+        if !options
+            .path
+            .as_deref()
+            .is_none_or(|p| krate.dir.starts_with(p.trim_start_matches("./")))
+        {
+            continue;
+        }
+        let (mut files, mut lines, mut items, mut public) = (0_usize, 0_u64, 0_usize, 0_usize);
+        for file in &index.files {
+            if owner_of(&crates, &file.path).is_some_and(|owner| owner.dir == krate.dir) {
+                files = files.saturating_add(1);
+                lines = lines.saturating_add(u64::from(file.lines));
+                items = items.saturating_add(file.items.iter().filter(|i| !i.test).count());
+                public = public
+                    .saturating_add(file.items.iter().filter(|i| i.public && !i.test).count());
+            }
+        }
+        let inside: Vec<&str> = krate
+            .deps
+            .iter()
+            .filter(|dep| names.contains(*dep) && **dep != krate.name)
+            .map(String::as_str)
+            .collect();
+        let dir = if krate.dir.is_empty() {
+            "."
+        } else {
+            krate.dir.as_str()
+        };
+        if budget.take() {
+            writeln!(
+                out,
+                "{} [{}] {dir}: {files} files, {lines} lines, {items} items ({public} pub){}",
+                krate.name,
+                krate.role.name(),
+                if inside.is_empty() {
+                    String::new()
+                } else {
+                    format!(" → {}", inside.join(", "))
+                }
+            )
+            .ok();
+        }
+    }
+    budget.note(&mut out, "narrow with --path <dir>");
+    footer(
+        &mut out,
+        &format!("graph {} crates", crates.len()),
+        &index,
+        started,
+    );
+    Ok(out)
+}
+
+/// The crate whose directory is the longest prefix of `path`.
+pub(crate) fn owner_of<'a>(crates: &'a [Crate], path: &str) -> Option<&'a Crate> {
+    crates
+        .iter()
+        .filter(|krate| krate.dir.is_empty() || path.starts_with(&format!("{}/", krate.dir)))
+        .max_by_key(|krate| krate.dir.len())
+}
+
+fn package_name(manifest: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if in_package
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "name"
+        {
+            return Some(value.trim().trim_matches('"').to_owned());
+        }
+    }
+    None
+}
+
+/// The names in every `[dependencies]`-like table, and in `[dependencies.<name>]` headers.
+fn dependency_names(manifest: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut in_deps = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if let Some(header) = line.strip_prefix('[') {
+            let header = header.trim_end_matches(']');
+            let table = header.rsplit('.').next().unwrap_or(header);
+            in_deps = matches!(
+                header,
+                "dependencies" | "dev-dependencies" | "build-dependencies"
+            ) || header.ends_with(".dependencies")
+                || header.ends_with(".dev-dependencies");
+            if let Some(name) = header
+                .strip_prefix("dependencies.")
+                .or_else(|| header.strip_prefix("dev-dependencies."))
+            {
+                names.insert(name.to_owned());
+            } else if in_deps && table.is_empty() {
+                in_deps = false;
+            }
+            continue;
+        }
+        if in_deps
+            && let Some((key, _)) = line.split_once(['=', '.'])
+            && !key.trim().is_empty()
+            && !key.trim().starts_with('#')
+        {
+            names.insert(key.trim().trim_matches('"').to_owned());
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo(name: &str) -> std::path::PathBuf {
+        let dir = crate::testutil::temp_dir(name);
+        let write = |file: &str, text: &str| {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+        write(
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"core\"\n[package.metadata.kit]\nrole = \"domain\"\n[dependencies]\nthiserror.workspace = true\n",
+        );
+        write(
+            "crates/edge/Cargo.toml",
+            "[package]\nname = \"edge\"\n\n[dependencies]\ncore = { path = \"../core\" }\n",
+        );
+        write(
+            "crates/core/src/lib.rs",
+            "pub fn price(n: u8) -> u8 {\n    n\n}\n\npub fn quote(n: u8) -> u8 {\n    price(n)\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn quotes() {\n        assert_eq!(super::quote(1), 1);\n    }\n}\n",
+        );
+        write(
+            "crates/edge/src/lib.rs",
+            "/// Serves.\npub struct Server;\n\nimpl Server {\n    pub fn serve(&self) -> u8 {\n        core::quote(2)\n    }\n}\n",
+        );
+        dir
+    }
+
+    fn options() -> Options {
+        Options {
+            path: None,
+            kind: None,
+            budget: Options::DEFAULT_BUDGET,
+            depth: Options::DEFAULT_DEPTH,
+        }
+    }
+
+    #[test]
+    fn find_gives_exact_spans() {
+        let repo = repo("q-find");
+        let text = find(&repo, "quote", &options(), Instant::now()).unwrap();
+        assert!(
+            text.starts_with(
+                "crates/core/src/lib.rs:5-7 pub fn quote  pub fn quote(n: u8) -> u8\n"
+            ),
+            "{text}"
+        );
+        let text = find(&repo, "Server::serve", &options(), Instant::now()).unwrap();
+        assert!(
+            text.contains("crates/edge/src/lib.rs:5-7 pub method Server::serve"),
+            "{text}"
+        );
+        let text = find(&repo, "~SERV", &options(), Instant::now()).unwrap();
+        assert!(text.contains("find ~SERV: 3 items"), "{text}");
+    }
+
+    #[test]
+    fn refs_group_by_line_and_name_the_holder() {
+        let repo = repo("q-refs");
+        let text = refs(&repo, "quote", &options(), Instant::now()).unwrap();
+        assert!(
+            text.contains("crates/core/src/lib.rs\n  L13:27 in fn quotes [test]\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("crates/edge/src/lib.rs\n  L6:15 in method Server::serve\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("refs quote: 2 uses in 2 items, 2 files; 1 definitions"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn impact_follows_uses_of_uses_and_names_the_tests() {
+        let repo = repo("q-impact");
+        let text = impact(&repo, "price", &options(), Instant::now()).unwrap();
+        assert!(
+            text.contains(
+                "depth 1: 1 in code, 0 in tests\n  crates/core/src/lib.rs:5-7 pub fn quote"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("depth 2: 1 in code, 1 in tests\n  crates/edge/src/lib.rs:5-7 pub method Server::serve"), "{text}");
+        assert!(text.contains("tests that reach it (1): quotes"), "{text}");
+    }
+
+    #[test]
+    fn outline_nests_and_graph_shows_roles_and_edges() {
+        let repo = repo("q-outline");
+        let text = outline(&repo, "crates/edge/src/lib.rs", &options(), Instant::now()).unwrap();
+        assert!(
+            text.contains("  2-2 pub struct Server\n  4-8 impl Server\n    5-7 pub method serve\n"),
+            "{text}"
+        );
+        let text = graph(&repo, &options(), Instant::now()).unwrap();
+        assert!(
+            text.contains("core [domain] crates/core: 1 files, 15 lines, 2 items (2 pub)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("edge [other] crates/edge: 1 files, 8 lines, 3 items (2 pub) → core\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_budget_says_what_it_left_out() {
+        let repo = repo("q-budget");
+        let mut narrow = options();
+        narrow.budget = 1;
+        let text = find(&repo, "~e", &narrow, Instant::now()).unwrap();
+        assert!(text.contains("more not shown"), "{text}");
+    }
+
+    #[test]
+    fn dependency_tables_in_every_form() {
+        let names = dependency_names(
+            "[dependencies]\na = \"1\"\nb.workspace = true\n[dev-dependencies]\nc = { path = \"x\" }\n[dependencies.d]\nversion = \"1\"\n[features]\ne = []\n",
+        );
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), ["a", "b", "c", "d"]);
+    }
+}

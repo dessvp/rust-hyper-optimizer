@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # selftest.sh — prove the kit still works. Run it after changing any pin, lint or doc.
 #
-#   scripts/selftest.sh           test the hooks, the installer, the project updater and the design rules,
-#                                 scaffold both variants, check they are formatted as
+#   scripts/selftest.sh           test the hooks, the installer, the project updater, the design rules
+#                                 and the pre-push backstop, scaffold the service (with and without
+#                                 Postgres) and every other kind (lib, cli, worker, engine), check they are formatted as
 #                                 scaffolded and run the fast gate on each, then compile
 #                                 and run every Rust block in references/*.md
 #   scripts/selftest.sh --full    run the full gate on the scaffolds (Docker, Kani, fuzz)
@@ -55,7 +56,7 @@ check_format() { # check_format <dir> <label>
 if [ "$MODE" != "--docs" ]; then
     # Hooks, installer and updater, each in a sandbox: no Claude session, nothing global
     # touched.
-    for suite in enforcement update rules; do
+    for suite in enforcement update rules backstop; do
         if out="$("$KIT/scripts/test-$suite.sh" 2>&1)"; then
             echo "ok    $suite: $(printf '%s\n' "$out" | tail -1)"
         else
@@ -80,6 +81,12 @@ if [ "$MODE" != "--docs" ]; then
     "$KIT/scripts/new-project.sh" "$WORK/no-pg" --name selftest --no-pg >/dev/null
     check_format "$WORK/no-pg" "scaffold (--no-pg)"
     run_gate "$WORK/no-pg" "scaffold (--no-pg)" "$gate_mode"
+    # Every other kind shares the core and brings its own face; each must pass as scaffolded.
+    for kind in lib cli worker engine; do
+        "$KIT/scripts/new-project.sh" "$WORK/kind-$kind" --name selftest --kind "$kind" >/dev/null
+        check_format "$WORK/kind-$kind" "scaffold (--kind $kind)"
+        run_gate "$WORK/kind-$kind" "scaffold (--kind $kind)" "$gate_mode"
+    done
 fi
 
 # ── docs snippets + stack pins ───────────────────────────────────────────────

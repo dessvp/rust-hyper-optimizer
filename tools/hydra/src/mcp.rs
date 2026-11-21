@@ -1,0 +1,603 @@
+//! `hydra mcp`: hydra as a Model Context Protocol server, so Claude Code calls it as a tool
+//! instead of starting a process per question, and its index stays in memory between calls.
+//!
+//! The transport is MCP's stdio framing: one JSON-RPC message per line on standard input, one
+//! response per line on standard output. The server is synchronous and single-threaded; it
+//! answers `initialize`, `ping`, `tools/list` and `tools/call`, and ignores notifications.
+//! Before every answer the in-memory index is checked against the files (a stat per file and
+//! directory); anything that changed is reloaded, so an answer is never staler than a
+//! one-shot command's.
+//!
+//! Every tool answers with plain text in `content`, the same text the command line prints:
+//! short, placed, with read windows instead of file contents.
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde_json::{Value, json};
+
+use crate::error::{Error, Result};
+use crate::query;
+
+/// Protocol versions this server speaks; the client's choice wins when it is one of them.
+const VERSIONS: [&str; 5] = [
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+/// What the model reads once, at connection: when to reach for hydra.
+const INSTRUCTIONS: &str = "Rust code intelligence for this repository, from an index kept in memory. \
+Before reading or changing a Rust item, call hydra_ctx (exact span and read window, what it uses, who uses it, \
+the tests that reach it and the cargo test line). For the change in progress call hydra_brief. After editing, \
+call hydra_check (compile and lint problems placed in their items). Use hydra_edit to replace one item by name \
+instead of reading and string-matching its file, hydra_rename for renames. Answers say whether they are exact \
+(rust-analyzer, after hydra_exact) or matched by name.";
+
+pub(crate) fn serve() -> std::process::ExitCode {
+    // The project Claude Code opened, when it says; else where the server was started.
+    let root = std::env::var_os("CLAUDE_PROJECT_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let stdin = std::io::stdin().lock();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let responses = handle_line(&line, &root);
+        for response in responses {
+            if writeln!(stdout, "{response}")
+                .and_then(|()| stdout.flush())
+                .is_err()
+            {
+                return std::process::ExitCode::from(1);
+            }
+        }
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+/// The responses to one line: one per request it holds (a batch is an array), none for
+/// notifications.
+fn handle_line(line: &str, root: &Path) -> Vec<Value> {
+    let Ok(message) = serde_json::from_str::<Value>(line) else {
+        return vec![failure(&Value::Null, -32700, "parse error")];
+    };
+    match message {
+        Value::Array(batch) => batch.iter().filter_map(|one| handle(one, root)).collect(),
+        one @ (Value::Null
+        | Value::Bool(_)
+        | Value::Number(_)
+        | Value::String(_)
+        | Value::Object(_)) => handle(&one, root).into_iter().collect(),
+    }
+}
+
+fn handle(message: &Value, root: &Path) -> Option<Value> {
+    // A message without an id is a notification: nothing is sent back.
+    let id = message.get("id")?.clone();
+    let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = message.get("params").cloned().unwrap_or(Value::Null);
+    let result = match method {
+        "initialize" => initialize(&params),
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": tools() }),
+        "tools/call" => call(&params, root),
+        _ => return Some(failure(&id, -32601, &format!("method not found: {method}"))),
+    };
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+fn failure(id: &Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn initialize(params: &Value) -> Value {
+    let asked = params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let version = VERSIONS
+        .iter()
+        .find(|known| **known == asked)
+        .copied()
+        .unwrap_or("2025-06-18");
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": "hydra", "version": env!("CARGO_PKG_VERSION") },
+        "instructions": INSTRUCTIONS,
+    })
+}
+
+/// One tool: name, what it is for, its arguments (name, JSON type, whether required, what it is).
+struct Tool {
+    name: &'static str,
+    about: &'static str,
+    args: &'static [(&'static str, &'static str, bool, &'static str)],
+}
+
+const TOOLS: [Tool; 13] = [
+    Tool {
+        name: "hydra_ctx",
+        about: "Everything before changing one Rust item: exact span and read window, what it uses, who uses it, tests that reach it and the cargo test line.",
+        args: &[(
+            "target",
+            "string",
+            true,
+            "name, Owner::name, ~text, or path:line from compiler output",
+        )],
+    },
+    Tool {
+        name: "hydra_brief",
+        about: "The change in progress: items the git diff touches, what outside it can break, one cargo test line for every test reaching it.",
+        args: &[(
+            "base",
+            "string",
+            false,
+            "branch to compare against (default: main or master, else uncommitted work)",
+        )],
+    },
+    Tool {
+        name: "hydra_check",
+        about: "Compile and lint problems with the gate's own lints, each placed in its item with the read window. Default: files you changed.",
+        args: &[
+            (
+                "path",
+                "string",
+                false,
+                "list every problem under this path instead (burn-down)",
+            ),
+            (
+                "lint",
+                "string",
+                false,
+                "only this lint, e.g. indexing_slicing",
+            ),
+            (
+                "shapes",
+                "boolean",
+                false,
+                "with lint: the lint's places grouped by the rewrite pattern of their code, most first, each with its at: — answer them all with one hydra_rewrite of several rules",
+            ),
+        ],
+    },
+    Tool {
+        name: "hydra_edit",
+        about: "Replace one Rust item (fn, method, struct, impl…) by name with new source; parse-checked before writing, answers with the item's new span.",
+        args: &[
+            (
+                "target",
+                "string",
+                true,
+                "name, Owner::name or path:line of exactly one item",
+            ),
+            (
+                "source",
+                "string",
+                true,
+                "the complete new text of the item, attributes and docs included",
+            ),
+        ],
+    },
+    Tool {
+        name: "hydra_find",
+        about: "Where items are defined: exact line spans and signatures.",
+        args: &[
+            (
+                "query",
+                "string",
+                true,
+                "name, Owner::name, or ~text (contains)",
+            ),
+            (
+                "kind",
+                "string",
+                false,
+                "fn, method, struct, enum, trait, impl, mod, const, static, type, macro, variant",
+            ),
+        ],
+    },
+    Tool {
+        name: "hydra_refs",
+        about: "Every use of a name, by line and column, with the item each use sits in.",
+        args: &[("name", "string", true, "name or Owner::name")],
+    },
+    Tool {
+        name: "hydra_outline",
+        about: "Every item of a file or directory with its line span, nested.",
+        args: &[(
+            "path",
+            "string",
+            true,
+            "file or directory, relative to the repository",
+        )],
+    },
+    Tool {
+        name: "hydra_grep",
+        about: "Regex search with ripgrep's engine; every hit labelled with the item it sits in.",
+        args: &[
+            ("pattern", "string", true, "regular expression"),
+            ("path", "string", false, "only under this path"),
+        ],
+    },
+    Tool {
+        name: "hydra_rename",
+        about: "Type-exact rename of an item everywhere (needs hydra_exact); plans, or applies with apply=true.",
+        args: &[
+            ("item", "string", true, "name or Owner::name"),
+            ("new_name", "string", true, "the new identifier"),
+            (
+                "apply",
+                "boolean",
+                false,
+                "write the edits (default: only show the plan)",
+            ),
+        ],
+    },
+    Tool {
+        name: "hydra_rewrite",
+        about: "One rule applied at every place it matches: `$v.get($i).unwrap() ==>> $v.get($i)?`. Placeholders match whole token trees and keep their text; nothing is written unless every file still parses. Plans, or applies with apply=true: the compiler then checks the workspace, places it rejects are handed back grouped by its diagnosis (each kind with an at= for a follow-up rule), and the rest stay.",
+        args: &[
+            (
+                "rule",
+                "string",
+                false,
+                "<pattern> ==>> <replacement>, Rust tokens with $name placeholders",
+            ),
+            ("path", "string", false, "only under this file or directory"),
+            (
+                "at",
+                "string",
+                false,
+                "only places starting on these lines, `src/a.rs:12,40 src/b.rs:7`: the at: line of a handed-back kind, as given",
+            ),
+            (
+                "expect",
+                "string",
+                false,
+                "what you expect, `places=N files=N left=N handed=N tests` (N, N..M, ..M, N..): checked before writing where the plan knows, else after (a miss puts every file back); all met, the answer is one line",
+            ),
+            (
+                "repeat",
+                "boolean",
+                false,
+                "plan again on the rewritten files while the rules find new places (nested ones like `i + 3 + j`), each pass compiled and tested like the first",
+            ),
+            (
+                "accept",
+                "string",
+                false,
+                "kinds whose compiler-suggested fix hydra writes instead of handing the place back: codes from a hand-back (`E0689 E0308`) or `all`; a place that still fails after its fix goes back",
+            ),
+            (
+                "apply",
+                "boolean",
+                false,
+                "write the rewrite, then let the compiler check every place (default: only show the plan)",
+            ),
+            (
+                "restore",
+                "boolean",
+                false,
+                "undo a rewrite that was interrupted before it finished",
+            ),
+        ],
+    },
+    Tool {
+        name: "hydra_wish",
+        about: "Say what you needed from hydra and could not get (a question it cannot answer, an edit it cannot make, an answer that was too long or missed the point), and what you did instead. Wishes are ranked by how often they come up and become hydra's next tools; refused and empty answers are noted on their own.",
+        args: &[
+            (
+                "wanted",
+                "string",
+                true,
+                "what you wanted hydra to do, in one sentence",
+            ),
+            ("instead", "string", false, "what you did instead"),
+        ],
+    },
+    Tool {
+        name: "hydra_exact",
+        about: "Resolve every reference with rust-analyzer (seconds), so later answers are type-exact.",
+        args: &[],
+    },
+    Tool {
+        name: "hydra_gate",
+        about: "Run the repository's gate and report only the verdict and what failed; a verdict that still holds is answered from cache.",
+        args: &[(
+            "fast",
+            "boolean",
+            false,
+            "the inner-loop gate (policy, lint, tests) instead of the full one",
+        )],
+    },
+];
+
+fn tools() -> Vec<Value> {
+    TOOLS
+        .iter()
+        .map(|tool| {
+            let mut properties = serde_json::Map::new();
+            let mut required = Vec::new();
+            for (name, kind, needed, about) in tool.args {
+                properties.insert(
+                    (*name).to_owned(),
+                    json!({ "type": kind, "description": about }),
+                );
+                if *needed {
+                    required.push(json!(name));
+                }
+            }
+            // Every tool but the wish works on a repository: the session's, or the one named.
+            if tool.name != "hydra_wish" {
+                properties.insert(
+                    "repo".to_owned(),
+                    json!({ "type": "string", "description": "the repository to work on, when it is not the session's folder (absolute, or relative to it)" }),
+                );
+            }
+            json!({
+                "name": tool.name,
+                "description": tool.about,
+                "inputSchema": { "type": "object", "properties": properties, "required": required },
+            })
+        })
+        .collect()
+}
+
+// Lookups that found nothing, and refusals; not verdicts (an expectation that missed, a
+// rewrite the compiler refused, a clean check), which are answers.
+const LOOKUPS: [&str; 5] = [
+    "hydra_find",
+    "hydra_refs",
+    "hydra_ctx",
+    "hydra_outline",
+    "hydra_grep",
+];
+
+fn call(params: &Value, root: &Path) -> Value {
+    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let started = Instant::now();
+    let outcome = run(name, &args, root, started);
+    // What Claude asked for and did not get feeds `hydra wishes`.
+    if name != "hydra_wish" {
+        match &outcome {
+            Err(error) if !error.to_string().starts_with("nothing ") => {
+                crate::wish::note(name, &asked(&args), &error.to_string(), true);
+            }
+            Ok(text) if LOOKUPS.contains(&name) && crate::wish::found_nothing(text) => {
+                crate::wish::note(
+                    name,
+                    &asked(&args),
+                    text.lines().next().unwrap_or(""),
+                    false,
+                );
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+    match outcome {
+        Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+        Err(error) => {
+            json!({ "content": [{ "type": "text", "text": error.to_string() }], "isError": true })
+        }
+    }
+}
+
+/// A call's arguments in one short line: long values (an item's new text) only by length.
+fn asked(args: &Value) -> String {
+    let Some(map) = args.as_object() else {
+        return String::new();
+    };
+    map.iter()
+        .map(|(key, value)| match value {
+            Value::String(text) if text.chars().count() > 80 => {
+                format!("{key}=<{} chars>", text.chars().count())
+            }
+            Value::String(text) => format!("{key}={text}"),
+            other @ (Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::Array(_)
+            | Value::Object(_)) => {
+                format!("{key}={other}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
+fn needed<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    text(args, key).ok_or_else(|| Error::usage(&format!("{key} is required")))
+}
+
+fn flag(args: &Value, key: &str) -> bool {
+    args.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn options(args: &Value) -> Result<query::Options> {
+    let kind = text(args, "kind")
+        .map(|kind| {
+            crate::index::Kind::parse(kind)
+                .ok_or_else(|| Error::usage(&format!("unknown kind {kind}")))
+        })
+        .transpose()?;
+    Ok(query::Options {
+        path: text(args, "path").map(str::to_owned),
+        kind,
+        budget: query::Options::DEFAULT_BUDGET,
+        depth: query::Options::DEFAULT_DEPTH,
+    })
+}
+
+fn run(name: &str, args: &Value, root: &Path, started: Instant) -> Result<String> {
+    let repo = match text(args, "repo") {
+        Some(named) => {
+            let named = root.join(named);
+            if !named.is_dir() {
+                return Err(Error::usage(&format!(
+                    "repo: no directory at {}",
+                    named.display()
+                )));
+            }
+            named.canonicalize()?
+        }
+        None => root.canonicalize()?,
+    };
+    match name {
+        "hydra_ctx" => crate::ctx::run(&repo, needed(args, "target")?, &options(args)?, started),
+        "hydra_brief" => crate::brief::run(&repo, text(args, "base"), started),
+        "hydra_check" => {
+            let focus = crate::check::Focus {
+                target: text(args, "target").map(str::to_owned),
+                path: text(args, "path").map(str::to_owned),
+                lint: text(args, "lint").map(str::to_owned),
+                budget: flag(args, "all").then_some(0),
+                shapes: flag(args, "shapes"),
+                new: false,
+            };
+            crate::check::run(&repo, text(args, "base"), &focus, started).map(|report| report.text)
+        }
+        "hydra_edit" => crate::edit::run(
+            &repo,
+            needed(args, "target")?,
+            needed(args, "source")?,
+            started,
+        ),
+        "hydra_find" => query::find(&repo, needed(args, "query")?, &options(args)?, started),
+        "hydra_refs" => query::refs(&repo, needed(args, "name")?, &options(args)?, started),
+        "hydra_outline" => query::outline(&repo, needed(args, "path")?, &options(args)?, started),
+        "hydra_grep" => {
+            let options = crate::search::Options {
+                path: text(args, "path").map(str::to_owned),
+                ignore_case: false,
+                rust_only: false,
+                budget: query::Options::DEFAULT_BUDGET,
+            };
+            crate::search::grep(&repo, needed(args, "pattern")?, &options, started)
+        }
+        "hydra_rename" => crate::rename::run(
+            &repo,
+            needed(args, "item")?,
+            needed(args, "new_name")?,
+            flag(args, "apply"),
+            started,
+        ),
+        "hydra_rewrite" if flag(args, "restore") => crate::rewrite::restore(&repo),
+        "hydra_rewrite" => crate::rewrite::run(
+            &repo,
+            needed(args, "rule")?,
+            &crate::rewrite::Options {
+                path: text(args, "path"),
+                at: text(args, "at"),
+                expect: text(args, "expect"),
+                accept: text(args, "accept"),
+                repeat: flag(args, "repeat"),
+                apply: flag(args, "apply"),
+            },
+            started,
+        ),
+        "hydra_exact" => crate::exact::build(&repo, started),
+        "hydra_wish" => crate::wish::wish(needed(args, "wanted")?, text(args, "instead")),
+        "hydra_gate" => {
+            let mode = if flag(args, "fast") {
+                crate::gate::Mode::Fast
+            } else {
+                crate::gate::Mode::Full
+            };
+            crate::gate::run_fixing(&repo, mode, flag(args, "fix"), started)
+                .map(|report| report.text)
+        }
+        other => Err(Error::usage(&format!("unknown tool: {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TOOLS, handle_line};
+    use serde_json::Value;
+
+    fn one(line: &str, root: &std::path::Path) -> Value {
+        let mut out = handle_line(line, root);
+        assert_eq!(out.len(), 1, "{out:?}");
+        out.remove(0)
+    }
+
+    #[test]
+    fn the_handshake_lists_and_notifications() {
+        let root = crate::testutil::temp_dir("mcp-handshake");
+        let init = one(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+            &root,
+        );
+        assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(init["result"]["serverInfo"]["name"], "hydra");
+        let odd = one(
+            r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#,
+            &root,
+        );
+        assert_eq!(odd["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(
+            handle_line(
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                &root
+            )
+            .len(),
+            0
+        );
+        let list = one(r#"{"jsonrpc":"2.0","id":"x","method":"tools/list"}"#, &root);
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), TOOLS.len());
+        assert_eq!(tools[0]["inputSchema"]["required"][0], "target");
+        let unknown = one(r#"{"jsonrpc":"2.0","id":3,"method":"nope"}"#, &root);
+        assert_eq!(unknown["error"]["code"], -32601);
+        let broken = one("not json", &root);
+        assert_eq!(broken["error"]["code"], -32700);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_call_answers_in_text_and_errors_are_marked() {
+        let root = crate::testutil::temp_dir("mcp-call");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn price() -> u8 {\n    1\n}\n",
+        )
+        .unwrap();
+        let found = one(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hydra_find","arguments":{"query":"price"}}}"#,
+            &root,
+        );
+        let text = found["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("src/lib.rs:1-3 pub fn price"), "{text}");
+        assert_eq!(found["result"]["isError"], false);
+        let missing = one(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hydra_find","arguments":{}}}"#,
+            &root,
+        );
+        assert_eq!(missing["result"]["isError"], true);
+        let batch = handle_line(
+            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"x"},{"jsonrpc":"2.0","id":2,"method":"ping"}]"#,
+            &root,
+        );
+        assert_eq!(batch.len(), 2);
+        std::fs::remove_dir_all(&root).ok();
+    }
+}

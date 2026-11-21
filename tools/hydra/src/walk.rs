@@ -5,12 +5,43 @@ use std::sync::mpsc::sync_channel;
 
 use ignore::{WalkBuilder, WalkState};
 
+/// A path the walk found, and whether it is watched (a directory or an ignore file) rather
+/// than kept.
+type Found = (PathBuf, bool);
+
+/// What a walk saw: the files kept, and what a later run must watch to know the list of
+/// files is still the same (every directory entered and every ignore file).
+pub(crate) struct Tree {
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) watched: Vec<PathBuf>,
+}
+
+/// Every file `keep` accepts, plus the directories and ignore files the walk depended on.
+pub(crate) fn tree(repo: &Path, keep: fn(&Path) -> bool) -> Tree {
+    let found = entries(repo, keep, true);
+    let (watched, files): (Vec<Found>, Vec<Found>) =
+        found.into_iter().partition(|(_, watched)| *watched);
+    Tree {
+        files: files.into_iter().map(|(path, _)| path).collect(),
+        watched: watched.into_iter().map(|(path, _)| path).collect(),
+    }
+}
+
 /// Every file under `repo` for which `keep` is true, relative to it and sorted. The walk is
 /// parallel, honours `.gitignore`, and never enters `.git` or a build directory.
 pub(crate) fn files(repo: &Path, keep: fn(&Path) -> bool) -> Vec<PathBuf> {
-    let (sender, receiver) = sync_channel::<PathBuf>(4096);
+    entries(repo, keep, false)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// The walk itself: `(path, watched)` pairs, sorted; directories and ignore files are
+/// included (as watched) only when `watch` is set. The root is watched as `""`.
+fn entries(repo: &Path, keep: fn(&Path) -> bool, watch: bool) -> Vec<(PathBuf, bool)> {
+    let (sender, receiver) = sync_channel::<(PathBuf, bool)>(4096);
     let root = repo.to_path_buf();
-    let mut found: Vec<PathBuf> = Vec::new();
+    let mut found: Vec<(PathBuf, bool)> = Vec::new();
     std::thread::scope(|scope| {
         scope.spawn(|| {
             WalkBuilder::new(repo)
@@ -27,10 +58,24 @@ pub(crate) fn files(repo: &Path, keep: fn(&Path) -> bool) -> Vec<PathBuf> {
                         let Ok(entry) = entry else {
                             return WalkState::Continue;
                         };
-                        if entry.file_type().is_some_and(|kind| kind.is_file())
-                            && keep(entry.path())
-                            && let Ok(relative) = entry.path().strip_prefix(&root)
-                            && sender.send(relative.to_path_buf()).is_err()
+                        let Ok(relative) = entry.path().strip_prefix(&root) else {
+                            return WalkState::Continue;
+                        };
+                        let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+                        let is_file = entry.file_type().is_some_and(|kind| kind.is_file());
+                        let ignore_file = entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| matches!(name, ".gitignore" | ".ignore"));
+                        let message = if watch && (is_dir || ignore_file) {
+                            Some((relative.to_path_buf(), true))
+                        } else if is_file && keep(entry.path()) {
+                            Some((relative.to_path_buf(), false))
+                        } else {
+                            None
+                        };
+                        if let Some(message) = message
+                            && sender.send(message).is_err()
                         {
                             return WalkState::Quit;
                         }

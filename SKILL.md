@@ -26,10 +26,15 @@ Paths are relative to this skill's folder.
 **New project**
 
 ```bash
-scripts/new-project.sh <target-dir> [--name <binary-name>] [--no-pg]
+scripts/new-project.sh <target-dir> [--kind service|lib|cli|worker|engine] [--name <binary-name>] [--no-pg]
 ```
 
-`--no-pg` leaves out Postgres and sqlx; the in-memory repository is wired in instead.
+Every kind shares the core (domain crate, lifecycle brick, gate, policy, proofs, fuzzing,
+benchmarks, mutation testing) and brings its own front end: `service` (HTTP; the default),
+`lib` (the core only), `cli`, `worker` (tokio, bounded queues, single-writer shards) or
+`engine` (binary frames, one writer, no locks). Pick the kind closest to the request; for
+anything else (gRPC, say) start from `service` and replace the HTTP layer. `--no-pg` leaves
+out Postgres and sqlx from a service; the in-memory repository is wired in instead.
 The result compiles and passes its own gate before you change anything. The target is
 never inside this folder; if the user named no place, ask or use `~/code/<name>`.
 
@@ -59,14 +64,29 @@ every project is copied from, never a place to build or run the gate):
    their data: no lifetime parameter on a public type there.
 3. Take crates and feature flags from `docs/rust-kit/stack.md`, not from memory: several
    major versions are newer than most training data.
-4. Run the gate through hydra until it prints `GATE PASS`: `scripts/hydra gate <repo>` (and
+4. Orient and read through hydra's code index, not by opening files. `scripts/hydra ctx <name |
+   Owner::name | path:line> <repo>` gives one item in a few hundred tokens: its exact span and the
+   read window, what it uses, who uses it, and the tests that reach it with the `cargo test` line
+   that runs them. `scripts/hydra exact <repo>` (once, seconds) makes those answers type-exact
+   through rust-analyzer; each answer says whether it is exact or by name. `graph`, `find`,
+   `refs`, `outline`, `impact` and `grep` answer the rest. After an edit, `scripts/hydra check`
+   places every compile and lint problem in its item, and `scripts/hydra mutants` lists changed
+   code that no test notices. For a change repeated at many places, see its shapes first
+   (`scripts/hydra check <repo> --path <dir> --lint <lint> --shapes`), then answer them with one
+   call of several rules, one per line, and say what you expect:
+   `scripts/hydra rewrite '<rules>' <repo> --expect 'places=N tests' --repeat --apply`. The
+   compiler checks every place; what it rejects comes back grouped by its diagnosis, each kind
+   with an `at:` you pass as `--at` to a follow-up rule, or `--accept <code>` to let the
+   compiler's own suggestion fix that kind. When hydra cannot do what you need, say so with
+   `hydra_wish`.
+5. Run the gate through hydra until it prints `GATE PASS`: `scripts/hydra gate <repo>` (and
    `--fast` in the inner loop). The hooks refuse running `./gate.sh` or raw clippy by hand, and
    refuse reading a long Rust file whole: `scripts/hydra map <repo> --path <dir>` first, then
-   read the part you need with an offset and a limit. `scripts/hydra check` lists lint problems
-   in the files you changed, and `scripts/hydra audit` the design rules, in milliseconds.
-5. Report in ten lines or fewer: the gate summary line, the design locks added, every
+   read the part you need with an offset and a limit. `scripts/hydra audit` checks the design
+   rules in milliseconds.
+6. Report in ten lines or fewer: the gate summary line, the design locks added, every
    `#[expect]` with its reason, every `SKIPPED` step.
-6. Work that goes to review goes as merge requests of about 1,500 to 2,000 changed lines
+7. Work that goes to review goes as merge requests of about 1,500 to 2,000 changed lines
    each, every one passing the gate on its own branch. Plan that split in step 2, not
    afterwards; a change that cannot be split may be larger if its description says why
    (`AGENTS.md`, "Merge requests").
@@ -123,5 +143,7 @@ After changing a version pin, a lint, a hook or a page: `scripts/selftest.sh` (a
 `--full` for the database, Kani and fuzz steps). It tests the hooks, the installer and the
 project updater in a sandbox, scaffolds both variants, checks that each is formatted as
 scaffolded and runs their gates, and compiles and runs every snippet in the pages against
-every line of the stack catalog. After editing template code, format it before the
-self-test: `cd template && cargo fmt --all`.
+every line of the stack catalog, and checks every kind is formatted as scaffolded. After
+editing template code, format the files you changed with the template's own configuration
+(`cargo fmt` cannot run in `template/`: the lifecycle crate is added only when a project is
+scaffolded): `rustfmt --edition 2024 --config-path template/rustfmt.toml <files>`.

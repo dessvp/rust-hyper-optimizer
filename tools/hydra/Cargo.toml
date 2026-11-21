@@ -12,16 +12,23 @@ description = "The kit's local speed tool: parallel, cached, zero-trace verifica
 blake3 = { version = "1.8", default-features = false, features = ["std", "rayon", "mmap"] }
 ignore = "0.4.34"
 rayon = "1.12"
-syn = { version = "3.0", default-features = false, features = ["full", "parsing"] }
+syn = { version = "3.0", default-features = false, features = ["full", "parsing", "printing", "visit"] }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 serde_json = "1.0.154"
+grep-matcher = "0.1.9"
+grep-regex = "0.1.14"
+grep-searcher = "0.1.17"
+memchr = "2.8"
+memmap2 = "0.9.12"
+scip = "0.10.0"
+protobuf = "3.7.2"
 
 # ── Zero-escape lints ────────────────────────────────────────────────────────
 # `./gate.sh` checks library and binary code against these exactly as written and
 # relaxes only the panic/cast family for tests, benches and examples.
 # Escapes are `#[expect(lint, reason = "...")]` only; the gate counts and prints them.
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"     # one quarantined module maps the index (src/mapped.rs); every escape is an #[expect]
 missing_docs = "warn"
 unreachable_pub = "deny"
 unused_must_use = "deny"

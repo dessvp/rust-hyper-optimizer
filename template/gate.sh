@@ -4,6 +4,7 @@
 #   ./gate.sh            full gate: every check whose tool is installed
 #   ./gate.sh arch       policy and design rules only, no build: answers in well under a second
 #   ./gate.sh fast       inner loop: policy + lint + tests (SQL checked against a live database)
+#   ./gate.sh mutants    policy, design rules, then only the mutation step (are the tests strong?)
 #   ./gate.sh ci         full gate, read-only; a missing tool is a failure
 #   ./gate.sh verified   exit 0 only if the tree is exactly what last passed the full gate
 #   ./gate.sh fingerprint  print the checksum `verified` compares (sources, manifests, policy)
@@ -14,6 +15,8 @@
 #
 #   GATE_LINT=<text>     show only lint problems containing <text> (all are still counted)
 #   GATE_NO_FIX=1        report mechanical lint fixes instead of applying them
+#   GATE_BASE=<branch>   the branch the mutation step diffs against (default: main, else master)
+#   GATE_MUTANTS=all     mutate the whole of the pure crates, not only the changed code
 #
 # Output is compact on purpose: one line per problem, then one summary line.
 # Works with bash 3.2 (macOS) and newer.
@@ -30,6 +33,11 @@ DENY_VERSION=0.22.0
 SQLX_CLI_VERSION=0.9.1
 FUZZ_VERSION=0.13.2
 KANI_VERSION=0.68.0
+MUTANTS_VERSION=27.1.0
+# Kani proofs live in `mod proofs` under cfg(kani): ordinary tests never compile them, so a
+# mutant there says nothing about the tests.
+MUTANTS_EXCLUDE='\bproofs::'
+MUTANTS_JOBS="${GATE_MUTANTS_JOBS:-4}"
 # Fuzzing and Miri need nightly. A dated nightly keeps them reproducible and leaves your
 # default toolchain alone. It is the same nightly Kani $KANI_VERSION installs.
 NIGHTLY="${GATE_NIGHTLY:-nightly-2026-08-21}"
@@ -60,7 +68,7 @@ LIB_DENY='^(anyhow|eyre|color-eyre)$'
 LINT_EXEMPT=""
 
 POLICY_FILES="clippy.toml deny.toml rust-toolchain.toml rustfmt.toml .cargo/config.toml gate.sh
-.claude/settings.json .claude/hooks/rust-guard.sh"
+.claude/settings.json .claude/hooks/rust-guard.sh .githooks/pre-push"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/gate.XXXXXX")" || exit 2
 PG_CID=""
@@ -121,7 +129,13 @@ bg_collect() {
         cat "$TMP/bg-$name.out"
         SUMMARY="$SUMMARY$(cat "$TMP/bg-$name.summary")"
         FAILED="$FAILED$(cat "$TMP/bg-$name.failed")"
-        PARALLEL_TIMES="$PARALLEL_TIMES $(cat "$TMP/bg-$name.time")"
+        # A step that reported nothing had nothing to check: `none`, never a time that looks
+        # like a run.
+        if [ -s "$TMP/bg-$name.summary" ]; then
+            PARALLEL_TIMES="$PARALLEL_TIMES $(cat "$TMP/bg-$name.time")"
+        else
+            PARALLEL_TIMES="$PARALLEL_TIMES $name none"
+        fi
     done
     BG_NAMES=""
 }
@@ -134,16 +148,30 @@ lap() {
     LAST=$SECONDS
 }
 
-# "name<TAB>directory" for every workspace package.
+# "name<TAB>directory<TAB>role" for every workspace package.
+#
+# A crate's role decides which design rules apply to it, whatever the crate is called:
+#   domain    pure logic: no I/O, runtime, logging or randomness; names its state machine
+#   adapters  the I/O edge: owns its data
+#   app       a binary's composition root: owns its data
+#   other     none of the layer rules (tools, bricks, generated code)
+# Declared as `[package.metadata.kit] role = "<role>"`. Without it, a crate named domain,
+# adapters or app has that role and every other crate is `other`.
+ROLES_JQ='.packages[] | (.metadata.kit.role // (if (.name == "domain" or .name == "adapters" or .name == "app") then .name else "other" end)) as $role
+    | "\(.name)\t\(.manifest_path | sub("/Cargo.toml$"; ""))\t\($role)"'
 members() {
-    [ -f "$TMP/members.txt" ] ||
-        jq -r '.packages[] | "\(.name)\t\(.manifest_path | sub("/Cargo.toml$"; ""))"' "$TMP/meta.json" >"$TMP/members.txt"
+    [ -f "$TMP/members.txt" ] || jq -r "$ROLES_JQ" "$TMP/meta.json" >"$TMP/members.txt"
     cat "$TMP/members.txt"
+}
+
+# Directories of the packages with role $1, one per line.
+role_dirs() {
+    members | awk -F'\t' -v r="$1" '$3 == r { print $2 }'
 }
 
 # Names of the packages whose src/ matches the extended regex $1.
 members_matching() {
-    members | while IFS="$(printf '\t')" read -r name dir; do
+    members | while IFS="$(printf '\t')" read -r name dir _role; do
         grep -rqE "$1" "$dir/src" 2>/dev/null && echo "$name"
     done
 }
@@ -171,7 +199,7 @@ tree_hash() {
             -o -name '*.proto' -o -name 'gate.sh' | xargs -0 cksum 2>/dev/null
         # Query data and the agent hooks. Not the rest of .claude/: local settings there
         # change whenever a permission is granted.
-        find .sqlx .claude/settings.json .claude/hooks -type f -print0 2>/dev/null | sort -z | xargs -0 cksum 2>/dev/null
+        find .sqlx .claude/settings.json .claude/hooks .githooks -type f -print0 2>/dev/null | sort -z | xargs -0 cksum 2>/dev/null
         cat .gate-lock .gate-baseline 2>/dev/null
     } | cksum | awk '{ print $1 "-" $2 }'
 }
@@ -211,7 +239,7 @@ policy_hash() {
 step_policy() {
     if [ "$(policy_hash)" != "$(cat .gate-lock 2>/dev/null)" ]; then
         section "policy"
-        echo "Lints, profiles, toolchain, clippy.toml, deny.toml, .cargo/config.toml, gate.sh or the agent hooks changed."
+        echo "Lints, profiles, toolchain, clippy.toml, deny.toml, .cargo/config.toml, gate.sh, the agent hooks or the pre-push hook changed."
         echo "Do not weaken the gate to make code pass: revert the change and fix the code."
         echo "Only the repository owner accepts a policy change: ./gate.sh relock"
         fail policy
@@ -242,13 +270,18 @@ step_arch() {
     bad="$(jq -r --arg deny "$DOMAIN_DENY" --arg libdeny "$LIB_DENY" '
         .packages[]
         | . as $p
-        | ([.targets[].kind[]] | index("lib") != null) as $is_lib
-        | .dependencies[] | select(.kind == null)
-        | select(($p.name == "domain" and (.name | test($deny))) or ($is_lib and (.name | test($libdeny))))
-        | "\($p.name) must not depend on \(.name)"' "$TMP/meta.json")"
+        | ($p.metadata.kit.role // (if ($p.name == "domain" or $p.name == "adapters" or $p.name == "app") then $p.name else "other" end)) as $role
+        | if ($role | test("^(domain|adapters|app|other)$") | not) then
+            "\($p.name) has an unknown kit role \"\($role)\" (domain, adapters, app or other)"
+          else
+            ([.targets[].kind[]] | index("lib") != null) as $is_lib
+            | .dependencies[] | select(.kind == null)
+            | select(($role == "domain" and (.name | test($deny))) or ($is_lib and (.name | test($libdeny))))
+            | "\($p.name) must not depend on \(.name)"
+          end' "$TMP/meta.json")"
     if grep -q '^\[workspace\.lints' Cargo.toml; then
         local name dir
-        while IFS="$(printf '\t')" read -r name dir; do
+        while IFS="$(printf '\t')" read -r name dir _role; do
             case " $LINT_EXEMPT " in *" $name "*) continue ;; esac
             if ! awk '/^\[lints\]/ { getline; if ($0 ~ /^workspace *= *true/) ok = 1 }
                       /^\[lints\./ { own = 1 }
@@ -262,17 +295,21 @@ EOF
     fi
     # Design lock: a domain crate with a state machine says which pattern and why, in its docs.
     local domain_dir
-    domain_dir="$(members | awk -F'\t' '$1 == "domain" { print $2; exit }')"
-    if [ -n "$domain_dir" ] && grep -rqE 'lifecycle!|PhantomData<|repr\(u8\)' "$domain_dir/src" 2>/dev/null &&
-        ! grep -rqE '^[[:space:]]*//!.*Machine:.*because' "$domain_dir/src" 2>/dev/null; then
-        bad="$bad
-domain has a state machine but its crate docs have no '//! Machine: <pattern> because <reason>' line (docs/rust-kit/design-locks.md: how to choose)"
-    fi
+    while IFS= read -r domain_dir; do
+        [ -n "$domain_dir" ] || continue
+        if grep -rqE 'lifecycle!|PhantomData<|repr\(u8\)' "$domain_dir/src" 2>/dev/null &&
+            ! grep -rqE '^[[:space:]]*//!.*Machine:.*because' "$domain_dir/src" 2>/dev/null; then
+            bad="$bad
+$(basename "$domain_dir") (role domain) has a state machine but its crate docs have no '//! Machine: <pattern> because <reason>' line (docs/rust-kit/design-locks.md: how to choose)"
+        fi
+    done <<EOF
+$(role_dirs domain)
+EOF
     # Ownership: adapters and app own their data. A public type there has no lifetime
     # parameter unless a `kit:borrow <reason>` comment sits directly above it.
-    local layer layer_dir
-    for layer in adapters app; do
-        layer_dir="$(members | awk -F'\t' -v n="$layer" '$1 == n { print $2; exit }')"
+    local layer_dir
+    for layer_dir in $(role_dirs adapters | tr ' ' '\001') $(role_dirs app | tr ' ' '\001'); do
+        layer_dir="$(printf '%s' "$layer_dir" | tr '\001' ' ')"
         [ -n "$layer_dir" ] && [ -d "$layer_dir/src" ] || continue
         owned="$(find "$layer_dir/src" -name '*.rs' -print0 | xargs -0 awk '
             /^[[:space:]]*(\/\/|#\[)/ { if ($0 ~ /kit:borrow/) excused = 1; next }
@@ -445,9 +482,10 @@ lint_run() { # sets LINT_STATUS, writes $TMP/problems.txt
     ' "$TMP/clippy.err" | sort -u >>"$TMP/problems.txt"
 }
 
-lint_histogram() { # problems per lint, most frequent first
-    sed -E 's/^[^[]*\[([^]]+)\].*/\1/' "$TMP/problems.txt" | sort | uniq -c | sort -rn | head -15 |
-        awk '{ printf "%6d  %s\n", $1, $2 }'
+lint_histogram() { # problems per lint, most frequent first; a list cut short says what it leaves out
+    sed -E 's/^[^[]*\[([^]]+)\].*/\1/' "$TMP/problems.txt" | sort | uniq -c | sort -rn |
+        awk 'NR <= 15 { printf "%6d  %s\n", $1, $2; next } { rest += $1; kinds++ }
+             END { if (kinds) printf "%6d  in %d more lints\n", rest, kinds }'
 }
 
 lint_list() { # one line per problem, optionally filtered, never a wall of text
@@ -640,6 +678,92 @@ miri_ready() {
         rustup component list --toolchain "$NIGHTLY" --installed 2>/dev/null | grep -q '^rust-src'
 }
 
+# ── test strength: mutation testing ──────────────────────────────────────────
+# A test suite that passes proves nothing about the code it does not check. cargo-mutants
+# changes the code (a `<` becomes `<=`, a body returns a constant) and reruns the tests: every
+# change no test notices is a missing or hollow test. It runs on the pure crates (role
+# domain, or `[package.metadata.kit] mutants = true`), and on the code changed against the
+# base branch (GATE_BASE, else main or master), uncommitted and untracked files included.
+# GATE_MUTANTS=all checks the whole of those crates. The project's own cargo-mutants config is
+# not read: what is checked is the gate's policy.
+mutant_packages() {
+    jq -r '.packages[]
+        | select((.metadata.kit.role // (if .name == "domain" then "domain" else "" end)) == "domain"
+                 or .metadata.kit.mutants == true)
+        | .name' "$TMP/meta.json"
+}
+
+mutants_scope() { # prints all | diff | none; a diff is written to $TMP/mutants.diff
+    [ "${GATE_MUTANTS:-}" = "all" ] && { echo all; return; }
+    git rev-parse -q --verify HEAD >/dev/null 2>&1 || { echo all; return; }
+    local base="${GATE_BASE:-}" from=HEAD b
+    if [ -z "$base" ]; then
+        for b in main master; do
+            if git rev-parse -q --verify "refs/heads/$b" >/dev/null 2>&1 &&
+                [ "$(git rev-parse "refs/heads/$b")" != "$(git rev-parse HEAD)" ]; then
+                base="$b"
+                break
+            fi
+        done
+    fi
+    [ -n "$base" ] && from="$(git merge-base HEAD "$base" 2>/dev/null || echo HEAD)"
+    {
+        git diff --no-color --no-ext-diff "$from" -- '*.rs'
+        git ls-files --others --exclude-standard -- '*.rs' | while IFS= read -r f; do
+            git diff --no-color --no-ext-diff --no-index /dev/null "$f"
+        done
+    } >"$TMP/mutants.diff" 2>/dev/null
+    if [ -s "$TMP/mutants.diff" ]; then echo diff; else echo none; fi
+}
+
+step_mutants() {
+    local pkgs pkg scope out n_missed n_caught n_timeout
+    pkgs="$(mutant_packages)"
+    # Nothing to mutate is said, never shown as a pass: an adopted crate is role `other` until
+    # its owner marks it `mutants = true`.
+    [ -n "$pkgs" ] || { ok "mutants none(no domain crate)"; return; }
+    have cargo-mutants || { skip mutants "cargo-mutants"; return; }
+    scope="$(mutants_scope)"
+    if [ "$scope" = "none" ]; then
+        ok "mutants ok(no change)"
+        return
+    fi
+    set --
+    for pkg in $pkgs; do set -- "$@" -p "$pkg"; done
+    [ "$scope" = "diff" ] && set -- "$@" --in-diff "$TMP/mutants.diff"
+    # Each parallel build gets a target directory of its own: a shared CARGO_TARGET_DIR lets one
+    # mutant's binary be tested in another's place, and the results stop meaning anything.
+    env -u CARGO_TARGET_DIR cargo mutants "$@" --no-config --no-shuffle --colors never \
+        -j "$MUTANTS_JOBS" -E "$MUTANTS_EXCLUDE" -o "$TMP/mutants" >"$TMP/mutants.log" 2>&1
+    out="$TMP/mutants/mutants.out"
+    if [ ! -f "$out/outcomes.json" ]; then
+        section "mutants"
+        tail -20 "$TMP/mutants.log"
+        fail mutants
+        return
+    fi
+    n_missed="$(grep -c . "$out/missed.txt" 2>/dev/null)"
+    n_caught="$(grep -c . "$out/caught.txt" 2>/dev/null)"
+    n_timeout="$(grep -c . "$out/timeout.txt" 2>/dev/null)"
+    if grep -qE '^FAILED +Unmutated baseline' "$TMP/mutants.log"; then
+        section "mutants: the tests fail without any mutation"
+        tail -20 "$TMP/mutants.log"
+        fail mutants
+        return
+    fi
+    if [ "${n_missed:-0}" -gt 0 ]; then
+        section "mutants: $n_missed change(s) to the code that no test noticed"
+        head -40 "$out/missed.txt"
+        echo "Each line is a bug a test should catch. Add or strengthen a test that fails on it; a test"
+        echo "that uses the function as its own oracle catches nothing. GATE_MUTANTS=all checks everything."
+        fail mutants
+        return
+    fi
+    local slow=""
+    [ "${n_timeout:-0}" -gt 0 ] && slow=", $n_timeout timed out"
+    ok "mutants ok(${n_caught:-0} caught$slow, $scope)"
+}
+
 step_bench() {
     if cargo bench --workspace --no-run >"$TMP/bench.out" 2>&1; then
         ok "bench ok"
@@ -678,6 +802,9 @@ report_escapes() {
     n="$(sources | xargs -0 grep -En '#!?\[expect\(' 2>/dev/null | wc -l | tr -d ' ')"
     echo "escapes: $n"
     [ "$n" -gt 0 ] && sources | xargs -0 grep -En '#!?\[expect\(' 2>/dev/null | head -20
+    # A mutation skip is an escape too: the code under it is not held to its tests.
+    n="$(sources | xargs -0 grep -En 'mutants::skip' 2>/dev/null | wc -l | tr -d ' ')"
+    [ "$n" -gt 0 ] && echo "mutation skips: $n" && sources | xargs -0 grep -En 'mutants::skip' 2>/dev/null | head -20
     n="$(tracked -name '*.rs' -o -name '*.sql' -o -name 'Cargo.toml' | xargs -0 grep -l 'kit:example' 2>/dev/null | wc -l | tr -d ' ')"
     [ "$n" -gt 0 ] && echo "note: the template's example slice is still present in $n file(s) (marked kit:example)"
     return 0
@@ -692,6 +819,7 @@ doctor() {
     row "docker (throwaway Postgres)" "docker info" "start Docker, or export GATE_DATABASE_URL=<disposable database>"
     row "cargo-kani $KANI_VERSION" "cargo kani --version" "./gate.sh setup"
     row "cargo-fuzz $FUZZ_VERSION" "have cargo-fuzz" "./gate.sh setup"
+    row "cargo-mutants $MUTANTS_VERSION" "have cargo-mutants" "./gate.sh setup"
     row "$NIGHTLY (fuzz)" "rustup toolchain list | grep -q '^$NIGHTLY'" "./gate.sh setup"
     row "miri on $NIGHTLY (only for unsafe code)" "miri_ready" "./gate.sh setup"
     echo "tools directory: $TOOLS/bin"
@@ -702,6 +830,7 @@ setup() {
     have cargo-deny || cargo install --locked --root "$TOOLS" "cargo-deny@$DENY_VERSION" || return 1
     have_sqlx || cargo install --locked --root "$TOOLS" "sqlx-cli@$SQLX_CLI_VERSION" --no-default-features --features rustls,postgres || return 1
     have cargo-fuzz || cargo install --locked --root "$TOOLS" "cargo-fuzz@$FUZZ_VERSION" || return 1
+    have cargo-mutants || cargo install --locked --root "$TOOLS" "cargo-mutants@$MUTANTS_VERSION" || return 1
     cargo kani --version >/dev/null 2>&1 || { cargo install --locked --root "$TOOLS" "kani-verifier@$KANI_VERSION" && cargo kani setup; } || return 1
     rustup toolchain install "$NIGHTLY" --profile minimal --component miri --component rust-src || return 1
     doctor
@@ -721,8 +850,8 @@ case "$MODE" in
         lint_histogram
         exit 0
         ;;
-    full | fast | ci | arch) ;;
-    *) echo "usage: ./gate.sh [arch|fast|ci|verified|fingerprint|doctor|setup|relock|baseline]"; exit 2 ;;
+    full | fast | ci | arch | mutants) ;;
+    *) echo "usage: ./gate.sh [arch|fast|mutants|ci|verified|fingerprint|doctor|setup|relock|baseline]"; exit 2 ;;
 esac
 
 have jq || { echo "gate.sh needs jq:  brew install jq  |  apt-get install jq"; exit 2; }
@@ -766,6 +895,16 @@ if [ "$MODE" = "arch" ]; then
     echo "ARCH FAIL${SUMMARY}"
     exit 1
 fi
+if [ "$MODE" = "mutants" ]; then
+    # No stamp: this answers "are the tests strong enough for what changed" and nothing else.
+    [ -z "$FAILED" ] && step_mutants
+    if [ -z "$FAILED" ]; then
+        echo "MUTANTS PASS${SUMMARY}  [${SECONDS}s]"
+        exit 0
+    fi
+    echo "MUTANTS FAIL${SUMMARY}  [${SECONDS}s]"
+    exit 1
+fi
 [ "$STOP" -eq 0 ] && db_start
 [ "$STOP" -eq 0 ] && [ "$MODE" = "ci" ] && step_fmt
 lap setup
@@ -781,6 +920,7 @@ if [ -z "$FAILED" ] && [ "$MODE" != "fast" ]; then
     bg fuzz step_fuzz
     bg miri step_miri
     bg bench step_bench_apart
+    bg mutants step_mutants
     bg_collect
     lap parallel
 fi

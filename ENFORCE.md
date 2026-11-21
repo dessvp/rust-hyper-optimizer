@@ -4,7 +4,7 @@ Instructions are advice: a model can forget them, reinterpret them, or decide th
 too small to bother. So the rules that matter here are not left to instructions. They are
 enforced by things that run whether or not the model remembers: **hooks** that Claude Code
 executes around every tool call and before every "done", a **gate** that fingerprints the
-code it verified, and **CI** that refuses to merge anything the gate has not passed.
+code it verified, and a **pre-push hook** that refuses to send anything the gate has not passed.
 
 ## Set up, once per machine
 
@@ -21,7 +21,8 @@ Running it again is harmless.
 | What | Where | Why |
 |---|---|---|
 | A link to this folder | `~/.claude/skills/rust-hyper-optimizer` | Claude finds the skill in every project |
-| Four hooks | `~/.claude/settings.json` | The harness enforces the workflow |
+| Five hooks | `~/.claude/settings.json` | The harness enforces the workflow |
+| hydra as an MCP server | `~/.claude.json`, through `claude mcp add --scope user` | Claude calls hydra as a tool, with the index kept in memory |
 | One short marked block | `~/.claude/CLAUDE.md` | The standing rule, loaded in every session |
 
 ```bash
@@ -61,9 +62,11 @@ compiles for several minutes, so it asks. The database steps also need Docker ru
 | The kit is yours | `PreToolUse` hook | Edits to the kit's own files are denied unless the session was opened in the kit folder |
 | Changed code is not "done" until it has passed | `Stop` hook + the gate's pass stamp | The turn is held open and Claude is told to run `./gate.sh`. After two pushes it is released, and **you** get a warning that the gate has not passed |
 | Work the speed tool does is not done another way | `PreToolUse` hook (`Bash` and `Read`) | A gate run by hand (`./gate.sh`, `./gate.sh fast`), raw `cargo clippy` in a gated repository, `git diff` with `--stat`, `--shortstat` or `--numstat`, `wc` over Rust, `find … | xargs cat` over sources, and reading a Rust file of more than 300 lines whole (`Read` without a limit, or `cat`) are denied, each with the `hydra gate`, `check`, `count` or `map` command to use instead. `./gate.sh verified`, `fingerprint` and `arch`, `cargo test`, `cargo check`, ordinary `git diff` and `git log`, reading with a limit and reading documents are untouched |
+| hydra's own edits are edits | `PreToolUse` hook on `mcp__hydra__hydra_edit`, `hydra_rename` and `hydra_rewrite` | Refused outside a gated repository (with the `adopt.sh` command); inside one, the repository is registered so the Stop hook holds the turn to the gate. hydra itself writes only Rust sources the index knows, and only when the whole file still parses; an applied rewrite keeps only what compiles, and journals the originals until it finishes |
+| Problems surface right after an edit | `PostToolUse` hook on Edit, Write, MultiEdit and hydra's edits | `hydra check` runs and its placed problems are handed back as context (at most 2,000 characters); silent when there are none, outside a gated repository, or for a non-Rust file |
 | The design is written down | `./gate.sh arch` and the full gate | A domain crate with a state machine needs a `//! Machine: <pattern> because <reason>` line, and a public type in `adapters` or `app` may not have a lifetime parameter without `// kit:borrow <reason>` above it. `hydra audit` says the same in milliseconds |
 | Claude knows the rules before it starts | `SessionStart` and `UserPromptSubmit` hooks, `CLAUDE.md`, the skill | Context is added only when the session is in a Rust repository or the request mentions Rust: nothing is spent on other work |
-| Nothing unverified is merged | CI running `./gate.sh ci`, with branch protection | The merge is blocked, whoever or whatever wrote the code |
+| Nothing unverified is pushed | The pre-push hook in `.githooks/`, part of the locked policy | The push is refused unless the checked-out, clean tree is exactly what passed the full gate; `--no-verify` and moving the hooks path are denied |
 | The code itself meets the standard | `./gate.sh` | One line per problem; `GATE FAIL` |
 
 ### How "done" is checked
@@ -134,24 +137,30 @@ Then read the report, not the code: the gate's summary line, the design locks, e
 | Where Claude runs | What holds |
 |---|---|
 | Desktop app Code tab, terminal, IDE extensions on this machine | Everything above, whatever folder the session was opened in. Projects are never created inside the kit folder: the scripts refuse |
-| Cloud sessions, another machine, a teammate's checkout | Your `~/.claude` is not there. Every project carries its own copy of the hooks in `.claude/` (commit it), which protects the policy and holds unverified stops. Scaffolding and adoption are not enforced there; CI is |
-| claude.ai chat, or the desktop app's chat | No hooks exist. Zip this folder, upload it under Settings → Capabilities → Skills, and treat anything it writes as unverified until `./gate.sh` passes on your machine or in CI |
-| Other coding agents | `AGENTS.md`, the gate and CI. No hooks |
+| Cloud sessions, another machine, a teammate's checkout | Your `~/.claude` is not there. Every project carries its own copy of the hooks in `.claude/` (commit it), which protects the policy and holds unverified stops. Scaffolding and adoption are not enforced there; the pre-push hook still is, wherever git runs |
+| claude.ai chat, or the desktop app's chat | No hooks exist. Zip this folder, upload it under Settings → Capabilities → Skills, and treat anything it writes as unverified until `./gate.sh` passes on your machine |
+| Other coding agents | `AGENTS.md`, the gate and the pre-push hook. No agent hooks |
 
 A project's own hooks stand down when your user-level install is present, so nothing runs
 twice.
 
-## Make CI the backstop
+## The backstop: nothing leaves without a passing gate
 
-Hooks cover Claude on your machine. CI covers everything else, including you.
+Hooks cover Claude on your machine. The backstop covers every push from a checkout, needs no
+forge, and works the same for you, Claude and any other agent: every project carries
+`.githooks/pre-push`, and scaffolding and adoption point git at it.
 
-1. Push the repository; `.github/workflows/ci.yml` runs `./gate.sh ci` in a job named `gate`.
-2. On GitHub: Settings → Branches → add a rule for `main`.
-3. Require a pull request, and require the status check `gate` to pass.
-4. Do not allow bypassing the rule.
+A push is allowed only when every ref it sends is the checked-out commit, the working tree has
+nothing uncommitted or untracked, and `./gate.sh verified` says that tree is exactly what passed
+the full gate. Deleting a remote ref is always allowed. The hook is part of the locked policy
+(an edit to it fails the gate until you run `./gate.sh relock`), and the guard refuses
+`git push --no-verify` and changes to git's hooks path. A repository that already routes its
+hooks elsewhere keeps its setting; adoption says so and you chain the gate's hook in.
 
-In CI the gate changes no source file, a missing verification tool is a failure rather
-than a skip, and a stale lock file or stale `.sqlx/` fails the build.
+To also run the gate on a server, any CI runs one command: `./gate.sh ci`. In CI the gate
+changes no source file, a missing verification tool is a failure rather than a skip, and a
+stale lock file or stale `.sqlx/` fails the build. The kit ships no workflow file for a
+particular forge.
 
 ## Limits
 
@@ -164,7 +173,7 @@ than a skip, and a stale lock file or stale `.sqlx/` fails the build.
   to say why.
 - **Hooks keep a cooperative model on the rails; they are not a sandbox.** A model that
   set out to defeat them could write files through a script, forge the stamp, or edit
-  your settings. The policy checksum and CI catch the ordinary routes; nothing here claims
+  your settings. The policy checksum and the pre-push hook catch the ordinary routes; nothing here claims
   to contain a hostile one.
 - **Shell commands are read, not parsed.** Only the file-editing tools can be refused. A
   shell command that writes Rust in an ungated repository is not blocked. In a gated
