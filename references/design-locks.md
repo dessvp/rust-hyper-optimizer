@@ -5,8 +5,9 @@ this repository's lints.
 
 | Shape | Pattern |
 |---|---|
+| Events carry no data (intents, refunds, jobs, sessions, connections) | **L: the `lifecycle!` brick: write the table, nothing else** |
 | Linear, known at compile time (connect → authenticate → use) | A: typestate |
-| Driven by runtime events (orders, parsers, protocols) | B: enum state machine — see `example/crates/domain/src/order.rs` |
+| Driven by runtime events that carry data (an order's fill quantity) | B: enum state machine — see `example/crates/domain/src/order.rs` |
 | Large or generated transition set | B′: transition table |
 | Linear outside, dynamic inside (`Parser<Ready>` → `Parser<Streaming>`) | C: a typestate handle that owns a B machine |
 
@@ -301,3 +302,52 @@ pub const fn round_to_tick<V: Venue>(price: u64) -> u64 {
     }
 }
 ```
+
+## L. The `lifecycle!` brick
+
+Use this first. It lives in `crates/lifecycle`; a crate that needs it adds
+`lifecycle = { path = "../lifecycle" }` to its dependencies. The model writes the table. The
+macro writes the enums, the total transition function, the tests and the Kani proof, and the
+compiler rejects a table with a duplicate transition, a terminal state that has a way out, a
+state with no way out that is not terminal, or a state nothing reaches.
+
+```rust
+lifecycle::lifecycle! {
+    /// Where a job is.
+    pub enum JobState {
+        /// Waiting for a worker.
+        Queued,
+        /// A worker has it.
+        Running,
+        /// Finished.
+        Done,
+        /// Gave up.
+        Failed,
+    }
+    /// What can happen to a job.
+    pub enum JobEvent {
+        /// A worker picks it up.
+        Start,
+        /// The work finished.
+        Finish,
+        /// The work failed.
+        Fail,
+    }
+    initial Queued;
+    transitions {
+        Queued + Start => Running,
+        Running + Finish => Done,
+        Running + Fail => Failed,
+    }
+    terminal [Done, Failed];
+    tests job_table_tests;
+}
+```
+
+`JobState::Queued.next(JobEvent::Start)` is `Some(JobState::Running)`; an event the
+lifecycle forbids gives `None`, and the caller turns that into its own typed error (HTTP 409
+at the edge). There is nothing to write beyond the table and that mapping.
+
+Events that carry data (a settle with an outcome) become one event per outcome. The edge
+(`TryFrom` on the request) picks the event, so the table stays payload-free. When the event
+really must carry data that changes the next state, use pattern B.

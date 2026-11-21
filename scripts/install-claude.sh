@@ -108,6 +108,7 @@ All Rust work goes through the \`rust-hyper-optimizer\` skill, and hooks enforce
 - New project: scaffold with \`$SHOWN/scripts/new-project.sh\`. Never hand-write a workspace or use \`cargo new\`.
 - Existing repository without \`gate.sh\`: run \`$SHOWN/scripts/adopt.sh <repo>\` before changing code.
 - Repository with \`gate.sh\`: its \`AGENTS.md\` is the contract. Work is done only when \`./gate.sh\` prints \`GATE PASS\`; report that line.
+- To see a repository, run \`$SHOWN/scripts/hydra map\` (the public surface, one line per item) before reading files; for changed lines run \`$SHOWN/scripts/hydra count <target>\`, not git or wc.
 - The gate's policy files and \`./gate.sh relock\` / \`baseline\` are mine. When a rule or a hook blocks you, fix the code or ask me. Never work around it.
 $END
 EOF

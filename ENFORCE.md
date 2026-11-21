@@ -60,6 +60,7 @@ compiles for several minutes, so it asks. The database steps also need Docker ru
 | `relock` and `baseline` are yours | `PreToolUse` hook | `./gate.sh relock`, `./gate.sh baseline`, and writes to the gate's records (`.gate-lock`, `.gate-baseline`, `.gate-pass`, `.gate-run`) or to `.rust-gate-off` are denied |
 | The kit is yours | `PreToolUse` hook | Edits to the kit's own files are denied unless the session was opened in the kit folder |
 | Changed code is not "done" until it has passed | `Stop` hook + the gate's pass stamp | The turn is held open and Claude is told to run `./gate.sh`. After two pushes it is released, and **you** get a warning that the gate has not passed |
+| Shell work the speed tool does faster is not done in the shell | `PreToolUse` hook | `git diff --shortstat` and `--numstat`, `wc` over Rust files and `find … | xargs cat` over sources are denied, with the `hydra count` or `hydra map` command to use instead; ordinary `git diff`, `git log` and `wc` on documents are untouched |
 | Claude knows the rules before it starts | `SessionStart` and `UserPromptSubmit` hooks, `CLAUDE.md`, the skill | Context is added only when the session is in a Rust repository or the request mentions Rust: nothing is spent on other work |
 | Nothing unverified is merged | CI running `./gate.sh ci`, with branch protection | The merge is blocked, whoever or whatever wrote the code |
 | The code itself meets the standard | `./gate.sh` | One line per problem; `GATE FAIL` |

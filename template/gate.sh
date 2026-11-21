@@ -96,6 +96,43 @@ skip() {
 }
 section() { echo "── $1 ──"; }
 
+# Steps that do not depend on each other run side by side and are merged afterwards in a
+# fixed order, so the output and the summary line read exactly as if they had run in turn.
+# A background step works in a subshell of its own, so its results are written to files.
+BG_NAMES=""
+bg() { # bg <name> <step function>
+    local name="$1" fn="$2"
+    BG_NAMES="$BG_NAMES $name"
+    (
+        began=$SECONDS
+        SUMMARY=""
+        FAILED=""
+        "$fn" >"$TMP/bg-$name.out" 2>&1
+        printf '%s' "$SUMMARY" >"$TMP/bg-$name.summary"
+        printf '%s' "$FAILED" >"$TMP/bg-$name.failed"
+        printf '%s %ss' "$name" "$((SECONDS - began))" >"$TMP/bg-$name.time"
+    ) &
+}
+bg_collect() {
+    local name
+    wait
+    for name in $BG_NAMES; do
+        cat "$TMP/bg-$name.out"
+        SUMMARY="$SUMMARY$(cat "$TMP/bg-$name.summary")"
+        FAILED="$FAILED$(cat "$TMP/bg-$name.failed")"
+        PARALLEL_TIMES="$PARALLEL_TIMES $(cat "$TMP/bg-$name.time")"
+    done
+    BG_NAMES=""
+}
+# Seconds per phase, printed before the verdict, so the slow part is never a guess.
+TIMES=""
+PARALLEL_TIMES=""
+LAST=0
+lap() {
+    TIMES="$TIMES $1 $((SECONDS - LAST))s"
+    LAST=$SECONDS
+}
+
 # "name<TAB>directory" for every workspace package.
 members() {
     [ -f "$TMP/members.txt" ] ||
@@ -513,7 +550,8 @@ step_deny() {
 # ── formal verification ──────────────────────────────────────────────────────
 step_kani() {
     local pkgs pkg total=0 n
-    pkgs="$(members_matching 'kani::proof')"
+    # A crate that writes proofs by hand, or through the lifecycle! macro, has them to check.
+    pkgs="$(members_matching 'kani::proof|lifecycle!')"
     [ -n "$pkgs" ] || return 0
     cargo kani --version >/dev/null 2>&1 || { skip kani "cargo-kani"; return; }
     for pkg in $pkgs; do
@@ -580,6 +618,12 @@ step_bench() {
         grep -E '^error' -A 12 "$TMP/bench.out" | head -60
         fail bench
     fi
+}
+
+# The release build of the benchmarks has a build directory of its own, so it can run while
+# the tests use the main one (cargo locks a build directory for the whole of a build).
+step_bench_apart() {
+    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/bench-profile" step_bench
 }
 
 step_fmt() {
@@ -685,19 +729,27 @@ step_policy
 step_arch
 [ "$STOP" -eq 0 ] && db_start
 [ "$STOP" -eq 0 ] && [ "$MODE" = "ci" ] && step_fmt
+lap setup
 [ "$STOP" -eq 0 ] && step_lint
+lap lint
 [ "$STOP" -eq 0 ] && step_test
+lap test
 [ -z "$FAILED" ] && step_db
+lap db
 if [ -z "$FAILED" ] && [ "$MODE" != "fast" ]; then
-    step_deny
-    step_kani
-    step_fuzz
-    step_miri
-    step_bench
+    bg deny step_deny
+    bg kani step_kani
+    bg fuzz step_fuzz
+    bg miri step_miri
+    bg bench step_bench_apart
+    bg_collect
+    lap parallel
 fi
 [ "$MODE" != "ci" ] && step_fmt
+lap fmt
 
 report_escapes
+echo "times:$TIMES${PARALLEL_TIMES:+ (in parallel:$PARALLEL_TIMES)}"
 if [ -z "$FAILED" ]; then
     if [ -n "$RATCHET" ]; then
         VERDICT="GATE PASS (ratchet: $RATCHET lint problems left)${SUMMARY}"

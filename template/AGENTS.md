@@ -40,10 +40,12 @@ hook blocks you, do what it says.
 
 - **Every invariant becomes a type** that cannot hold an invalid value: `nutype`, or
   private fields with `try_new` / `restore`. Parse at the boundary, never re-validate inside.
-- **Every lifecycle becomes a state machine**: a payload-free `#[repr(u8)]` enum and one
-  total `transition(state, event)` whose `match` spells out both positions — no `_`.
-  Linear compile-time flows use typestates that consume `self`. Never booleans or
-  coordinated `Option`s. Patterns: `docs/rust-kit/design-locks.md`.
+- **Every lifecycle becomes a state machine.** Events without data: write a `lifecycle!`
+  table (`crates/lifecycle`) and nothing else; it writes the enums, the total transition,
+  the tests and the proof. Events with data that decides the next state: a payload-free
+  `#[repr(u8)]` enum and one total `transition(state, event)` with no `_`. Linear
+  compile-time flows use typestates that consume `self`. Never booleans or coordinated
+  `Option`s. Patterns: `docs/rust-kit/design-locks.md`.
 - **Every external input gets a hard bound** (bytes, length, count, depth) decided up front.
 - **The hot path is named** and gets a criterion benchmark before it gets optimised.
 

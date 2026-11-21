@@ -82,6 +82,28 @@ record_rules() { # record_rules <kit> <project>
     rm -f "$rec.kit-tmp"
 }
 
+# The kit's bricks, vendored into a new project as ordinary workspace crates, so the project
+# builds on its own and nothing points back at the kit. A brick is code the model uses and
+# does not write: it was written and proven once.
+install_bricks() { # install_bricks <kit> <project>
+    local dst="${2:?}/crates/lifecycle"
+    mkdir -p "$dst/src" "$dst/tests"
+    cp "$1/bricks/lifecycle/src/lib.rs" "$dst/src/lib.rs"
+    cp "$1/bricks/lifecycle/tests/intent.rs" "$dst/tests/intent.rs"
+    cat >"$dst/Cargo.toml" <<'TOML'
+[package]
+name = "lifecycle"
+description = "A lifecycle table in, a total state machine out: the kit's brick for payload-free state machines."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+TOML
+}
+
 # The repository's own copy of the agent hooks, so enforcement travels with the code
 # (cloud sessions, other machines, teammates), not only with one user's settings.
 install_agent_hooks() { # install_agent_hooks <kit> <project>

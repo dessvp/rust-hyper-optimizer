@@ -146,7 +146,7 @@ in_kit() {
         *) return 1 ;;
     esac
     case "$rest" in
-        template | template/* | references | references/* | scripts | scripts/* | hooks | hooks/* | evals | evals/*) return 0 ;;
+        template | template/* | references | references/* | scripts | scripts/* | hooks | hooks/* | evals | evals/* | tools | tools/* | bricks | bricks/*) return 0 ;;
         */*) return 1 ;;
         *.md | VERSION) return 0 ;;
     esac
@@ -262,7 +262,7 @@ do_session() {
         root="$R"
         remember "$root"
         status="$(cd "$root" && ./gate.sh verified 2>&1 | head -1)"
-        context SessionStart "Rust gate: this repository ($root) is under the rust-hyper-optimizer gate. AGENTS.md there is the contract: read it before changing code. Work is done only when ./gate.sh prints GATE PASS, and a Stop hook holds you to that. Policy files ($POLICY) and the commands ./gate.sh relock and ./gate.sh baseline belong to the owner: never touch them, fix the code instead. ./gate.sh setup installs tools: run it only when the user says so. Current state: $status"
+        context SessionStart "Rust gate: this repository ($root) is under the rust-hyper-optimizer gate. AGENTS.md there is the contract: read it before changing code. Work is done only when ./gate.sh prints GATE PASS, and a Stop hook holds you to that. Policy files ($POLICY) and the commands ./gate.sh relock and ./gate.sh baseline belong to the owner: never touch them, fix the code instead. ./gate.sh setup installs tools: run it only when the user says so. To see a repository use \"$KIT_SHOWN/scripts/hydra\" map (public surface, one line per item) instead of reading files, and \"$KIT_SHOWN/scripts/hydra\" count <target> for changed lines instead of git or wc. Current state: $status"
     fi
     scratch "$CWD" && exit 0
     if cargo_root "$CWD"; then
@@ -292,6 +292,11 @@ do_prompt() {
 
 # ── PreToolUse ───────────────────────────────────────────────────────────────
 RE_RELOCK='gate\.sh["'"'"']?[[:space:]]+(relock|baseline)([[:space:];&|]|$)'
+# Work the local speed tool does in milliseconds, which the model would otherwise do with
+# many shell steps and read back as pages of text.
+RE_GIT_COUNT='git[[:space:]]([^|;&]*[[:space:]])?diff[[:space:]][^|;&]*--(shortstat|numstat)'
+RE_WC_RS='(wc[[:space:]]+-l|xargs[[:space:]]+wc)'
+RE_CAT_ALL='(find|git[[:space:]]+ls-files)[^|]*\.rs[^|]*\|[[:space:]]*xargs[[:space:]]+(cat|head)'
 RE_CARGO_NEW='(^|[;&|[:space:]])cargo[[:space:]]+(new|init)([[:space:]]|$)'
 
 do_pre() {
@@ -376,6 +381,17 @@ do_pre() {
                 scratch "$CWD" && exit 0
                 [ -n "$KIT" ] || exit 0
                 deny "New Rust projects are scaffolded, not created with cargo new. Run: \"$KIT_SHOWN/scripts/new-project.sh\" <dir> [--name <binary>] [--no-pg] with a directory outside the kit folder — then read AGENTS.md there."
+            fi
+            if [ -n "$KIT" ]; then
+                if [[ "$CMD" =~ $RE_GIT_COUNT ]]; then
+                    deny "Count changed lines with the speed tool, not with git: \"$KIT_SHOWN/scripts/hydra\" count <target-branch> [repo] prints the total the way AGENTS.md counts it (without lock files, .sqlx and deleted files) in milliseconds. For the diff itself use git diff without --shortstat or --numstat."
+                fi
+                if [[ "$CMD" =~ $RE_CAT_ALL ]]; then
+                    deny "Do not read every source file. \"$KIT_SHOWN/scripts/hydra\" map [repo] prints the public surface of the whole repository, one line per item, in a few thousand tokens. Read a single file only when you need its body."
+                fi
+                if [[ "$CMD" =~ $RE_WC_RS ]] && [[ "$CMD" == *.rs* ]]; then
+                    deny "Do not count lines of Rust with wc. \"$KIT_SHOWN/scripts/hydra\" count <target-branch> [repo] counts what changed, and \"$KIT_SHOWN/scripts/hydra\" map [repo] shows what exists."
+                fi
             fi
             exit 0
             ;;

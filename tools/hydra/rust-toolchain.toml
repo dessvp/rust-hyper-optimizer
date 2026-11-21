@@ -1,0 +1,5 @@
+# Pinned on purpose: lint behaviour is part of the contract. Bump deliberately, then `./gate.sh relock`.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

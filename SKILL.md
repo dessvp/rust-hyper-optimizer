@@ -81,7 +81,7 @@ project, `template/` here.
 | Page | Read before |
 |---|---|
 | `stack.md` | adding any dependency — verified pins, feature sets, version gotchas |
-| `design-locks.md` | modelling a lifecycle or invariant — typestate, state tables, proof tokens |
+| `design-locks.md` | modelling a lifecycle or invariant — the `lifecycle!` table first, then typestate, state tables, proof tokens |
 | `async.md` | spawning tasks, queues, locks, CPU-heavy work |
 | `http.md` | adding routes or middleware, calling other services, rate limiting |
 | `sql.md` | any query, migration or transaction |

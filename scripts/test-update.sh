@@ -35,7 +35,7 @@ unrecord() { sed '/^rules /d' "$1/docs/rust-kit/VERSION" >"$1/v.tmp" && cat "$1/
 # ── a kit of our own, in two versions ────────────────────────────────────────
 K="$W/kit"
 mkdir -p "$K"
-cp -R "$KIT/scripts" "$KIT/hooks" "$KIT/references" "$KIT/template" "$KIT/SKILL.md" "$K/"
+cp -R "$KIT/scripts" "$KIT/hooks" "$KIT/references" "$KIT/template" "$KIT/bricks" "$KIT/SKILL.md" "$K/"
 kgit() { git -C "$K" -c user.name=test -c user.email=test@example.invalid "$@"; }
 UPDATE="$K/scripts/update-project.sh"
 

@@ -634,6 +634,73 @@ Add a pattern for <topic> to references/<page>.md, with a code sample the self-t
 compiles and a test that exercises it.
 ```
 
+## The lifecycle brick
+
+The largest single saving in what the model writes is the state machine. In the payment
+trial, two small lifecycles (an intent and a refund) took about 450 of the 880 lines in
+their two files, counting the enums, the transition functions, the proofs and the tests
+(a rough count by section, not an exact one). `bricks/lifecycle` replaces all of that with
+a table the model writes in about 25 lines:
+
+```rust
+lifecycle::lifecycle! {
+    /// Where a job is.
+    pub enum JobState { /// Waiting. Queued, /// Running. Running, /// Done. Done, /// Gave up. Failed }
+    /// What can happen to a job.
+    pub enum JobEvent { /// Pick up. Start, /// Finish. Finish, /// Fail. Fail }
+    initial Queued;
+    transitions { Queued + Start => Running, Running + Finish => Done, Running + Fail => Failed }
+    terminal [Done, Failed];
+    tests job_table_tests;
+}
+```
+
+It is a macro with no dependencies. The table is one array with a cell for every state and
+event pair, so the machine is total by construction, has no wildcard, and a move is two
+array reads. A duplicate transition, a terminal state with a way out, a state with no way out
+that is not terminal and a state nothing reaches are all compile errors (each is tested, with
+the message it must give). The macro writes its own tests (the table against the list it was
+built from in both directions, terminal states absorbing, every event sequence up to length
+four) and a Kani proof, which the gate now runs for any crate that uses it. It was checked
+under the template's own lints as a downstream crate, and every new project carries it as
+`crates/lifecycle`. It covers events without data; an event whose data decides the next state
+still uses the hand-written pattern. Not done: converting the template's own order example (its
+events carry quantities), and a brick for the next-biggest saving, the HTTP slice for an
+entity.
+
+## Hydra, the local speed tool
+
+`tools/hydra` is a Rust program that does the file-level work the gate's bash does slowly,
+in parallel and from a cache, and hands the model summaries instead of files. It belongs
+to you, not to any project: it is built from the kit on first use (about 25 seconds, once)
+and writes nothing into a repository. Its cache and records live under
+`~/.local/state/hydra`, and its binary and build output under `~/.cache/rust-hyper-optimizer`.
+
+```bash
+scripts/hydra fp [repo]                fingerprint of sources, manifests, lock and SQL
+scripts/hydra map [repo]               the public surface, one line per item
+scripts/hydra count <target> [repo]    changed lines against <target>, as AGENTS.md counts them
+```
+
+Measured on the 56-file, 4,000-line trial project (Apple M1 Max, 10 cores): the
+fingerprint takes 3 to 6 ms warm and 8 ms cold, against 430 ms for the bash one; the map is
+1,700 tokens against 38,000 tokens of source; the line count takes 18 ms, almost all of it
+git. The launcher adds about 20 ms of its own. It is 11 unit tests (a same-size edit with an
+identical timestamp is not masked by the cache; a damaged cache costs speed, never
+correctness) and is held to the same lints as the template. Not built yet: the scoped lint
+report and the split proposal.
+
+## A faster full gate
+
+Nothing was dropped to make it faster. The supply-chain, Kani, fuzz, Miri and
+benchmark-build steps do not depend on each other, so they now run side by side (the
+benchmark build in a build directory of its own, because cargo locks one), and their output
+and the summary line are merged in the old order. The gate also prints seconds per phase, so
+the slow part is never a guess. On the same warm scaffold and the same kind of one-line
+change, the old gate took 36 seconds and the new one 22; what is left is the longest of the
+parallel steps (the 10-second fuzz run, the 16-second benchmark build). Cold, a new
+project's first full gate takes about a minute. Measured on one machine (10 cores).
+
 ## What is in the folder
 
 | Path | What it is |
@@ -643,11 +710,14 @@ compiles and a test that exercises it.
 | `hooks/rust-guard.sh` | The guard the four Claude Code hooks run. A copy travels with every project in `.claude/hooks/` |
 | `template/` | The workspace that gets copied: `domain` / `adapters` / `app`, lints, profiles, `gate.sh`, CI, `AGENTS.md`, the agent hooks, a bounded HTTP server loop, and one worked slice (orders) with property tests, a Kani proof, a fuzz target, a benchmark, socket-level tests and Postgres tests including a race test |
 | `references/` | Ten short pages (stack, design locks, async, HTTP, SQL, wire, security, performance, verification, refactoring). Copied into each project as `docs/rust-kit/` |
+| `bricks/lifecycle` | The `lifecycle!` macro: a state table in, a total machine, its tests and its proof out. Vendored into every new project as `crates/lifecycle` |
+| `tools/hydra` | Source of the local speed tool, run through `scripts/hydra` |
 | `scripts/new-project.sh` | Scaffold a project from the template |
 | `scripts/adopt.sh` | Put an existing repository under the gate, with a ratchet |
 | `scripts/update-project.sh` | Bring an existing project's rules (`AGENTS.md`) and reference pages up to this kit. Never its code or the gate's policy; `--check` only reports |
 | `scripts/install-claude.sh` | Register the skill, the hooks and the standing rule in `~/.claude` (`--status`, `--uninstall`) |
-| `scripts/test-enforcement.sh` | About 145 checks of the hooks, the installer and the gate's bookkeeping, run in a sandbox |
+| `scripts/test-enforcement.sh` | About 157 checks of the hooks, the installer and the gate's bookkeeping, run in a sandbox |
+| `scripts/hydra` | The kit's local speed tool, built from `tools/hydra` on first use and after any change to its source, then run. Parallel and cached; it writes nothing into a repository |
 | `scripts/test-update.sh` | 53 checks of the updater, in a sandbox with a kit history of its own |
 | `scripts/selftest.sh` | Proves the kit itself: runs both test suites, scaffolds both variants, checks each is formatted as scaffolded, runs their gates, compiles and runs every code block in `references/` against every pin in the stack |
 | `evals/` | Three test prompts with pass criteria (new service; harden a sloppy crate; build a feature as merge requests), in the layout `claude plugin eval` reads. Each run is a real, billed agent session |
@@ -714,10 +784,10 @@ Run on macOS (Apple silicon) with Rust 1.100.0 on 2026-11-20, unless a line says
 - **Full gate** on the scaffold with Postgres and on the `--no-pg` scaffold: lint, 25
   tests, 4 database tests against a real Postgres 17, `cargo deny`, the Kani proof, a fuzz
   smoke run, benchmark build, format. `scripts/selftest.sh --full` reproduces this.
-- **Enforcement**: 145 checks of the four hooks, the installer and the gate's bookkeeping.
+- **Enforcement**: 157 checks of the four hooks, the installer and the gate's bookkeeping.
   Each hook is fed the JSON Claude Code documents for it, in sandboxed repositories under
   a path with a space in it and a sandboxed config directory, also with the bare
-  environment a desktop app gives its hooks. All 145 also pass on Linux (Debian 12,
+  environment a desktop app gives its hooks. 145 of them also passed on Linux (Debian 12,
   bash 5.2, mawk, no `ps`). Sabotaging the guard makes the suite fail (45 checks with
   denial disabled, 14 with the stop hold disabled). A hook adds about 25 ms to a tool
   call and 100 ms to a stop.
@@ -775,7 +845,7 @@ Run on macOS (Apple silicon) with Rust 1.100.0 on 2026-11-20, unless a line says
   benchmark build, format); the Postgres tests, `cargo deny`, Kani and fuzzing were last
   run on it the day before.
 - **The self-test as documented** (2026-11-21): `scripts/selftest.sh` without arguments
-  passes from a cold start: 145 enforcement checks, 53 update checks, both scaffolds
+  passes from a cold start: 157 enforcement checks, 53 update checks, both scaffolds
   formatted and through the fast gate, 14 snippets with every pin. Until this date a
   default run failed at its last step: the probe crate was built under the temporary
   folder with a space in its name, and jemalloc's `configure` refuses such a path. The

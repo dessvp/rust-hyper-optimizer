@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# hydra — the kit's local speed tool, built from tools/hydra on first use and after any
+# change to its source, then run. Nothing is written inside any repository: the binary and
+# the build output live in the cache directory, and the tool's own records in its state
+# directory (HYDRA_STATE, default ~/.local/state/hydra).
+#
+#   scripts/hydra fp [repo]               fingerprint of sources, manifests, lock and SQL
+#   scripts/hydra map [repo]              the public surface, one line per item
+#   scripts/hydra count <target> [repo]   changed lines against <target>
+set -eu
+KIT="$(cd -P "$(dirname "$0")/.." && pwd)"
+SRC="$KIT/tools/hydra"
+CACHE="${HYDRA_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/rust-hyper-optimizer}"
+KEY="$(cat "$SRC/Cargo.toml" "$SRC/Cargo.lock" "$SRC/rust-toolchain.toml" "$SRC"/src/*.rs | cksum | awk '{ print $1 "-" $2 }')"
+BIN="$CACHE/bin/hydra-$KEY"
+if [ ! -x "$BIN" ]; then
+    mkdir -p "$CACHE/bin"
+    # Another run may be building the same binary: build into a name of our own, then move.
+    TMP="$BIN.$$"
+    (cd "$SRC" && CARGO_TARGET_DIR="$CACHE/hydra-target" cargo build --release --locked -q) >&2 ||
+        { echo "hydra: the build failed" >&2; exit 1; }
+    cp "$CACHE/hydra-target/release/hydra" "$TMP"
+    mv -f "$TMP" "$BIN"
+    # Older builds are of no use any more.
+    for old in "$CACHE"/bin/hydra-*; do [ "$old" = "$BIN" ] || rm -f "$old"; done
+fi
+exec "$BIN" "$@"
