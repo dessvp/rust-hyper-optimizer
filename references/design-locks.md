@@ -7,11 +7,35 @@ this repository's lints.
 |---|---|
 | Events carry no data (intents, refunds, jobs, sessions, connections) | **L: the `lifecycle!` brick: write the table, nothing else** |
 | Linear, known at compile time (connect → authenticate → use) | A: typestate |
-| Driven by runtime events that carry data (an order's fill quantity) | B: enum state machine — see `example/crates/domain/src/order.rs` |
+| Driven by runtime events that carry data (an order's fill quantity) | L for the lifecycle, plus the aggregate that does the arithmetic and picks the table event — see `example/crates/domain/src/order.rs` |
 | Large or generated transition set | B′: transition table |
 | Linear outside, dynamic inside (`Parser<Ready>` → `Parser<Streaming>`) | C: a typestate handle that owns a B machine |
 
 Never booleans (`is_authenticated`) or `Option` fields that are only valid together.
+
+## Choosing the machine
+
+Ask in this order and stop at the first yes. Then write the answer in the `domain` crate docs
+as `//! Machine: <pattern> because <reason>`; the gate refuses a domain crate that has a state
+machine and no such line.
+
+1. **Is the state stored, shared between threads, or does it cross a request, a task or a
+   row?** Then it must be a runtime value, because a typestate has no runtime tag: it
+   cannot be written to a database, sent over a channel as one type, or kept in `AppState`.
+   Go to 2.
+2. **Do the events carry no data?** Use **L**, the `lifecycle!` table. **Does data decide
+   the next state** (a fill quantity that completes an order or not)? Use **B**, a payload-free
+   enum with one total `transition`, and keep the arithmetic in the aggregate: the aggregate
+   picks the data-free event and asks the table (the template's `Order` does this).
+3. **Do events arrive as raw bytes at a high rate** (a parser, a protocol decoder)? Use
+   **B′**, the flat transition table.
+4. **Is it a linear flow with one owner inside one function or task** (a handshake, a builder,
+   a transaction)? Use **A**, a typestate, and convert to a runtime enum at the boundary
+   (`TryFrom<Row>`, `From<State>` for the wire).
+5. **Linear outside, dynamic inside?** Use **C**, a typestate that owns a B machine.
+
+A typestate in `axum` state, a database row or a request extractor is the usual cause of
+trait-bound errors that models cannot untangle. The test above rules it out by construction.
 
 ## A. Typestate
 
@@ -351,3 +375,38 @@ at the edge). There is nothing to write beyond the table and that mapping.
 Events that carry data (a settle with an outcome) become one event per outcome. The edge
 (`TryFrom` on the request) picks the event, so the table stays payload-free. When the event
 really must carry data that changes the next state, use pattern B.
+
+The order slice (`example/crates/domain/src/order.rs`) is the worked case. Its table has
+`PartFill`, `Complete` and `Cancel` as events: the legal moves of open, partially filled,
+filled and cancelled. The quantity stays outside the table. `transition(state, quantity,
+filled, event)` rejects a terminal state first, checks `filled + fill <= quantity` with
+checked arithmetic (an overfill is its own typed error), picks `Complete` when the order
+becomes full and `PartFill` otherwise, and asks `state.next(step)` for the new state.
+`Order::apply` wraps it and keeps the fields in step. The macro's proof covers the table;
+the order's own Kani proof covers the arithmetic the table cannot see.
+
+## T. A typestate builder with `bon`
+
+For a value built in one place, `bon` writes the typestate builder: `build()` does not exist
+until every required field is set, so a forgotten field is a compile error, and there is no
+runtime tag. The builder lives inside one function; what it builds is an ordinary struct.
+
+```rust
+use bon::Builder;
+
+/// A connection request. The compiler refuses `build()` until `host` and `port` are set.
+#[derive(Debug, Builder)]
+pub struct ConnectRequest {
+    /// Where to connect.
+    #[builder(into)]
+    pub host: String,
+    /// Which port.
+    pub port: u16,
+    /// Seconds before giving up.
+    #[builder(default = 30)]
+    pub timeout_secs: u64,
+}
+```
+
+Use it as `ConnectRequest::builder().host("db").port(5432).build()`. Leaving out `port`
+does not compile (the self-test checks that, and the message).

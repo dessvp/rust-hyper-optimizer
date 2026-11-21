@@ -45,6 +45,7 @@ is() { # is <label> <command...>: the command must succeed
     if "$@" >/dev/null 2>&1; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "FAIL  $label"; fi
 }
 
+read_call() { jq -cn --arg f "$1" --arg l "$2" --arg c "$3" --arg s "${4:-s1}" '{hook_event_name: "PreToolUse", tool_name: "Read", tool_input: ({file_path: $f} + (if $l == "" then {} else {limit: ($l | tonumber)} end)), cwd: $c, session_id: $s}'; }
 edit() { jq -cn --arg t "${3:-Edit}" --arg f "$1" --arg c "$2" --arg s "${4:-s1}" '{hook_event_name: "PreToolUse", tool_name: $t, tool_input: {file_path: $f}, cwd: $c, session_id: $s}'; }
 bash_call() { jq -cn --arg cmd "$1" --arg c "$2" --arg s "${3:-s1}" '{hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: {command: $cmd}, cwd: $c, session_id: $s}'; }
 stop() { jq -cn --arg c "$1" --argjson a "$2" --arg s "${3:-s1}" '{hook_event_name: "Stop", cwd: $c, stop_hook_active: $a, session_id: $s}'; }
@@ -63,6 +64,7 @@ U="$W/ungated"
 N="$W/plain"
 "$KIT/scripts/new-project.sh" "$G" --name gated --no-pg >/dev/null 2>&1 || { echo "FAIL  could not scaffold the gated fixture"; exit 1; }
 mkdir -p "$U/src" "$N"
+seq 1 400 | sed 's/^/pub const C/;s/$/: u8 = 0;/' >"$W/big.rs"
 printf '[package]\nname = "ungated"\nversion = "0.1.0"\nedition = "2021"\n' >"$U/Cargo.toml"
 echo 'pub fn f() {}' >"$U/src/lib.rs"
 
@@ -90,8 +92,31 @@ done
 check "the model cannot create the opt-out marker in a gated repo" "deny:only the repository owner" "$(run pre "$(edit "$G/.rust-gate-off" "$G" Write)")"
 check "./gate.sh relock is denied" "deny:owner" "$(run pre "$(bash_call "./gate.sh relock" "$G")")"
 check "bash gate.sh baseline after cd is denied" "deny:owner" "$(run pre "$(bash_call "cd $G && bash gate.sh baseline" "$N")")"
-check "./gate.sh is allowed" "allow" "$(run pre "$(bash_call "./gate.sh" "$G")")"
-check "./gate.sh fast is allowed" "allow" "$(run pre "$(bash_call "GATE_LINT=unwrap ./gate.sh fast 2>&1 | tail -20" "$G")")"
+check "./gate.sh is pointed at hydra gate" "deny:hydra" "$(run pre "$(bash_call "./gate.sh" "$G")")"
+check "./gate.sh fast with a variable and a pipe is too" "deny:hydra" "$(run pre "$(bash_call "GATE_LINT=unwrap ./gate.sh fast 2>&1 | tail -20" "$G")")"
+check "bash gate.sh is too" "deny:hydra" "$(run pre "$(bash_call "bash gate.sh" "$G")")"
+check "the gate chained after a build is too" "deny:hydra" "$(run pre "$(bash_call "cargo build && ./gate.sh" "$G")")"
+check "./gate.sh verified is allowed" "allow" "$(run pre "$(bash_call "./gate.sh verified" "$G")")"
+check "./gate.sh arch is allowed" "allow" "$(run pre "$(bash_call "./gate.sh arch" "$G")")"
+check "./gate.sh fingerprint is allowed" "allow" "$(run pre "$(bash_call "./gate.sh fingerprint" "$G")")"
+check "hydra gate itself is allowed" "allow" "$(run pre "$(bash_call "$KIT/scripts/hydra gate" "$G")")"
+check "raw clippy in a gated repo is pointed at hydra check" "deny:hydra" "$(run pre "$(bash_call "cargo clippy --workspace --all-targets" "$G")")"
+check "clippy with a toolchain selector is too" "deny:hydra" "$(run pre "$(bash_call "cargo +nightly clippy" "$G")")"
+check "clippy outside a gated repo is the owner's business" "allow" "$(run pre "$(bash_call "cargo clippy" "$N")")"
+check "cargo test and cargo check stay available" "allow" "$(run pre "$(bash_call "cargo test -p domain order && cargo check" "$G")")"
+check "git diff --stat is pointed at hydra count" "deny:hydra" "$(run pre "$(bash_call "git diff --stat main" "$G")")"
+check "reading a long source file whole is pointed at hydra map" "deny:map --path" "$(run pre "$(read_call "$G/crates/adapters/src/http.rs" "" "$G")")"
+check "the same by a relative path" "deny:map --path" "$(run pre "$(read_call "crates/adapters/src/http.rs" "" "$G")")"
+check "with a limit it is allowed" "allow" "$(run pre "$(read_call "$G/crates/adapters/src/http.rs" 80 "$G")")"
+check "a short source file is allowed" "allow" "$(run pre "$(read_call "$G/crates/domain/src/lib.rs" "" "$G")")"
+check "a long document is allowed" "allow" "$(run pre "$(read_call "$G/AGENTS.md" "" "$G")")"
+check "a long Rust file outside a gated repo is allowed" "allow" "$(run pre "$(read_call "$W/big.rs" "" "$N")")"
+check "cat of a long source file is pointed at hydra map" "deny:map --path" "$(run pre "$(bash_call "cat crates/adapters/src/http.rs" "$G")")"
+check "listing Rust files with find is pointed at hydra map" "deny:map [repo]" "$(run pre "$(bash_call "find crates -name '*.rs'" "$G")")"
+check "find with -exec is left alone" "allow" "$(run pre "$(bash_call "find . -name '*.rs' -exec grep -l unsafe {} +" "$G")")"
+check "find for other files is left alone" "allow" "$(run pre "$(bash_call "find . -name '*.toml'" "$G")")"
+check "the session context names the hydra commands" "context:hydra\" gate" "$(run session "$(start "$G" s2)")"
+check "cat of a short source file is allowed" "allow" "$(run pre "$(bash_call "cat crates/domain/src/lib.rs" "$G")")"
 check "overwriting the ratchet is denied" "deny:written only by gate.sh" "$(run pre "$(bash_call "echo 0 > .gate-baseline" "$G")")"
 check "deleting the pass stamp is denied" "deny:written only by gate.sh" "$(run pre "$(bash_call "rm -f .gate-pass" "$G")")"
 check "creating the opt-out marker is denied" "deny:written only by gate.sh" "$(run pre "$(bash_call "touch .rust-gate-off" "$G")")"
@@ -277,6 +302,7 @@ chmod 600 "$S"
 printf '# My notes\n\nKeep this.\n' >"$M"
 is "install succeeds" "$INSTALL"
 is "install is reported healthy by --status" "$INSTALL" --status
+is "the guard also watches the Read tool" jq -e '[.hooks.PreToolUse[] | select(.matcher | contains("Read"))] | length == 1' "$S"
 is "four guard hooks are registered" jq -e '[.hooks[][] | .hooks[] | select(.command | contains("rust-guard.sh"))] | length == 4' "$S"
 is "existing settings keys survive" jq -e '.model == "x" and .theme == "dark"' "$S"
 is "an existing hook of the user's survives" jq -e '[.hooks.PreToolUse[] | .hooks[] | select(.command == "echo mine")] | length == 1' "$S"

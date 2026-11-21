@@ -32,8 +32,8 @@ command -v jq >/dev/null 2>&1 || {
 }
 [ "${RUST_GUARD:-on}" = "off" ] && exit 0
 
-CWD="" SESSION="none" TOOL="" FILE="" CMD="" ACTIVE="false" PROMPT=""
-eval "$(jq -r '@sh "CWD=\(.cwd // "") SESSION=\((.session_id // "none") | gsub("[^A-Za-z0-9._-]"; "_")) TOOL=\(.tool_name // "") FILE=\(.tool_input.file_path // .tool_input.notebook_path // "") CMD=\((.tool_input.command // "")[0:4000]) ACTIVE=\(.stop_hook_active // false) PROMPT=\((.prompt // "")[0:2000])"' 2>/dev/null)"
+CWD="" SESSION="none" TOOL="" FILE="" CMD="" ACTIVE="false" PROMPT="" LIMIT=""
+eval "$(jq -r '@sh "CWD=\(.cwd // "") SESSION=\((.session_id // "none") | gsub("[^A-Za-z0-9._-]"; "_")) TOOL=\(.tool_name // "") FILE=\(.tool_input.file_path // .tool_input.notebook_path // "") CMD=\((.tool_input.command // "")[0:4000]) ACTIVE=\(.stop_hook_active // false) PROMPT=\((.prompt // "")[0:2000]) LIMIT=\(.tool_input.limit // "")"' 2>/dev/null)"
 [ -n "$CWD" ] || CWD="${CLAUDE_PROJECT_DIR:-$PWD}"
 case "$CWD" in ?*/) CWD="${CWD%/}" ;; esac
 
@@ -262,7 +262,7 @@ do_session() {
         root="$R"
         remember "$root"
         status="$(cd "$root" && ./gate.sh verified 2>&1 | head -1)"
-        context SessionStart "Rust gate: this repository ($root) is under the rust-hyper-optimizer gate. AGENTS.md there is the contract: read it before changing code. Work is done only when ./gate.sh prints GATE PASS, and a Stop hook holds you to that. Policy files ($POLICY) and the commands ./gate.sh relock and ./gate.sh baseline belong to the owner: never touch them, fix the code instead. ./gate.sh setup installs tools: run it only when the user says so. To see a repository use \"$KIT_SHOWN/scripts/hydra\" map (public surface, one line per item) instead of reading files, and \"$KIT_SHOWN/scripts/hydra\" count <target> for changed lines instead of git or wc. Current state: $status"
+        context SessionStart "Rust gate: this repository ($root) is under the rust-hyper-optimizer gate. AGENTS.md there is the contract: read it before changing code. Work is done only when ./gate.sh prints GATE PASS, and a Stop hook holds you to that. Policy files ($POLICY) and the commands ./gate.sh relock and ./gate.sh baseline belong to the owner: never touch them, fix the code instead. ./gate.sh setup installs tools: run it only when the user says so. AGENTS.md says to run ./gate.sh: here that is \"$KIT_SHOWN/scripts/hydra\" gate <repo> [--fast] (the same gate, reported short, and cached when the tree already passed); a hook refuses running ./gate.sh or raw clippy by hand. Also: hydra check (lint problems in the files you changed), hydra audit (design rules, milliseconds), hydra map <repo> --path <dir> (the public surface instead of reading files: a Rust file over 300 lines is not read whole), hydra count <target> and hydra split <target> (merge-request size) instead of git or wc. Current state: $status"
     fi
     scratch "$CWD" && exit 0
     if cargo_root "$CWD"; then
@@ -294,10 +294,33 @@ do_prompt() {
 RE_RELOCK='gate\.sh["'"'"']?[[:space:]]+(relock|baseline)([[:space:];&|]|$)'
 # Work the local speed tool does in milliseconds, which the model would otherwise do with
 # many shell steps and read back as pages of text.
-RE_GIT_COUNT='git[[:space:]]([^|;&]*[[:space:]])?diff[[:space:]][^|;&]*--(shortstat|numstat)'
+RE_GIT_COUNT='git[[:space:]]([^|;&]*[[:space:]])?diff[[:space:]][^|;&]*--(shortstat|numstat|stat)'
+RE_GATE_RUN='gate\.sh["'"'"']?([[:space:]]+fast)?[[:space:]]*($|[;&|<>]|[0-9]>)'
+RE_CLIPPY='(^|[;&|[:space:]])cargo[[:space:]]+(\+[^[:space:]]+[[:space:]]+)?clippy([[:space:]]|$)'
+RE_CAT_ONE='^[[:space:]]*(cat|bat|less)[[:space:]]+[^|;&<>]*\.rs[[:space:]]*$'
+# A source file longer than this is read through its map, then in parts.
+BIG_FILE=300
+RE_FIND_RS='(^|[;&|[:space:]])find[[:space:]][^|;&]*-name[[:space:]]+["'"'"']?\*\.rs'
 RE_WC_RS='(wc[[:space:]]+-l|xargs[[:space:]]+wc)'
 RE_CAT_ALL='(find|git[[:space:]]+ls-files)[^|]*\.rs[^|]*\|[[:space:]]*xargs[[:space:]]+(cat|head)'
 RE_CARGO_NEW='(^|[;&|[:space:]])cargo[[:space:]]+(new|init)([[:space:]]|$)'
+
+# A long Rust source file is not read whole: its map shows what it offers, and the part
+# that matters is read with an offset and a limit. Reading everything costs tokens on every
+# turn that follows, for lines that were not needed.
+big_file_check() { # big_file_check <path>
+    local file="$1" lines
+    file="${file%\"}"
+    file="${file#\"}"
+    file="${file%\'}"
+    file="${file#\'}"
+    case "$file" in /*) ;; *) file="$CWD/$file" ;; esac
+    [ -f "$file" ] || return 0
+    lines="$(awk 'END { print NR }' "$file" 2>/dev/null)"
+    case "$lines" in '' | *[!0-9]*) return 0 ;; esac
+    [ "$lines" -gt "$BIG_FILE" ] || return 0
+    deny "This file has $lines lines. Do not read it whole: \"$KIT_SHOWN/scripts/hydra\" map --path ${file#"$CWD"/} lists everything it offers in a few lines, then read only the part you need with offset and limit."
+}
 
 do_pre() {
     local path dir real root rel base first
@@ -351,6 +374,19 @@ do_pre() {
             fi
             exit 0
             ;;
+        Read)
+            [ -n "$KIT" ] || exit 0
+            case "$FILE" in *.rs) ;; *) exit 0 ;; esac
+            [ -z "$LIMIT" ] || exit 0
+            case "$FILE" in
+                /*) path="$FILE" ;;
+                *) path="$CWD/$FILE" ;;
+            esac
+            existing_dir "${path%/*}"
+            gate_root "$R" || exit 0
+            big_file_check "$path"
+            exit 0
+            ;;
         Bash)
             [ -n "$CMD" ] || exit 0
             # The gate's own records and the opt-out marker: readable, never hand-written.
@@ -388,6 +424,18 @@ do_pre() {
                 fi
                 if [[ "$CMD" =~ $RE_CAT_ALL ]]; then
                     deny "Do not read every source file. \"$KIT_SHOWN/scripts/hydra\" map [repo] prints the public surface of the whole repository, one line per item, in a few thousand tokens. Read a single file only when you need its body."
+                fi
+                if [[ "$CMD" =~ $RE_GATE_RUN ]] && [[ "$CMD" != *relock* ]] && [[ "$CMD" != *baseline* ]]; then
+                    deny "Run the gate through the speed tool: \"$KIT_SHOWN/scripts/hydra\" gate [repo] [--fast]. It runs the same gate, prints only the verdict, the failing sections and the seconds per phase, and answers in milliseconds when the tree has already passed. Environment variables such as GATE_LINT=<lint> work in front of it. ./gate.sh verified, fingerprint and arch are fine to run directly."
+                fi
+                if [[ "$CMD" =~ $RE_CLIPPY ]] && gate_root "$CWD"; then
+                    deny "Do not run clippy by hand in a gated repository: \"$KIT_SHOWN/scripts/hydra\" check [repo] [--base <branch>] runs the gate's own lint passes, with the same flags, and prints only the problems in the files you changed (at most 40 lines, compile errors in full). Raw clippy output is many times longer and uses different flags."
+                fi
+                if [[ "$CMD" =~ $RE_FIND_RS ]] && [[ "$CMD" != *-exec* ]] && [[ "$CMD" != *-newer* ]]; then
+                    deny "Do not list Rust files with find: \"$KIT_SHOWN/scripts/hydra\" map [repo] [--path <dir>] lists every file with the public items in it, so you see what exists and where, in a fraction of the tokens."
+                fi
+                if [[ "$CMD" =~ $RE_CAT_ONE ]]; then
+                    big_file_check "${CMD#*[[:space:]]}"
                 fi
                 if [[ "$CMD" =~ $RE_WC_RS ]] && [[ "$CMD" == *.rs* ]]; then
                     deny "Do not count lines of Rust with wc. \"$KIT_SHOWN/scripts/hydra\" count <target-branch> [repo] counts what changed, and \"$KIT_SHOWN/scripts/hydra\" map [repo] shows what exists."
@@ -474,7 +522,7 @@ EOF
     case "$n" in '' | *[!0-9]*) n=0 ;; esac
     if [ "$n" -lt "$PUSHES" ]; then
         echo $((n + 1)) >"$STATE/$SESSION.pushes"
-        hold "Rust code in $pending changed in this session and has not passed the gate ($detail). You are not done. Run ./gate.sh there now (the full gate, not fast). A cold build can take ten minutes: give it the time, or run it in the background and wait for it; never start a second run. Fix what it lists and repeat until it prints GATE PASS, then report with the gate's summary line. Do not ask the user to run it for you. If it prints GATE BLOCKED, or you truly cannot continue without a decision from the user, say exactly what is needed and why, and stop."
+        hold "Rust code in $pending changed in this session and has not passed the gate ($detail). You are not done. Run the full gate there now with \"$KIT_SHOWN/scripts/hydra\" gate <repo> (not --fast; it runs ./gate.sh and prints only what matters). A cold build can take ten minutes: give it the time, or run it in the background and wait for it; never start a second run. Fix what it lists and repeat until it prints GATE PASS, then report with the gate's summary line. Do not ask the user to run it for you. If it prints GATE BLOCKED, or you truly cannot continue without a decision from the user, say exactly what is needed and why, and stop."
     fi
     rm -f "$STATE/$SESSION.pushes"
     tell_user "⚠ Rust gate NOT passed in $pending ($detail). Claude stopped with unverified changes — do not treat this work as done."

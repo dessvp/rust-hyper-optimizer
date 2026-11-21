@@ -156,12 +156,29 @@ large struct.
 
 ## Release engineering
 
-- **PGO**: `cargo pgo build`, run a representative load, `cargo pgo optimize`. Typically
-  worth it for request-serving binaries. cargo-pgo sets `RUSTFLAGS`, which replaces the
-  flags in `.cargo/config.toml` — pass `-C target-cpu=x86-64-v3` explicitly.
+- **PGO** (`cargo-pgo` 0.3, needs the `llvm-tools-preview` component): `cargo pgo bench -- -p
+  <crate> --bench <name>` gathers a profile, `cargo pgo optimize bench -- ...` rebuilds with it
+  (the cargo arguments go after `--`). Keep it only if the benchmark wins, like any other change.
+  It was run here on the template's `order_fsm` benchmark and did **not** win: `transition/fill`
+  stayed at 1.62 ns, and `transition/terminal_reject` got slower (1.14 ns to about 2.0 ns), as it
+  can on a function this small, where a profile gathered from the benchmark itself has nothing to
+  teach the optimiser. A profile has to come from a representative load on the whole binary, not
+  from a microbenchmark. That was run too, on the template's service (`oha`, 150,000 requests
+  per part at 64 connections over loopback, three runs per build, the normal build measured
+  before and after): creating an order went from about 108,400 to 112,000 requests per second
+  (+3%, p99 1.62 to 1.54 ms), reading one stayed at about 114,500 (no change within the run-to-run
+  spread of about 3%). On a service this small, with the load generator on the same machine, PGO
+  is not worth its extra build step; measure before adopting it. cargo-pgo sets `RUSTFLAGS`, which
+  replaces the flags in `.cargo/config.toml`: pass `-C target-cpu=x86-64-v3` explicitly.
 - **`target-cpu=native`** only when the build host is the production host.
 - **`panic = "abort"`** means a panic anywhere, including inside a dependency, ends the
   process. Run under a supervisor that restarts it. The zero-panic lints cover this
   workspace; fuzzing and proptests cover what the lints cannot see.
-- **io_uring** (`tokio-uring`, `monoio`) only for a measured Linux I/O bottleneck: it is a
-  different runtime model, not a drop-in switch.
+- **io_uring** only for a measured Linux I/O bottleneck: it is a different runtime model, not a
+  drop-in switch. Checked here on a 6.12 kernel: the maintained low-level `io-uring` crate (0.7,
+  current) and `tokio-uring` 0.5 both work, but only when the container's security profile allows
+  the syscalls. **Docker's default profile refuses `io_uring_setup` with "Operation not
+  permitted"**, so a service in a container may need its profile relaxed: it worked with
+  `seccomp=unconfined`. `tokio-uring`
+  and `monoio` have had no release since 2024, so prefer the low-level crate behind a small
+  adapter of your own, and treat a runtime built on it as a dependency to watch.

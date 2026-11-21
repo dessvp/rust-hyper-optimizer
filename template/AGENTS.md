@@ -40,12 +40,18 @@ hook blocks you, do what it says.
 
 - **Every invariant becomes a type** that cannot hold an invalid value: `nutype`, or
   private fields with `try_new` / `restore`. Parse at the boundary, never re-validate inside.
-- **Every lifecycle becomes a state machine.** Events without data: write a `lifecycle!`
-  table (`crates/lifecycle`) and nothing else; it writes the enums, the total transition,
-  the tests and the proof. Events with data that decides the next state: a payload-free
-  `#[repr(u8)]` enum and one total `transition(state, event)` with no `_`. Linear
-  compile-time flows use typestates that consume `self`. Never booleans or coordinated
-  `Option`s. Patterns: `docs/rust-kit/design-locks.md`.
+- **Every lifecycle becomes a state machine, chosen by asking in this order** (the page
+  `docs/rust-kit/design-locks.md` has the reasons): is the state stored, shared, or does it
+  cross a request or a task? Then it is a runtime enum: events without data are a
+  `lifecycle!` table (`crates/lifecycle`) and nothing else; events whose data decides the
+  next state are a payload-free `#[repr(u8)]` enum with one total `transition` and no `_`.
+  Raw bytes at high rate: a flat transition table. One owner inside one function or task
+  (a handshake, a builder, a transaction): a typestate that consumes `self`. Linear outside,
+  dynamic inside: a typestate around a runtime machine. Never booleans or coordinated
+  `Option`s, and never a typestate in shared state, a row or a request.
+  **Write the choice down** in the `domain` crate docs as
+  `//! Machine: <pattern> because <reason>`: the gate fails a domain crate that has a state
+  machine and no such line.
 - **Every external input gets a hard bound** (bytes, length, count, depth) decided up front.
 - **The hot path is named** and gets a criterion benchmark before it gets optimised.
 
@@ -76,6 +82,7 @@ generics or `impl Trait`, not `dyn`. Async ports are declared as
 | `tokio::spawn` | `JoinSet::spawn` or `TaskTracker`, with a `CancellationToken` |
 | unbounded channel, queue or buffer | `mpsc::channel(CAP)`, `Semaphore`, a bounded newtype |
 | `std::sync::Mutex` | `parking_lot::Mutex` (never across `.await`); `tokio::sync::Mutex` only when it must be |
+| a lifetime parameter on a public type in `adapters` or `app`, or a borrow held across `.await` | own the data (`String`, `Vec`, `Arc`) and `.clone()` on cold paths; borrow only inside `domain` hot paths. The gate refuses a public type with a lifetime outside `domain` unless `// kit:borrow <reason>` is directly above it |
 | `arc.clone()` | `Arc::clone(&arc)` |
 | `println!`, `dbg!` | `tracing::info!` / `warn!` / `error!` with fields |
 | `sqlx::query("…")`, SQL built with `format!` | `sqlx::query!` / `query_as!` with bind parameters |

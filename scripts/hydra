@@ -7,6 +7,13 @@
 #   scripts/hydra fp [repo]               fingerprint of sources, manifests, lock and SQL
 #   scripts/hydra map [repo]              the public surface, one line per item
 #   scripts/hydra count <target> [repo]   changed lines against <target>
+#   scripts/hydra check [repo] [--base <branch>]
+#                                         the gate's clippy passes, only the problems in files
+#                                         that changed (against <branch>, uncommitted, untracked)
+#   scripts/hydra split <target> [repo] [--files]
+#                                         merge-request split proposal: parts of about 1,500-2,000 lines
+#   scripts/hydra gate [repo] [--fast]    ./gate.sh with a short report; a pass that is still true
+#                                         (same fingerprint, gate.sh and lock included) is cached
 set -eu
 KIT="$(cd -P "$(dirname "$0")/.." && pwd)"
 SRC="$KIT/tools/hydra"

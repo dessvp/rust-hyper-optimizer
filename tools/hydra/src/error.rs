@@ -13,6 +13,19 @@ pub(crate) enum Error {
     External(String),
 }
 
+/// What a command prints and the exit code it ends with.
+pub(crate) struct Report {
+    pub(crate) text: String,
+    pub(crate) code: u8,
+}
+
+impl Report {
+    /// A successful report.
+    pub(crate) const fn ok(text: String) -> Self {
+        Self { text, code: 0 }
+    }
+}
+
 /// The tool's result type.
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 

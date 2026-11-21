@@ -53,7 +53,7 @@ without_guard as $kept
 | .hooks = ($kept
     | .SessionStart = ((.SessionStart // []) + [{hooks: [entry("session"; 15)]}])
     | .UserPromptSubmit = ((.UserPromptSubmit // []) + [{hooks: [entry("prompt"; 15)]}])
-    | .PreToolUse = ((.PreToolUse // []) + [{matcher: "Edit|Write|MultiEdit|NotebookEdit|Bash", hooks: [entry("pre"; 15)]}])
+    | .PreToolUse = ((.PreToolUse // []) + [{matcher: "Edit|Write|MultiEdit|NotebookEdit|Bash|Read", hooks: [entry("pre"; 15)]}])
     | .Stop = ((.Stop // []) + [{hooks: [entry("stop"; 60)]}]))'
 
 JQ_UNINSTALL="$JQ_WITHOUT_GUARD"'
@@ -108,7 +108,7 @@ All Rust work goes through the \`rust-hyper-optimizer\` skill, and hooks enforce
 - New project: scaffold with \`$SHOWN/scripts/new-project.sh\`. Never hand-write a workspace or use \`cargo new\`.
 - Existing repository without \`gate.sh\`: run \`$SHOWN/scripts/adopt.sh <repo>\` before changing code.
 - Repository with \`gate.sh\`: its \`AGENTS.md\` is the contract. Work is done only when \`./gate.sh\` prints \`GATE PASS\`; report that line.
-- To see a repository, run \`$SHOWN/scripts/hydra map\` (the public surface, one line per item) before reading files; for changed lines run \`$SHOWN/scripts/hydra count <target>\`, not git or wc.
+- Use the speed tool \`$SHOWN/scripts/hydra\`: \`map\` to see a repository (never read a long file whole), \`gate\` to run the gate, \`check\` for lint, \`count\` and \`split\` for merge-request size, \`audit\` for the design rules. Hooks refuse the shell routes it replaces.
 - The gate's policy files and \`./gate.sh relock\` / \`baseline\` are mine. When a rule or a hook blocks you, fix the code or ask me. Never work around it.
 $END
 EOF

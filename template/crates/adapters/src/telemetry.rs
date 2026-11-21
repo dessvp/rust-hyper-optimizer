@@ -78,6 +78,7 @@ pub fn init_tracing(format: LogFormat) -> Result<(), TelemetryError> {
 ///
 /// A log line records only the `Display` of the value it is given, so without this a
 /// storage failure is logged as "database error" and the actual cause is lost.
+// kit:borrow a view over an error that exists only for the duration of one log call
 #[derive(Debug)]
 pub struct ErrorChain<'a>(pub &'a (dyn Error + 'static));
 

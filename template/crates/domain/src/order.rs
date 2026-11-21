@@ -52,29 +52,42 @@ fn is_symbol(raw: &str) -> bool {
 )]
 pub struct Quantity(u64);
 
-/// Lifecycle state. Payload-free and one byte wide, so it packs into dense tables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum OrderState {
-    /// Accepted, nothing filled yet.
-    Open,
-    /// Some, but not all, of the quantity is filled.
-    PartiallyFilled,
-    /// The whole quantity is filled. Terminal.
-    Filled,
-    /// Cancelled before completion. Terminal.
-    Cancelled,
+lifecycle::lifecycle! {
+    /// Lifecycle state. Payload-free and one byte wide, so it packs into dense tables.
+    pub enum OrderState {
+        /// Accepted, nothing filled yet.
+        Open,
+        /// Some, but not all, of the quantity is filled.
+        PartiallyFilled,
+        /// The whole quantity is filled. Terminal.
+        Filled,
+        /// Cancelled before completion. Terminal.
+        Cancelled,
+    }
+    /// What the lifecycle table knows about an event: its kind, never its quantity. The
+    /// aggregate decides which kind a fill is by checking the arithmetic.
+    pub enum OrderStep {
+        /// A fill that leaves some quantity unfilled.
+        PartFill,
+        /// A fill that takes the last of the quantity.
+        Complete,
+        /// The owner cancels the unfilled remainder.
+        Cancel,
+    }
+    initial Open;
+    transitions {
+        Open + PartFill => PartiallyFilled,
+        Open + Complete => Filled,
+        Open + Cancel => Cancelled,
+        PartiallyFilled + PartFill => PartiallyFilled,
+        PartiallyFilled + Complete => Filled,
+        PartiallyFilled + Cancel => Cancelled,
+    }
+    terminal [Filled, Cancelled];
+    tests order_table_tests;
 }
 
 impl OrderState {
-    /// Every state, for exhaustive iteration in tests and tables.
-    pub const ALL: [Self; 4] = [
-        Self::Open,
-        Self::PartiallyFilled,
-        Self::Filled,
-        Self::Cancelled,
-    ];
-
     /// Stable lower-case name used on the wire and in logs.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -83,15 +96,6 @@ impl OrderState {
             Self::PartiallyFilled => "partially_filled",
             Self::Filled => "filled",
             Self::Cancelled => "cancelled",
-        }
-    }
-
-    /// `true` once no further event can change the order.
-    #[must_use]
-    pub const fn is_terminal(self) -> bool {
-        match self {
-            Self::Open | Self::PartiallyFilled => false,
-            Self::Filled | Self::Cancelled => true,
         }
     }
 }
@@ -140,43 +144,39 @@ const fn is_consistent(state: OrderState, quantity: u64, filled: u64) -> bool {
     }
 }
 
-/// The whole state machine as one pure, total function over plain integers.
+/// The order's step as one pure, total function over plain integers.
 ///
 /// Given a consistent `(state, quantity, filled)` it returns the next `(state, filled)`, or
-/// the reason the event is rejected. [`Order::apply`] is a thin wrapper around it; proofs
-/// and benchmarks target this function directly.
-///
-/// Both positions of the `match` are spelled out — no `_` — so adding a state or an event
-/// is a compile error until every combination has been decided.
+/// the reason the event is rejected. The quantity arithmetic lives here and is checked; which
+/// moves are legal is the table's answer. [`Order::apply`] wraps it; proofs and benchmarks
+/// target it directly.
 pub fn transition(
     state: OrderState,
     quantity: u64,
     filled: u64,
     event: OrderEvent,
 ) -> Result<(OrderState, u64), TransitionError> {
-    match (state, event) {
-        (OrderState::Filled | OrderState::Cancelled, OrderEvent::Fill(_) | OrderEvent::Cancel) => {
-            Err(TransitionError::Terminal(state))
-        }
-        (OrderState::Open | OrderState::PartiallyFilled, OrderEvent::Cancel) => {
-            Ok((OrderState::Cancelled, filled))
-        }
-        (OrderState::Open | OrderState::PartiallyFilled, OrderEvent::Fill(fill)) => {
-            let fill = fill.into_inner();
-            let remaining = quantity.saturating_sub(filled);
-            if fill > remaining {
-                return Err(TransitionError::Overfill { fill, remaining });
-            }
-            // Cannot saturate: `fill <= remaining` was just checked.
-            let filled = filled.saturating_add(fill);
-            let next = if filled == quantity {
-                OrderState::Filled
-            } else {
-                OrderState::PartiallyFilled
-            };
-            Ok((next, filled))
-        }
+    if state.is_terminal() {
+        return Err(TransitionError::Terminal(state));
     }
+    let (step, filled) = match event {
+        OrderEvent::Cancel => (OrderStep::Cancel, filled),
+        OrderEvent::Fill(lots) => {
+            let fill = lots.into_inner();
+            let Some(after) = filled.checked_add(fill).filter(|after| *after <= quantity) else {
+                let remaining = quantity.saturating_sub(filled);
+                return Err(TransitionError::Overfill { fill, remaining });
+            };
+            let step = if after == quantity {
+                OrderStep::Complete
+            } else {
+                OrderStep::PartFill
+            };
+            (step, after)
+        }
+    };
+    let next = state.next(step).ok_or(TransitionError::Terminal(state))?;
+    Ok((next, filled))
 }
 
 /// An order and its fill progress.
@@ -200,7 +200,7 @@ impl Order {
             symbol,
             quantity,
             filled: 0,
-            state: OrderState::Open,
+            state: OrderState::INITIAL,
         }
     }
 
@@ -274,13 +274,8 @@ impl Order {
 mod proofs {
     use super::*;
 
-    fn any_state() -> OrderState {
-        match kani::any::<u8>() % 4 {
-            0 => OrderState::Open,
-            1 => OrderState::PartiallyFilled,
-            2 => OrderState::Filled,
-            _ => OrderState::Cancelled,
-        }
+    fn any_state() -> Option<OrderState> {
+        OrderState::ALL.get(usize::from(kani::any::<u8>())).copied()
     }
 
     fn any_event() -> Option<OrderEvent> {
@@ -291,17 +286,19 @@ mod proofs {
         }
     }
 
-    /// For every consistent order and every event: the machine never panics, an accepted
-    /// event yields a consistent order whose fill never decreases, and terminal states
-    /// accept nothing.
+    /// The table proves it never panics and terminal states stay put; this proves what the
+    /// table cannot see, the quantity arithmetic: for every consistent order and every
+    /// event, an accepted event yields a consistent order whose fill never decreases, and
+    /// terminal states accept nothing.
     #[kani::proof]
     fn transition_preserves_the_invariant() {
         let quantity: u64 = kani::any();
         let filled: u64 = kani::any();
-        let state = any_state();
+        let (Some(state), Some(event)) = (any_state(), any_event()) else {
+            return;
+        };
         kani::assume(quantity > 0);
         kani::assume(is_consistent(state, quantity, filled));
-        let Some(event) = any_event() else { return };
 
         match transition(state, quantity, filled, event) {
             Ok((next, next_filled)) => {

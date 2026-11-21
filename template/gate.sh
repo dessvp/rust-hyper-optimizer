@@ -2,6 +2,7 @@
 # gate.sh — the single definition of done for this repository.
 #
 #   ./gate.sh            full gate: every check whose tool is installed
+#   ./gate.sh arch       policy and design rules only, no build: answers in well under a second
 #   ./gate.sh fast       inner loop: policy + lint + tests (SQL checked against a live database)
 #   ./gate.sh ci         full gate, read-only; a missing tool is a failure
 #   ./gate.sh verified   exit 0 only if the tree is exactly what last passed the full gate
@@ -259,6 +260,31 @@ $name must inherit the workspace lints unchanged: [lints] workspace = true"
 $(members)
 EOF
     fi
+    # Design lock: a domain crate with a state machine says which pattern and why, in its docs.
+    local domain_dir
+    domain_dir="$(members | awk -F'\t' '$1 == "domain" { print $2; exit }')"
+    if [ -n "$domain_dir" ] && grep -rqE 'lifecycle!|PhantomData<|repr\(u8\)' "$domain_dir/src" 2>/dev/null &&
+        ! grep -rqE '^[[:space:]]*//!.*Machine:.*because' "$domain_dir/src" 2>/dev/null; then
+        bad="$bad
+domain has a state machine but its crate docs have no '//! Machine: <pattern> because <reason>' line (docs/rust-kit/design-locks.md: how to choose)"
+    fi
+    # Ownership: adapters and app own their data. A public type there has no lifetime
+    # parameter unless a `kit:borrow <reason>` comment sits directly above it.
+    local layer layer_dir
+    for layer in adapters app; do
+        layer_dir="$(members | awk -F'\t' -v n="$layer" '$1 == n { print $2; exit }')"
+        [ -n "$layer_dir" ] && [ -d "$layer_dir/src" ] || continue
+        owned="$(find "$layer_dir/src" -name '*.rs' -print0 | xargs -0 awk '
+            /^[[:space:]]*(\/\/|#\[)/ { if ($0 ~ /kit:borrow/) excused = 1; next }
+            /^[[:space:]]*pub[[:space:]]+(struct|enum|trait|type)[[:space:]]+[A-Za-z0-9_]+<[[:space:]]*'\''/ {
+                if (!excused && $0 !~ /kit:borrow/) {
+                    printf "%s:%d: public type with a lifetime parameter in a layer that owns its data (own it, or put `// kit:borrow <reason>` above it)\n", FILENAME, FNR
+                }
+            }
+            { excused = 0 }' 2>/dev/null)"
+        [ -n "$owned" ] && bad="$bad
+$owned"
+    done
     if [ -n "$bad" ]; then
         section "arch"
         echo "$bad" | sed '/^$/d'
@@ -543,6 +569,10 @@ step_deny() {
         section "deny"
         grep -E '^(error|warning)\[' -A 12 "$TMP/deny.out" | head -80
         tail -3 "$TMP/deny.out"
+        if grep -q 'is unlicensed' "$TMP/deny.out"; then
+            echo "A crate of this workspace has no license and may be published. deny.toml is locked: the owner adds"
+            echo "license = \"<SPDX id>\" or publish = false to that crate's Cargo.toml, and the gate passes."
+        fi
         fail deny
     fi
 }
@@ -691,8 +721,8 @@ case "$MODE" in
         lint_histogram
         exit 0
         ;;
-    full | fast | ci) ;;
-    *) echo "usage: ./gate.sh [fast|ci|verified|fingerprint|doctor|setup|relock|baseline]"; exit 2 ;;
+    full | fast | ci | arch) ;;
+    *) echo "usage: ./gate.sh [arch|fast|ci|verified|fingerprint|doctor|setup|relock|baseline]"; exit 2 ;;
 esac
 
 have jq || { echo "gate.sh needs jq:  brew install jq  |  apt-get install jq"; exit 2; }
@@ -727,6 +757,15 @@ echo "$$" >"$RUN_LOCK"
 
 step_policy
 step_arch
+if [ "$MODE" = "arch" ]; then
+    # No build, no stamp: this answers "does the design hold" and nothing else.
+    if [ -z "$FAILED" ]; then
+        echo "ARCH PASS${SUMMARY}"
+        exit 0
+    fi
+    echo "ARCH FAIL${SUMMARY}"
+    exit 1
+fi
 [ "$STOP" -eq 0 ] && db_start
 [ "$STOP" -eq 0 ] && [ "$MODE" = "ci" ] && step_fmt
 lap setup

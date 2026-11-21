@@ -1,5 +1,8 @@
 //! Pure domain core: entities, validated newtypes, state machines and ports.
 //!
+//! Machine: `lifecycle!` table (`OrderState`) because an order is stored and shared across
+//! requests and its events carry no data; the quantity arithmetic stays in the aggregate.
+//!
 //! # Design lock
 //!
 //! | Invariant | Enforced by |
@@ -7,7 +10,7 @@
 //! | `quantity` is in `1..=i64::MAX` | [`Quantity`] |
 //! | `symbol` is 1..=16 chars of `A-Z`, `0-9`, `_`, `-` | [`Symbol`] |
 //! | `filled <= quantity` and `state` agrees with `filled` | [`Order::restore`], [`transition`] |
-//! | terminal states accept no event | exhaustive `match` in [`transition`] |
+//! | terminal states accept no event, nothing is unreachable | the `lifecycle!` table of [`OrderState`] |
 //! | no caller can ask for an unbounded page | [`PageLimit`] |
 //!
 //! Nothing here performs I/O, reads a clock, draws randomness or needs an async runtime,
@@ -17,7 +20,7 @@ mod order;
 mod ports;
 
 pub use order::{
-    InvariantViolation, Order, OrderEvent, OrderId, OrderState, Quantity, QuantityError, Symbol,
-    SymbolError, TransitionError, transition,
+    InvariantViolation, Order, OrderEvent, OrderId, OrderState, OrderStep, Quantity, QuantityError,
+    Symbol, SymbolError, TransitionError, transition,
 };
 pub use ports::{ApplyError, CreateOutcome, Cursor, OrderRepo, Page, PageLimit, PageLimitError};

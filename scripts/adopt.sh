@@ -119,6 +119,25 @@ if [ "$WORKSPACE" -eq 1 ] && command -v jq >/dev/null 2>&1; then
     done
 fi
 
+# Cargo's build output is never source. A repository that does not ignore it yet would show
+# the whole of target/ as new files after the first gate run.
+if ! grep -qE '^/?target/?$' "$REPO/.gitignore" 2>/dev/null; then
+    printf '%s\n' /target >>"$REPO/.gitignore"
+    ADDED="$ADDED .gitignore[/target]"
+fi
+
+# cargo deny refuses a crate that has no license and may be published, and its policy is the
+# owner's: say so now, with the two ways out, rather than after the first full gate run.
+if command -v jq >/dev/null 2>&1; then
+    UNLICENSED="$(cargo metadata --format-version 1 --no-deps 2>/dev/null |
+        jq -r '.packages[] | select(.license == null and .license_file == null and .publish != []) | .name' 2>/dev/null |
+        tr '\n' ' ')"
+    if [ -n "$UNLICENSED" ]; then
+        echo "note: no license, and may be published: ${UNLICENSED}" >&2
+        echo "      cargo deny (a full gate step) fails on these. Add license = \"<SPDX id>\" or publish = false to their Cargo.toml." >&2
+    fi
+fi
+
 ./gate.sh relock >/dev/null
 echo "Adopted $REPO"
 [ -n "$ADDED" ] && echo "  added:$ADDED"

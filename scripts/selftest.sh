@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # selftest.sh — prove the kit still works. Run it after changing any pin, lint or doc.
 #
-#   scripts/selftest.sh           test the hooks, the installer and the project updater,
+#   scripts/selftest.sh           test the hooks, the installer, the project updater and the design rules,
 #                                 scaffold both variants, check they are formatted as
 #                                 scaffolded and run the fast gate on each, then compile
 #                                 and run every Rust block in references/*.md
@@ -55,7 +55,7 @@ check_format() { # check_format <dir> <label>
 if [ "$MODE" != "--docs" ]; then
     # Hooks, installer and updater, each in a sandbox: no Claude session, nothing global
     # touched.
-    for suite in enforcement update; do
+    for suite in enforcement update rules; do
         if out="$("$KIT/scripts/test-$suite.sh" 2>&1)"; then
             echo "ok    $suite: $(printf '%s\n' "$out" | tail -1)"
         else
@@ -152,10 +152,35 @@ done
 
 mkdir -p "$P/crates/probe/tests"
 cp "$KIT/scripts/selftest-behaviour.rs" "$P/crates/probe/tests/behaviour.rs"
+cp "$KIT/scripts/selftest-mtls.rs" "$P/crates/probe/tests/mtls.rs"
+# A certificate generator, for the handshake test only: it is not part of the catalog.
+printf '\n[dev-dependencies]\nrcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }\n' >>"$P/crates/probe/Cargo.toml"
 
 (cd "$P" && ./gate.sh relock >/dev/null)
 export CARGO_TARGET_DIR="$PROBE_TARGET"
 run_gate "$P" "references: $count snippets + stack pins"
+
+# A claim in the docs that something does NOT compile is tested by trying to compile it.
+must_not_compile() { # must_not_compile <label> <rust source> <text the error must contain>
+    local out
+    mkdir -p "$P/crates/probe/examples"
+    printf '%s\n' "$2" >"$P/crates/probe/examples/negative.rs"
+    if out="$(cd "$P" && cargo check -p probe --example negative 2>&1)"; then
+        echo "FAIL  $1: it compiled"
+        STATUS=1
+    elif printf '%s' "$out" | grep -q -- "$3"; then
+        echo "ok    $1: refused by the compiler"
+    else
+        echo "FAIL  $1: refused, but not for the expected reason ($3)"
+        printf '%s\n' "$out" | tail -8
+        STATUS=1
+    fi
+    rm -rf "${P:?}/crates/probe/examples"
+}
+must_not_compile "a bon builder without a required field" \
+    'fn main() { let _ = probe::design_locks_8::ConnectRequest::builder().host("db").build(); }' \
+    'build'
+
 
 [ "$STATUS" -eq 0 ] && echo "SELFTEST PASS" || echo "SELFTEST FAIL"
 exit "$STATUS"

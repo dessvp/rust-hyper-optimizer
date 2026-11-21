@@ -53,10 +53,17 @@ every project is copied from, never a place to build or run the gate):
 
 1. Read `AGENTS.md`. It is short and it is the contract.
 2. Write the design lock (invariants → types, lifecycles → state machines, bounds on
-   every input), then the code, mirroring the existing slice.
+   every input), then the code, mirroring the existing slice. Choose each state machine by the
+   ordered test in `design-locks.md` and write `//! Machine: <pattern> because <reason>` in
+   the domain crate docs: the gate refuses a state machine without it. Adapters and the app own
+   their data: no lifetime parameter on a public type there.
 3. Take crates and feature flags from `docs/rust-kit/stack.md`, not from memory: several
    major versions are newer than most training data.
-4. Run `./gate.sh` until it prints `GATE PASS`. `./gate.sh fast` is the inner loop.
+4. Run the gate through hydra until it prints `GATE PASS`: `scripts/hydra gate <repo>` (and
+   `--fast` in the inner loop). The hooks refuse running `./gate.sh` or raw clippy by hand, and
+   refuse reading a long Rust file whole: `scripts/hydra map <repo> --path <dir>` first, then
+   read the part you need with an offset and a limit. `scripts/hydra check` lists lint problems
+   in the files you changed, and `scripts/hydra audit` the design rules, in milliseconds.
 5. Report in ten lines or fewer: the gate summary line, the design locks added, every
    `#[expect]` with its reason, every `SKIPPED` step.
 6. Work that goes to review goes as merge requests of about 1,500 to 2,000 changed lines

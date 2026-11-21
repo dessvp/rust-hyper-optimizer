@@ -7,7 +7,7 @@ Each layer catches what the previous one cannot. All of them run in `./gate.sh`.
 | Lints | no panics, casts, unchecked arithmetic, escapes | `Cargo.toml`, `clippy.toml` |
 | Unit tests | named scenarios | `#[cfg(test)]` next to the code |
 | Property tests | invariants over arbitrary inputs | `mod tests` in `example/crates/domain/src/order.rs` |
-| Kani | invariants for **all** inputs of a bounded function | `mod proofs` in the same file |
+| Kani | invariants for **all** inputs of a bounded function | `lifecycle!` writes the table's proof; `mod proofs` in the same file proves the arithmetic |
 | Fuzzing | parsers and machines never panic on hostile bytes | `example/fuzz/fuzz_targets/` |
 | DB tests | constraints, transactions, races, real SQL | `example/crates/adapters/tests/pg_orders.rs` |
 | HTTP tests | the full middleware stack, in memory | `mod tests` in `example/crates/adapters/src/http.rs` |
@@ -22,7 +22,8 @@ Each layer catches what the previous one cannot. All of them run in `./gate.sh`.
 - **A transition function** → a `#[kani::proof]` over symbolic state and event:
   `kani::any()` for inputs, `kani::assume(...)` for the preconditions, plain `assert!`
   for the properties. Keep proofs on integer cores (no strings, no collections) so they
-  finish in seconds; that is why `transition` takes plain numbers.
+  finish in seconds; that is why `transition` takes plain numbers. A `lifecycle!` table already carries its
+  own proof; write one only for what the table cannot see, such as quantities.
 - **A parser of untrusted bytes** → a fuzz target that decodes, runs, and asserts the
   invariants. Add a `[[bin]]` entry in `fuzz/Cargo.toml` and a file in `fuzz_targets/`.
   The gate runs each target briefly; run it for hours before a release:

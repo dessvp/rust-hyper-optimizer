@@ -13,24 +13,71 @@ use syn::{Item, Visibility};
 use crate::fingerprint::elapsed;
 use crate::walk;
 
-pub(crate) fn run(repo: &Path, started: Instant) -> String {
+/// What to show: a path prefix, a text the item line must contain, and a line budget.
+pub(crate) struct Options {
+    /// Only files whose path (relative to the repository) starts with this.
+    pub(crate) path: Option<String>,
+    /// Only items whose line contains this text.
+    pub(crate) grep: Option<String>,
+    /// More lines than this and the map shrinks to a count per directory. 0 means no limit.
+    pub(crate) budget: usize,
+}
+
+impl Options {
+    /// Enough for a crate, too little for a whole large repository: the model gets an
+    /// overview and the way to narrow it, never a flood.
+    pub(crate) const DEFAULT_BUDGET: usize = 200;
+}
+
+pub(crate) fn run(repo: &Path, options: &Options, started: Instant) -> String {
     let files = walk::files(repo, |path| path.extension().is_some_and(|e| e == "rs"));
+    let prefix = options.path.as_deref().map(|p| p.trim_start_matches("./"));
     let mut sections: Vec<(PathBuf, Vec<String>)> = files
         .par_iter()
+        .filter(|relative| prefix.is_none_or(|p| relative.to_string_lossy().starts_with(p)))
         .filter_map(|relative| {
             let source = std::fs::read_to_string(repo.join(relative)).ok()?;
-            let lines = surface(&source);
+            let mut lines = surface(&source);
+            if let Some(text) = &options.grep {
+                lines.retain(|line| line.contains(text.as_str()));
+            }
             (!lines.is_empty()).then(|| (relative.clone(), lines))
         })
         .collect();
     sections.sort_by(|a, b| a.0.cmp(&b.0));
     let items: usize = sections.iter().map(|(_, lines)| lines.len()).sum();
+    let shown = items.saturating_add(sections.len());
     let mut out = String::new();
-    for (path, lines) in &sections {
-        // Writing to a String cannot fail.
-        writeln!(out, "{}", path.display()).ok();
-        for line in lines {
-            writeln!(out, "  {line}").ok();
+    if options.budget > 0 && shown > options.budget {
+        // Over budget: one line per directory with its item count, and how to narrow.
+        let mut by_dir: std::collections::BTreeMap<String, (usize, usize)> =
+            std::collections::BTreeMap::new();
+        for (path, lines) in &sections {
+            let dir = path
+                .parent()
+                .map_or_else(String::new, |parent| parent.display().to_string());
+            let entry = by_dir.entry(dir).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry.1.saturating_add(lines.len());
+        }
+        for (dir, (file_count, item_count)) in &by_dir {
+            let name = if dir.is_empty() { "." } else { dir.as_str() };
+            // Writing to a String cannot fail.
+            writeln!(out, "{name}  {item_count} items in {file_count} files").ok();
+        }
+        writeln!(
+            out,
+            "over budget ({shown} lines > {}): narrow with --path <dir> or --grep <text>, or \
+             raise it with --budget <lines> (0 for no limit)",
+            options.budget
+        )
+        .ok();
+    } else {
+        for (path, lines) in &sections {
+            writeln!(out, "{}", path.display()).ok();
+            for line in lines {
+                writeln!(out, "  {line}").ok();
+            }
         }
     }
     write!(
@@ -177,5 +224,65 @@ impl Open {
     #[test]
     fn an_empty_file_has_no_items() {
         assert_eq!(surface(""), Vec::<String>::new());
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::{Options, run};
+    use std::time::Instant;
+
+    fn repo(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("hydra-map-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("crates/a/src")).unwrap();
+        std::fs::create_dir_all(dir.join("crates/b/src")).unwrap();
+        std::fs::write(
+            dir.join("crates/a/src/lib.rs"),
+            "pub fn alpha() {}\npub fn beta() {}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("crates/b/src/lib.rs"), "pub fn gamma() {}\n").unwrap();
+        dir
+    }
+
+    fn options(path: Option<&str>, grep: Option<&str>, budget: usize) -> Options {
+        Options {
+            path: path.map(str::to_owned),
+            grep: grep.map(str::to_owned),
+            budget,
+        }
+    }
+
+    #[test]
+    fn a_path_prefix_limits_the_map_to_one_crate() {
+        let dir = repo("path");
+        let text = run(&dir, &options(Some("crates/a"), None, 0), Instant::now());
+        assert!(text.contains("alpha") && text.contains("beta"), "{text}");
+        assert!(!text.contains("gamma"), "{text}");
+        assert!(text.contains("map 1 files, 2 public items"), "{text}");
+    }
+
+    #[test]
+    fn grep_keeps_only_matching_items() {
+        let dir = repo("grep");
+        let text = run(&dir, &options(None, Some("gamma"), 0), Instant::now());
+        assert!(text.contains("gamma") && !text.contains("alpha"), "{text}");
+    }
+
+    #[test]
+    fn over_budget_shrinks_to_a_count_per_directory_and_says_how_to_narrow() {
+        let dir = repo("budget");
+        let text = run(&dir, &options(None, None, 2), Instant::now());
+        assert!(text.contains("crates/a/src  2 items in 1 files"), "{text}");
+        assert!(text.contains("crates/b/src  1 items in 1 files"), "{text}");
+        assert!(text.contains("narrow with --path"), "{text}");
+        assert!(!text.contains("pub fn alpha"), "{text}");
+    }
+
+    #[test]
+    fn within_budget_or_unlimited_prints_every_item() {
+        let dir = repo("within");
+        assert!(run(&dir, &options(None, None, 50), Instant::now()).contains("pub fn alpha"));
+        assert!(run(&dir, &options(None, None, 0), Instant::now()).contains("pub fn gamma"));
     }
 }

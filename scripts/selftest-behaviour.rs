@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use probe::{
     async_1, async_2, design_locks_1, design_locks_2, design_locks_3, design_locks_4,
-    design_locks_5, design_locks_6, http_2, performance_1, security_1, security_2, wire_1,
+    design_locks_5, design_locks_6, design_locks_7, design_locks_8, http_2, performance_1, security_1, security_2, wire_1,
 };
 use secrecy::SecretString;
 use tokio::sync::Semaphore;
@@ -150,4 +150,19 @@ fn rkyv_frames_round_trip_at_any_alignment_and_reject_garbage() {
     assert!(wire_1::decode(&frame[..frame.len() - 1]).is_err());
     assert!(wire_1::decode(&[]).is_err());
     assert_eq!(wire_1::codec().max_frame_length(), wire_1::MAX_FRAME);
+}
+
+#[test]
+fn the_lifecycle_snippet_follows_its_table() {
+    use design_locks_7::{JobEvent, JobState};
+    assert_eq!(JobState::Queued.next(JobEvent::Start), Some(JobState::Running));
+    assert_eq!(JobState::Running.next(JobEvent::Fail), Some(JobState::Failed));
+    assert_eq!(JobState::Done.next(JobEvent::Fail), None);
+    assert!(JobState::Failed.is_terminal() && !JobState::Queued.is_terminal());
+}
+
+#[test]
+fn the_builder_snippet_defaults_and_names_its_fields() {
+    let request = design_locks_8::ConnectRequest::builder().host("db").port(5432).build();
+    assert_eq!((request.host.as_str(), request.port, request.timeout_secs), ("db", 5432, 30));
 }

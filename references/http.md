@@ -178,3 +178,83 @@ pub fn prune(limiter: &DefaultKeyedRateLimiter<IpAddr>) {
     limiter.shrink_to_fit();
 }
 ```
+
+## mTLS between services
+
+Internal service-to-service traffic proves both ends: the server requires a client
+certificate signed by the internal CA, and the client presents one. Use TLS 1.3 only, with
+the `ring` provider the rest of the stack uses.
+
+```rust
+use std::sync::Arc;
+
+use rustls::crypto::ring::default_provider;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{VerifierBuilderError, WebPkiClientVerifier};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use thiserror::Error;
+
+/// Why a TLS configuration could not be built.
+#[derive(Debug, Error)]
+pub enum MtlsError {
+    /// A CA certificate was not usable.
+    #[error("CA certificate rejected: {0}")]
+    Root(#[source] rustls::Error),
+    /// The client verifier could not be built.
+    #[error("client verifier: {0}")]
+    Verifier(#[source] VerifierBuilderError),
+    /// The protocol versions or the certificate and key were rejected.
+    #[error("TLS configuration: {0}")]
+    Config(#[source] rustls::Error),
+}
+
+fn roots(ca: Vec<CertificateDer<'static>>) -> Result<RootCertStore, MtlsError> {
+    let mut store = RootCertStore::empty();
+    for certificate in ca {
+        store.add(certificate).map_err(MtlsError::Root)?;
+    }
+    Ok(store)
+}
+
+/// A server that only talks to clients holding a certificate signed by `client_ca`.
+pub fn server_config(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    client_ca: Vec<CertificateDer<'static>>,
+) -> Result<Arc<ServerConfig>, MtlsError> {
+    let provider = Arc::new(default_provider());
+    let verifier = WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots(client_ca)?),
+        Arc::clone(&provider),
+    )
+    .build()
+    .map_err(MtlsError::Verifier)?;
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(MtlsError::Config)?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain, key)
+        .map_err(MtlsError::Config)?;
+    Ok(Arc::new(config))
+}
+
+/// A client that trusts `server_ca` and presents its own certificate.
+pub fn client_config(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    server_ca: Vec<CertificateDer<'static>>,
+) -> Result<Arc<ClientConfig>, MtlsError> {
+    let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(MtlsError::Config)?
+        .with_root_certificates(roots(server_ca)?)
+        .with_client_auth_cert(chain, key)
+        .map_err(MtlsError::Config)?;
+    Ok(Arc::new(config))
+}
+```
+
+Hand the server config to the listener (`tokio-rustls` or the server loop's TLS acceptor) and
+the client config to `reqwest` with `ClientBuilder::use_preconfigured_tls`. Keep the CA, the
+chain and the key out of logs (`secrecy`), and rotate them by building a new config and
+swapping it with `arc-swap`.

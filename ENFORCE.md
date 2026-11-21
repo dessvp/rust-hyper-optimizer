@@ -60,7 +60,8 @@ compiles for several minutes, so it asks. The database steps also need Docker ru
 | `relock` and `baseline` are yours | `PreToolUse` hook | `./gate.sh relock`, `./gate.sh baseline`, and writes to the gate's records (`.gate-lock`, `.gate-baseline`, `.gate-pass`, `.gate-run`) or to `.rust-gate-off` are denied |
 | The kit is yours | `PreToolUse` hook | Edits to the kit's own files are denied unless the session was opened in the kit folder |
 | Changed code is not "done" until it has passed | `Stop` hook + the gate's pass stamp | The turn is held open and Claude is told to run `./gate.sh`. After two pushes it is released, and **you** get a warning that the gate has not passed |
-| Shell work the speed tool does faster is not done in the shell | `PreToolUse` hook | `git diff --shortstat` and `--numstat`, `wc` over Rust files and `find … | xargs cat` over sources are denied, with the `hydra count` or `hydra map` command to use instead; ordinary `git diff`, `git log` and `wc` on documents are untouched |
+| Work the speed tool does is not done another way | `PreToolUse` hook (`Bash` and `Read`) | A gate run by hand (`./gate.sh`, `./gate.sh fast`), raw `cargo clippy` in a gated repository, `git diff` with `--stat`, `--shortstat` or `--numstat`, `wc` over Rust, `find … | xargs cat` over sources, and reading a Rust file of more than 300 lines whole (`Read` without a limit, or `cat`) are denied, each with the `hydra gate`, `check`, `count` or `map` command to use instead. `./gate.sh verified`, `fingerprint` and `arch`, `cargo test`, `cargo check`, ordinary `git diff` and `git log`, reading with a limit and reading documents are untouched |
+| The design is written down | `./gate.sh arch` and the full gate | A domain crate with a state machine needs a `//! Machine: <pattern> because <reason>` line, and a public type in `adapters` or `app` may not have a lifetime parameter without `// kit:borrow <reason>` above it. `hydra audit` says the same in milliseconds |
 | Claude knows the rules before it starts | `SessionStart` and `UserPromptSubmit` hooks, `CLAUDE.md`, the skill | Context is added only when the session is in a Rust repository or the request mentions Rust: nothing is spent on other work |
 | Nothing unverified is merged | CI running `./gate.sh ci`, with branch protection | The merge is blocked, whoever or whatever wrote the code |
 | The code itself meets the standard | `./gate.sh` | One line per problem; `GATE FAIL` |
@@ -103,7 +104,7 @@ once per session which steps were skipped.
 | Make `Stop` warn instead of hold | set `RUST_GUARD_PUSHES=0` (default `2`) |
 | Bring a large old codebase in gradually | `adopt.sh` starts a lint ratchet; the gate passes while the count only falls |
 | Allow ungated Rust somewhere | `RUST_GUARD_SCRATCH=/path/a:/path/b` (default: the system temp directories) |
-| Change the kit | Open a session in the kit folder, then `scripts/selftest.sh` |
+| Change the kit | Open a session in the kit folder, then `scripts/selftest.sh`; `tools/`, `bricks/`, `scripts/`, `hooks/`, `template/`, `references/` and `evals/` are the kit |
 | Bring a project's rules and pages up to the current kit | `scripts/update-project.sh <project>` from the kit folder. It never touches code or policy, and keeps an `AGENTS.md` you edited |
 
 For the desktop app, set environment variables in the `env` block of

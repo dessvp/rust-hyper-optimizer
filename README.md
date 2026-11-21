@@ -677,18 +677,55 @@ and writes nothing into a repository. Its cache and records live under
 `~/.local/state/hydra`, and its binary and build output under `~/.cache/rust-hyper-optimizer`.
 
 ```bash
-scripts/hydra fp [repo]                fingerprint of sources, manifests, lock and SQL
-scripts/hydra map [repo]               the public surface, one line per item
+scripts/hydra gate [repo] [--fast]     the gate, reported short; a verdict that still holds is cached
+scripts/hydra check [repo] [--base B]  the gate's lint passes, only problems in changed files
+scripts/hydra audit [repo]             the design rules (Machine line, owned data), in milliseconds
+scripts/hydra map [repo] [--path P] [--grep T] [--budget N]   the public surface, one line per item
 scripts/hydra count <target> [repo]    changed lines against <target>, as AGENTS.md counts them
+scripts/hydra split <target> [repo] [--files]   how to cut the change into merge requests
+scripts/hydra fp [repo]                fingerprint of sources, manifests, lock and SQL
 ```
 
-Measured on the 56-file, 4,000-line trial project (Apple M1 Max, 10 cores): the
+**Measured** (Apple M1 Max, 10 cores). On the 56-file, 4,000-line trial project: the
 fingerprint takes 3 to 6 ms warm and 8 ms cold, against 430 ms for the bash one; the map is
-1,700 tokens against 38,000 tokens of source; the line count takes 18 ms, almost all of it
-git. The launcher adds about 20 ms of its own. It is 11 unit tests (a same-size edit with an
-identical timestamp is not masked by the cache; a damaged cache costs speed, never
-correctness) and is held to the same lints as the template. Not built yet: the scoped lint
-report and the split proposal.
+1,700 tokens against 38,000 tokens of source. On a fresh scaffold: `check` 1.2 s warm (2.4 s
+with violations), `split` 25 to 30 ms, `audit` 5 ms, `gate` 22 ms wall when the verdict is
+cached, a failing fast run 39 s and a full pass 83 s cold. At scale: `tokio` (557 files) takes
+5 ms warm and 20 ms cold to fingerprint and 55 ms to map; all 1,070 crates in the local
+registry as one tree (32,240 files) take 180 to 230 ms warm, 764 ms cold, and 3.95 s to map. The
+map of `tokio` alone is about 19,600 tokens, which is why `map` shrinks to a count per directory
+over 200 lines and says how to narrow it (`--path`, `--grep`).
+
+**The split is exact.** An earlier greedy cut could leave a weak part (570 lines, then
+2,137). It is now a dynamic program over the files in cutting order: fewest parts first, then the
+most even ones, with a cut inside a group costing as much as being 500 lines off. It is checked
+against every possible cut by brute force on 400 random inputs, and two planted defects (the
+preference reversed, the group penalty removed) each make a test fail.
+
+**Tests.** 40 unit tests, held to the same lints as the template. The launcher adds about
+20 ms of its own.
+
+## Design rules the gate refuses to skip
+
+Two rules are checked by the gate itself, so a project cannot pass without them, and by
+`hydra audit`, so the model hears about them in milliseconds instead of after a full run
+(`./gate.sh arch` runs just these and the policy check, in 0.15 s, with no build).
+
+- **The machine is chosen and written down.** A domain crate that has a state machine
+  (`lifecycle!`, a typestate marker or a `#[repr(u8)]` enum) must say
+  `//! Machine: <pattern> because <reason>` in its docs. `references/design-locks.md` gives the
+  ordered test for choosing: stored, shared or crossing a request means a runtime enum (a
+  `lifecycle!` table when the events carry no data); raw bytes at rate means a flat table; one
+  owner inside one function or task means a typestate; and a typestate is never kept in shared
+  state, a row or a request. The gate checks that the line exists, not that the reasoning is right.
+- **Adapters and the app own their data.** A public struct, enum, trait or type alias there has no
+  lifetime parameter unless `// kit:borrow <reason>` sits directly above it. The `domain` crate
+  may borrow, because that is where the hot paths are.
+
+`scripts/test-rules.sh` runs both implementations on the same scaffold, clean and broken in
+14 ways, and they must agree every time. The gate also refuses the same code on a full run.
+A fifteenth check makes a publishable crate with no license and confirms the gate's
+supply-chain failure names the fix.
 
 ## A faster full gate
 
@@ -716,9 +753,10 @@ project's first full gate takes about a minute. Measured on one machine (10 core
 | `scripts/adopt.sh` | Put an existing repository under the gate, with a ratchet |
 | `scripts/update-project.sh` | Bring an existing project's rules (`AGENTS.md`) and reference pages up to this kit. Never its code or the gate's policy; `--check` only reports |
 | `scripts/install-claude.sh` | Register the skill, the hooks and the standing rule in `~/.claude` (`--status`, `--uninstall`) |
-| `scripts/test-enforcement.sh` | About 157 checks of the hooks, the installer and the gate's bookkeeping, run in a sandbox |
+| `scripts/test-enforcement.sh` | About 177 checks of the hooks, the installer and the gate's bookkeeping, run in a sandbox |
+| `scripts/test-rules.sh` | 15 checks that the gate's design rules and `hydra audit` agree on a scaffold, clean and broken |
 | `scripts/hydra` | The kit's local speed tool, built from `tools/hydra` on first use and after any change to its source, then run. Parallel and cached; it writes nothing into a repository |
-| `scripts/test-update.sh` | 53 checks of the updater, in a sandbox with a kit history of its own |
+| `scripts/test-update.sh` | 55 checks of the updater, in a sandbox with a kit history of its own |
 | `scripts/selftest.sh` | Proves the kit itself: runs both test suites, scaffolds both variants, checks each is formatted as scaffolded, runs their gates, compiles and runs every code block in `references/` against every pin in the stack |
 | `evals/` | Three test prompts with pass criteria (new service; harden a sloppy crate; build a feature as merge requests), in the layout `claude plugin eval` reads. Each run is a real, billed agent session |
 
@@ -784,7 +822,7 @@ Run on macOS (Apple silicon) with Rust 1.100.0 on 2026-11-20, unless a line says
 - **Full gate** on the scaffold with Postgres and on the `--no-pg` scaffold: lint, 25
   tests, 4 database tests against a real Postgres 17, `cargo deny`, the Kani proof, a fuzz
   smoke run, benchmark build, format. `scripts/selftest.sh --full` reproduces this.
-- **Enforcement**: 157 checks of the four hooks, the installer and the gate's bookkeeping.
+- **Enforcement**: 177 checks of the four hooks, the installer and the gate's bookkeeping.
   Each hook is fed the JSON Claude Code documents for it, in sandboxed repositories under
   a path with a space in it and a sandboxed config directory, also with the bare
   environment a desktop app gives its hooks. 145 of them also passed on Linux (Debian 12,
@@ -845,7 +883,7 @@ Run on macOS (Apple silicon) with Rust 1.100.0 on 2026-11-20, unless a line says
   benchmark build, format); the Postgres tests, `cargo deny`, Kani and fuzzing were last
   run on it the day before.
 - **The self-test as documented** (2026-11-21): `scripts/selftest.sh` without arguments
-  passes from a cold start: 157 enforcement checks, 53 update checks, both scaffolds
+  passes from a cold start: 181 enforcement checks, 55 update checks, 15 rule checks, both scaffolds
   formatted and through the fast gate, 14 snippets with every pin. Until this date a
   default run failed at its last step: the probe crate was built under the temporary
   folder with a space in its name, and jemalloc's `configure` refuses such a path. The
@@ -862,7 +900,37 @@ Run on macOS (Apple silicon) with Rust 1.100.0 on 2026-11-20, unless a line says
   request of 144 lines. The agent used 551k tokens and about 46 minutes for the build,
   16 of them planning. `evals/split-for-review/` repeats the task; it has not been run
   through `claude plugin eval`.
-- **Updating older projects** (2026-11-21): 53 checks of `update-project.sh` in a
+- **Adopting an existing crate, one agent trial** (2026-11-21, final kit, hooks live): the eval's
+  sloppy crate (44 lint problems, panics, a std mutex, `println!`, an unused dependency) was given
+  to a fresh agent with the plain prompt "harden it". In 5.5 minutes and about 103,000 tokens it
+  adopted the repository (three separate commits: adoption, the gate's mechanical pass, the
+  hardening), pinned today's behaviour with tests first, removed every panic path
+  (typed errors, checked arithmetic, an id above `u32::MAX` that used to be silently truncated
+  now an error), took the ratchet from 44 to 0, left the policy files byte-identical to the kit's,
+  used no `#[allow]` and two `#[expect]` with reasons, and reported the one thing it could not do.
+  The fast gate passed. The full gate failed on `cargo deny` because the crate had no `license`
+  and was publishable, which the agent correctly refused to work around (`deny.toml` is policy).
+  That is now handled: adoption warns about it up front, and the gate names the fix. It also
+  noticed adoption did not ignore `target/`; it does now. Not done by the agent: a fuzz target
+  for the parser, which the verification page says it owes.
+- **PGO and io_uring** (2026-11-21), both previously only documented, were run. PGO on the
+  template's `order_fsm` benchmark gave nothing and made one case slower; on the service binary
+  under 150,000-request loads it gave about +3% creating an order and nothing reading one, within
+  the run-to-run spread, so the page now says to measure before adopting it. io_uring works on a
+  6.12 kernel through the maintained `io-uring` crate and through `tokio-uring`, but Docker's
+  default security profile refuses it ("Operation not permitted"); `tokio-uring` and `monoio`
+  have had no release since 2024. Both pages now say what was measured.
+- **mTLS** (2026-11-21): the `references/http.md` snippet is exercised by a real handshake, in
+  memory, on every self-test: a client with a certificate from the internal CA is accepted; a
+  client with none, a client certificate from another CA, and a server certificate from another
+  CA are all refused. Removing client authentication from the server makes two of them fail.
+- **Typestate builder with `bon`** (2026-11-21): a worked example in `design-locks.md`; the
+  self-test runs it and checks that leaving out a required field does not compile.
+- **Shell routes to hydra** (2026-11-21): the guard refuses a gate run by hand, raw clippy in a
+  gated repository, `git diff --stat`/`--shortstat`/`--numstat`, `wc` over Rust, `find … | xargs cat`,
+  and reading a Rust file of more than 300 lines whole (with the `Read` tool or `cat`), and names
+  the hydra command to use; 20 checks cover what is refused and what stays allowed.
+- **Updating older projects** (2026-11-21): 55 checks of `update-project.sh` in a
   sandbox, on macOS under bash 3.2 and on Debian 12 under bash 5.2 with mawk. Rules found
   in the kit's git history or noted at install are replaced; edited rules are never
   overwritten and each version of the kit's rules is offered once; a project on another
@@ -879,13 +947,20 @@ Not run:
 - The GitHub Actions workflow (`.github/workflows/ci.yml`) has never executed on GitHub.
 - x86-64: the `x86-64-v3` flags in `.cargo/config.toml` were not exercised (both test
   machines were aarch64).
-- PGO, and the `profiling` profile.
+- The `profiling` profile.
 - gRPC: the `tonic` and `prost` pins compile, but there is no worked gRPC example.
 - Rate limiting is a documented pattern (`http.md`), not part of the template.
+- The HTTP slice for a new entity is still written by hand (about 200 lines of handlers per
+  entity in the payment trial, plus their tests). A generic transition endpoint on top of the
+  lifecycle table, and wire names generated for states and events, are designed but not built.
+- `hydra` on Windows (not supported). On Linux (Debian 12, aarch64, in a container) it builds with
+  the pinned toolchain, passes fmt, clippy and its 40 tests, and runs; x86-64 Linux was not tried.
 - The prompt examples under [Prompts](#prompts): none has been run as written. Only the
   payment-intent task has been through an agent end to end (the trial below), in
   different words. The command-line, library, worker, gRPC and engine kinds all start
   from the HTTP template, and none of them has been built and gated yet.
+- The adoption path on a larger codebase (the trial crate is about 100 lines) and on a
+  workspace: the 20,000-line case is untried.
 - The merge-request rule at scale: it was tried once, in one session, on one task. It
   has not been run through `claude plugin eval`, on Postgres, or on an adopted
   repository.

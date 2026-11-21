@@ -27,8 +27,34 @@ struct Entry {
     hash: [u8; 32],
 }
 
+/// File names that are policy wherever they sit: a change to one invalidates a cached verdict.
+const POLICY_NAMES: [&str; 3] = ["gate.sh", ".gate-lock", ".gate-baseline"];
+
+/// The result of fingerprinting a tree.
+pub(crate) struct Computed {
+    /// The first 32 hex digits of the digest.
+    pub(crate) digest: String,
+    pub(crate) files: usize,
+    pub(crate) rehashed: u64,
+    /// Non-empty when the cache could not be saved.
+    pub(crate) note: String,
+}
+
 pub(crate) fn run(repo: &Path, started: Instant) -> Result<String> {
     let dir = state::dir_for(repo)?;
+    let done = compute(repo, &dir);
+    Ok(format!(
+        "fp {} files={} rehashed={} {}{}",
+        done.digest,
+        done.files,
+        done.rehashed,
+        elapsed(started),
+        done.note
+    ))
+}
+
+/// Fingerprints `repo`, using and refreshing the cache kept in the state directory `dir`.
+pub(crate) fn compute(repo: &Path, dir: &Path) -> Computed {
     let cache_path = dir.join(CACHE_FILE);
     let (cache, cache_written_ns) = load(&cache_path);
 
@@ -56,14 +82,22 @@ pub(crate) fn run(repo: &Path, started: Instant) -> Result<String> {
         Ok(()) => String::new(),
         Err(error) => format!(" cache-not-saved({error})"),
     };
-    Ok(format!(
-        "fp {short} files={} rehashed={rehashed} {}{note}",
-        entries.len(),
-        elapsed(started)
-    ))
+    Computed {
+        digest: short,
+        files: entries.len(),
+        rehashed,
+        note,
+    }
 }
 
 fn wanted(path: &Path) -> bool {
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| POLICY_NAMES.contains(&name))
+    {
+        return true;
+    }
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| EXTENSIONS.contains(&extension))
@@ -298,6 +332,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(first, fp(&repo, &state));
+    }
+
+    #[test]
+    fn gate_policy_files_count() {
+        let (repo, state) = sandbox("policy");
+        let first = fp(&repo, &state);
+        for name in ["gate.sh", ".gate-lock", ".gate-baseline"] {
+            let before = fp(&repo, &state);
+            std::fs::write(repo.join(name), "one\n").unwrap();
+            let added = fp(&repo, &state);
+            assert_ne!(before, added, "{name} is part of the fingerprint");
+            std::fs::write(repo.join(name), "two\n").unwrap();
+            assert_ne!(added, fp(&repo, &state), "a change to {name} is seen");
+        }
+        assert_ne!(first, fp(&repo, &state));
     }
 
     #[test]
