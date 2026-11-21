@@ -28,6 +28,7 @@
 //! hydra mcp                      serve every command as an MCP tool over stdio, index kept in memory
 //! hydra rename <item> <new> [repo] [--apply]   a type-exact rename everywhere, planned or applied
 //! hydra mutants [repo]          only the mutation step: changed code no test notices, placed
+//! hydra test [repo] [--target ITEM]   the tests that reach an item (or the change), failures placed
 //! hydra wishes                  what Claude needed and hydra could not give, most asked first
 //!
 //! Query options: --path <prefix> --kind <kind> --budget <lines> (0: no limit) --depth <n>.
@@ -56,6 +57,7 @@ mod search;
 mod shape;
 mod split;
 mod state;
+mod test;
 #[cfg(test)]
 mod testutil;
 mod walk;
@@ -101,7 +103,7 @@ fn main() -> ExitCode {
 const USAGE: &str = "usage: hydra fp [repo] | map [repo] [--path P] [--grep T] [--budget N] | audit [repo] | count <target> [repo] | \
 check [repo] [--target ITEM] [--path P] [--lint L [--shapes]] [--new] [--budget N] [--base <branch>] | split <target> [repo] [--files] | gate [repo] [--fast] [--no-fix] | \
 brief [repo] [--base B] | ctx <name|path:line> [repo] | index [repo] | find <name> [repo] | refs <name> [repo] | outline <file|dir> [repo] | impact <name> [repo] [--depth N] | \
-graph [repo] | grep <pattern> [repo] [-i] [--rs] | exact [repo] | edit <item> <file|-> [repo] | mcp | rename <item> <new> [repo] [--apply] | rewrite '<pattern> ==>> <replacement>' [repo] [--path P] [--at 'F:L,L …'] [--expect 'places=N … tests'] [--accept 'E0689 …'|all] [--repeat] [--apply] | rewrite --restore [repo] | mutants [repo] | wishes  (query options: --path P --kind K --budget N)";
+graph [repo] | grep <pattern> [repo] [-i] [--rs] | exact [repo] | edit <item|file.rs> <file|-> [repo] [--insert after|before|end] | mcp | rename <item> <new> [repo] [--apply] | rewrite '<pattern> ==>> <replacement>' [repo] [--path P] [--at 'F:L,L …'] [--expect 'places=N … tests'] [--accept 'E0689 …'|all] [--repeat] [--apply] | rewrite --restore [repo] | mutants [repo] | test [repo] [--target ITEM] [--base B] | wishes  (query options: --path P --kind K --budget N)";
 
 /// `hydra <command> --help`: that command's usage, from the one list of them.
 fn help(command: &str) -> Result<Report> {
@@ -125,8 +127,8 @@ const ENGINE: [&str; 8] = [
     "ctx", "find", "refs", "outline", "impact", "graph", "index", "grep",
 ];
 /// The commands `act` runs: tools, the gate, edits.
-const ACT: [&str; 9] = [
-    "check", "split", "gate", "mutants", "brief", "edit", "rename", "rewrite", "exact",
+const ACT: [&str; 10] = [
+    "check", "split", "gate", "mutants", "brief", "edit", "rename", "rewrite", "exact", "test",
 ];
 
 fn run(args: &[String], started: Instant) -> Result<Report> {
@@ -290,15 +292,21 @@ fn act<'a>(
             brief::run(&repo, parsed.value("--base"), started).map(Report::ok)
         }
         "edit" => {
-            let parsed = Parsed::read(it, &[], &[])?;
+            let parsed = Parsed::read(it, &["--insert"], &[])?;
             let (Some(target), Some(from)) = (parsed.positional.first(), parsed.positional.get(1))
             else {
                 return Err(Error::usage(
-                    "edit <item> <file with the new text, or -> [repo]",
+                    "edit <item|file.rs> <file with the new text, or -> [repo] [--insert after|before|end]",
                 ));
             };
             let repo = repo_arg(parsed.positional.get(2).copied())?;
-            edit::run_from(&repo, target, from, started).map(Report::ok)
+            match parsed.value("--insert") {
+                Some(at) => {
+                    edit::insert_from(&repo, target, edit::Insert::parse(at)?, from, started)
+                        .map(Report::ok)
+                }
+                None => edit::run_from(&repo, target, from, started).map(Report::ok),
+            }
         }
         "rename" => {
             let parsed = Parsed::read(it, &[], &["--apply"])?;
@@ -314,6 +322,17 @@ fn act<'a>(
             exact::build(&repo, started).map(Report::ok)
         }
         "rewrite" => rewrite_command(it, started),
+        "test" => {
+            let parsed = Parsed::read(it, &["--target", "--base"], &[])?;
+            let repo = repo_arg(parsed.positional.first().copied())?;
+            test::run(
+                &repo,
+                parsed.value("--target"),
+                parsed.value("--base"),
+                started,
+            )
+            .map(Report::ok)
+        }
         other => Err(Error::usage(&format!("unknown command: {other}"))),
     }
 }

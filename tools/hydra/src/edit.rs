@@ -128,6 +128,151 @@ fn write_aside(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Where a new item goes: next to an item, or at the end of a file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Insert {
+    /// Just after the item.
+    After,
+    /// Just before the item, above its doc comments and attributes.
+    Before,
+    /// At the end of the file the target names.
+    End,
+}
+
+impl Insert {
+    pub(crate) fn parse(text: &str) -> Result<Self> {
+        match text {
+            "after" => Ok(Self::After),
+            "before" => Ok(Self::Before),
+            "end" => Ok(Self::End),
+            other => Err(Error::usage(&format!(
+                "insert is after, before or end, not {other}"
+            ))),
+        }
+    }
+}
+
+/// Adds `source` as new items, leaving every existing one as it is: after or before the item
+/// `target` names, or at the end of the file it names. The whole file is parse-checked first.
+pub(crate) fn insert(
+    repo: &Path,
+    target: &str,
+    at: Insert,
+    source: &str,
+    started: Instant,
+) -> Result<String> {
+    if !repo.join("gate.sh").is_file() {
+        return Err(Error::usage(
+            "this repository is not under the gate: adopt it first (scripts/adopt.sh), then edit",
+        ));
+    }
+    let (relative, original, line, near) = if at == Insert::End {
+        let relative = target.trim_start_matches("./").to_owned();
+        if std::path::Path::new(&relative)
+            .extension()
+            .is_none_or(|ext| ext != "rs")
+        {
+            return Err(Error::usage(
+                "insert=end takes a Rust file as target (src/a.rs)",
+            ));
+        }
+        let original = std::fs::read_to_string(repo.join(&relative))
+            .map_err(|_| Error::usage(&format!("no Rust file at {relative}")))?;
+        let lines = u32::try_from(original.lines().count()).unwrap_or(u32::MAX);
+        (relative, original, lines, "the end".to_owned())
+    } else {
+        let index = query::open_items(repo)?;
+        let options = query::Options {
+            path: None,
+            kind: None,
+            budget: 0,
+            depth: 0,
+        };
+        let found = crate::ctx::resolve(&index, target, &options);
+        let [(file_at, item_at)] = found.as_slice() else {
+            return Err(Error::usage(&format!(
+                "{} items match {target}: name exactly one (Owner::name, or path:line)",
+                found.len()
+            )));
+        };
+        let (Some(file), Some(item)) = (
+            index.files.get(*file_at),
+            index
+                .files
+                .get(*file_at)
+                .and_then(|f| f.items.get(*item_at)),
+        ) else {
+            return Err(Error::usage("the item is gone from the index"));
+        };
+        let original = std::fs::read_to_string(repo.join(&file.path))?;
+        let (head, tail) = span(&original, item);
+        let (line, near) = if at == Insert::After {
+            (
+                tail,
+                format!("after {} {}", item.kind.name(), item.qualified()),
+            )
+        } else {
+            (
+                head.saturating_sub(1),
+                format!("before {} {}", item.kind.name(), item.qualified()),
+            )
+        };
+        (file.path.clone(), original, line, near)
+    };
+    let rewritten = insert_after_line(&original, line, source, at == Insert::Before);
+    if let Err(error) = syn::parse_file(&rewritten) {
+        let pos = error.span().start();
+        return Err(Error::usage(&format!(
+            "nothing written: {relative} would not parse at line {}:{} ({error})",
+            pos.line,
+            pos.column.saturating_add(1)
+        )));
+    }
+    write_aside(&repo.join(&relative), &rewritten)?;
+    let first = line.saturating_add(2);
+    let count = u32::try_from(source.trim_end_matches('\n').lines().count()).unwrap_or(u32::MAX);
+    Ok(format!(
+        "inserted {count} lines {near} in {relative}, now lines {first}-{}; the file parses {} · next: hydra_check",
+        first.saturating_add(count).saturating_sub(1),
+        elapsed(started)
+    ))
+}
+
+/// `source` with `with` placed after line `line` (0: at the top), a blank line between it and
+/// the item it goes next to: below it when it goes before that item, above it otherwise.
+fn insert_after_line(source: &str, line: u32, with: &str, before: bool) -> String {
+    let mut out = String::with_capacity(source.len().saturating_add(with.len()).saturating_add(2));
+    let body = with.trim_matches('\n');
+    let block = if before {
+        format!("{body}\n\n")
+    } else {
+        format!("\n{body}\n")
+    };
+    let mut placed = line == 0;
+    if placed {
+        out.push_str(block.trim_start_matches('\n'));
+        out.push('\n');
+    }
+    for (at, text) in source.split_inclusive('\n').enumerate() {
+        out.push_str(text);
+        let number = u32::try_from(at).unwrap_or(u32::MAX).saturating_add(1);
+        if !placed && number == line {
+            if !text.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&block);
+            placed = true;
+        }
+    }
+    if !placed {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&block);
+    }
+    out
+}
+
 /// The command-line form: the new text comes from a file (or `-` for standard input).
 pub(crate) fn run_from(repo: &Path, target: &str, from: &str, started: Instant) -> Result<String> {
     let source = if from == "-" {
@@ -140,9 +285,27 @@ pub(crate) fn run_from(repo: &Path, target: &str, from: &str, started: Instant) 
     run(repo, target, &source, started)
 }
 
+/// The command-line form of an insertion.
+pub(crate) fn insert_from(
+    repo: &Path,
+    target: &str,
+    at: Insert,
+    from: &str,
+    started: Instant,
+) -> Result<String> {
+    let source = if from == "-" {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+        text
+    } else {
+        std::fs::read_to_string(from)?
+    };
+    insert(repo, target, at, &source, started)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{run, splice};
+    use super::{Insert, insert, run, splice};
     use std::time::Instant;
 
     const SOURCE: &str = "//! A crate.\n\n/// Prices.\n#[must_use]\npub fn price(n: u8) -> u8 {\n    n\n}\n\npub fn quote() -> u8 {\n    price(1)\n}\n";
@@ -153,6 +316,56 @@ mod tests {
         std::fs::write(dir.join("src/lib.rs"), SOURCE).unwrap();
         std::fs::write(dir.join("gate.sh"), "#!/bin/sh\n").unwrap();
         dir
+    }
+
+    #[test]
+    fn a_new_item_goes_after_before_or_at_the_end_and_nothing_else_moves() {
+        let dir = repo("edit-insert");
+        let out = insert(
+            &dir,
+            "quote",
+            Insert::After,
+            "pub fn third() -> u8 {\n    3\n}\n",
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(
+            out.starts_with("inserted 3 lines after fn quote in src/lib.rs, now lines 13-15"),
+            "{out}"
+        );
+        insert(
+            &dir,
+            "price",
+            Insert::Before,
+            "/// Zero.\npub const ZERO: u8 = 0;",
+            Instant::now(),
+        )
+        .unwrap();
+        insert(
+            &dir,
+            "src/lib.rs",
+            Insert::End,
+            "#[cfg(test)]\nmod tests {}\n",
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+            "//! A crate.\n\n/// Zero.\npub const ZERO: u8 = 0;\n\n/// Prices.\n#[must_use]\npub fn price(n: u8) -> u8 {\n    n\n}\n\npub fn quote() -> u8 {\n    price(1)\n}\n\npub fn third() -> u8 {\n    3\n}\n\n#[cfg(test)]\nmod tests {}\n"
+        );
+        let broken = insert(
+            &dir,
+            "quote",
+            Insert::After,
+            "pub fn broken( {",
+            Instant::now(),
+        )
+        .unwrap_err();
+        assert!(
+            broken.to_string().starts_with("nothing written"),
+            "{broken}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

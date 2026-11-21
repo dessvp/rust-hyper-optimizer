@@ -294,6 +294,7 @@ fn keep_new(repo: &Path, parsed: &mut Parsed, index: Option<&Index>) -> Result<u
         let count = before.entry(line.to_owned()).or_insert(0);
         *count = count.saturating_add(1);
     }
+    let compiles = !parsed.problems.iter().any(|problem| problem.error) && parsed.errors.is_empty();
     let mut now: Vec<String> = Vec::new();
     let mut hidden = 0_usize;
     let mut kept = BTreeSet::new();
@@ -314,10 +315,14 @@ fn keep_new(repo: &Path, parsed: &mut Parsed, index: Option<&Index>) -> Result<u
             }
         }
     }
+    // Code that does not compile has no lint answer yet: the last full one stays the baseline,
+    // or the next check would call every old problem new.
     parsed.problems = kept;
-    let partial = at.with_extension("partial");
-    std::fs::write(&partial, now.join("\n"))?;
-    std::fs::rename(&partial, &at)?;
+    if compiles {
+        let partial = at.with_extension("partial");
+        std::fs::write(&partial, now.join("\n"))?;
+        std::fs::rename(&partial, &at)?;
+    }
     Ok(hidden)
 }
 
@@ -1286,6 +1291,27 @@ mod tests {
                 .ends_with("· 2 lint problems were already there and are not shown"),
             "{}",
             edited.text
+        );
+        // A compile error in between does not make the old problems new afterwards.
+        std::fs::write(
+            dir.join("src/b.rs"),
+            "pub fn f(x: Option<u8>) -> u8 {\n    x.unwrap()\n}\nfn broken() -> u8 { nope() }\n",
+        )
+        .unwrap();
+        let broken = run(&dir, None, &new, Instant::now()).unwrap();
+        assert!(broken.text.contains("E0425"), "{}", broken.text);
+        std::fs::write(
+            dir.join("src/b.rs"),
+            "pub fn f(x: Option<u8>) -> u8 {\n    x.unwrap()\n}\n",
+        )
+        .unwrap();
+        let fixed = run(&dir, None, &new, Instant::now()).unwrap();
+        assert!(
+            fixed
+                .text
+                .ends_with("· 3 lint problems were already there and are not shown"),
+            "{}",
+            fixed.text
         );
         std::fs::remove_dir_all(&dir).ok();
     }

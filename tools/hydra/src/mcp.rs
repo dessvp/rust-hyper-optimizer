@@ -123,7 +123,7 @@ struct Tool {
     args: &'static [(&'static str, &'static str, bool, &'static str)],
 }
 
-const TOOLS: [Tool; 13] = [
+const TOOLS: [Tool; 14] = [
     Tool {
         name: "hydra_ctx",
         about: "Everything before changing one Rust item: exact span and read window, what it uses, who uses it, tests that reach it and the cargo test line.",
@@ -170,7 +170,7 @@ const TOOLS: [Tool; 13] = [
     },
     Tool {
         name: "hydra_edit",
-        about: "Replace one Rust item (fn, method, struct, impl…) by name with new source; parse-checked before writing, answers with the item's new span.",
+        about: "Replace one Rust item (fn, method, struct, impl…) by name with new source, or with insert= add new items after or before it, or at the end of a file; parse-checked before writing, answers with the new span.",
         args: &[
             (
                 "target",
@@ -183,6 +183,12 @@ const TOOLS: [Tool; 13] = [
                 "string",
                 true,
                 "the complete new text of the item, attributes and docs included",
+            ),
+            (
+                "insert",
+                "string",
+                false,
+                "after | before: add source as new items next to target, leaving it as it is; end: target is a file (src/a.rs) and source goes at its end",
             ),
         ],
     },
@@ -287,6 +293,24 @@ const TOOLS: [Tool; 13] = [
                 "boolean",
                 false,
                 "undo a rewrite that was interrupted before it finished",
+            ),
+        ],
+    },
+    Tool {
+        name: "hydra_test",
+        about: "Run exactly the tests that reach an item (target), or the change in progress (no target), and get each failure placed in its test with the assertion's own words: one line when all pass.",
+        args: &[
+            (
+                "target",
+                "string",
+                false,
+                "an item, as hydra_ctx names it; without it, the change in progress",
+            ),
+            (
+                "base",
+                "string",
+                false,
+                "the branch the change is against (default: main or master)",
             ),
         ],
     },
@@ -474,12 +498,21 @@ fn run(name: &str, args: &Value, root: &Path, started: Instant) -> Result<String
             };
             crate::check::run(&repo, text(args, "base"), &focus, started).map(|report| report.text)
         }
-        "hydra_edit" => crate::edit::run(
-            &repo,
-            needed(args, "target")?,
-            needed(args, "source")?,
-            started,
-        ),
+        "hydra_edit" => match text(args, "insert") {
+            Some(at) => crate::edit::insert(
+                &repo,
+                needed(args, "target")?,
+                crate::edit::Insert::parse(at)?,
+                needed(args, "source")?,
+                started,
+            ),
+            None => crate::edit::run(
+                &repo,
+                needed(args, "target")?,
+                needed(args, "source")?,
+                started,
+            ),
+        },
         "hydra_find" => query::find(&repo, needed(args, "query")?, &options(args)?, started),
         "hydra_refs" => query::refs(&repo, needed(args, "name")?, &options(args)?, started),
         "hydra_outline" => query::outline(&repo, needed(args, "path")?, &options(args)?, started),
@@ -514,6 +547,7 @@ fn run(name: &str, args: &Value, root: &Path, started: Instant) -> Result<String
             started,
         ),
         "hydra_exact" => crate::exact::build(&repo, started),
+        "hydra_test" => crate::test::run(&repo, text(args, "target"), text(args, "base"), started),
         "hydra_wish" => crate::wish::wish(needed(args, "wanted")?, text(args, "instead")),
         "hydra_gate" => {
             let mode = if flag(args, "fast") {

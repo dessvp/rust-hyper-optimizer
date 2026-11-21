@@ -705,13 +705,14 @@ index and records live under `~/.local/state/hydra`, its binary under
 |---|---|
 | `ctx <name / Owner::name / path:line>` | Everything before changing one item: its span and the exact read window (offset, limit), what it uses, who uses it, the tests that reach it and the `cargo test` line that runs them |
 | `brief [--base B]` | The change in progress: the items the diff touches, what outside it can break, and one `cargo test` line for every test that reaches it |
+| `test [--target ITEM]` | The tests that reach an item, or the change in progress, run exactly as `ctx` or `brief` names them: one line when they pass, else each failure placed in its test with the assertion's own words |
 | `check [--path P] [--lint L [--shapes]]` | Compile and lint problems, each placed in its item with the read window, the compiler's notes said once per group, and for compile errors the definitions they name. Default: the files you changed; with `--path`, a module of an adopted codebase, one lint at a time. `--shapes`: the lint's places grouped by the rewrite pattern of their code (`$a + ($b / $c % $d) as u8`, method names and `?` kept), most first, each with an example and its `at:` |
 | `rewrite '<rules>' [--at …] [--expect …] [--accept …] [--repeat] [--apply]` | Rules at every place they match (one per line; an indented line continues a replacement; the earlier rule wins where two match), `$name` holes on token trees, held to Rust's precedence. Applied, the compiler checks the whole workspace and the places it rejects are handed back, grouped by its diagnosis with an `at:` for a follow-up rule; `--expect` states what Claude expects and gets a one-line answer when it holds (see below) |
 | `rename <item> <new> [--apply]` | A type-exact rename everywhere, doc comments included (counted apart, by name); refused unless every file is as rust-analyzer saw it and every place reads the old name |
 | `mutants` | The gate's mutation step alone: changed code no test notices, each placed in its item |
 | `find`, `refs`, `outline`, `impact`, `graph` | Where an item is, where a name is used, what a file holds, what a change reaches, how the crates hang together |
 | `grep <pattern>` | ripgrep's own engine (SIMD literal search), every hit labelled with its item |
-| `edit <item> <file>` | Replace one item by name (`name`, `Owner::name`, `path.rs:name`, `path:line`) with new text: its doc comments and attributes included, the whole file parse-checked before anything is written. Only Rust sources of a gated repository |
+| `edit <item> <file> [--insert after\|before\|end]` | Replace one item by name (`name`, `Owner::name`, `path.rs:name`, `path:line`) with new text, its doc comments and attributes included; or, with `--insert`, add new items after or before it, or at the end of a file. The whole file is parse-checked before anything is written. Only Rust sources of a gated repository |
 | `mcp` | Every command as an MCP tool over stdio (`hydra_ctx`, `hydra_brief`, `hydra_check`, `hydra_edit`, `hydra_rename`, …), with the index kept in memory between calls |
 | `gate [--fast]`, `audit`, `map`, `count`, `split`, `fp` | The gate reported short and cached; the design rules; the public surface; merge-request size and split |
 
@@ -911,8 +912,13 @@ mostly `SystemTime` and `Duration` arithmetic, where `saturating_*` is unstable 
 `strsim` 79 to 10 (26 s, its old bench error named, not blocking). Every pass compiled and
 passed the tests.
 
-Still open from the wishes: inserting a new item with `hydra_edit`, and guidance for an index
-that is provably in range when no error variant fits, and for casts inside a `const fn`.
+Answered since: `hydra_edit` inserts new items (`insert=after|before` next to an item,
+`insert=end` at the end of a file), parse-checked like a replacement; `hydra_test` runs exactly
+the tests `ctx` or `brief` names and answers with each failure placed in its test, in the
+assertion's own words (one line when all pass); and `AGENTS.md` says what to do with an index
+the code already proves in range, and with a cast inside a `const fn`. `check --new` keeps
+its last full answer while the code does not compile, so the check after the fix does not call
+every old problem new. Still open: `repeat` with `at`.
 
 **What Claude could not get is recorded.** `hydra_wish` takes what Claude wanted and what it
 did instead; the server also notes every call it refused or answered with nothing (`0 items`,
@@ -929,7 +935,7 @@ lifetime). rust-analyzer's own structural search and replace (`ssr`) was tried: 
 rust-analyzer on `similar` and finds no files in a fresh scaffold, so `hydra rename` uses the
 exact index instead.
 
-**Tests.** 129 unit tests, held to the same lints as the template, `unsafe` included: denied
+**Tests.** 132 unit tests, held to the same lints as the template, `unsafe` included: denied
 everywhere but the one module, which carries an `#[expect]` with its reason.
 
 ## Design rules the gate refuses to skip
@@ -1118,7 +1124,7 @@ Run on macOS (Apple silicon) with Rust 1.100.0 on 2026-11-20, unless a line says
   run on it the day before.
 - **The self-test as documented** (2026-11-21): `scripts/selftest.sh` without arguments
   passes from a cold start: 201 enforcement checks, 55 update checks, 15 rule checks, 12
-  backstop checks, 129 hydra tests, every scaffold kind formatted and through the fast gate,
+  backstop checks, 132 hydra tests, every scaffold kind formatted and through the fast gate,
   17 snippets with every pin. Until this date a
   default run failed at its last step: the probe crate was built under the temporary
   folder with a space in its name, and jemalloc's `configure` refuses such a path. The

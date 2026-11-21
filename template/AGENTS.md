@@ -79,7 +79,9 @@ generics or `impl Trait`, not `dyn`. Async ports are declared as
 | `.unwrap()`, `.expect()` | `?`, `.ok_or(Error::X)?`, `let Some(x) = … else { return … }` |
 | `v[i]`, `&v[a..b]`, `&s[a..b]`, `map[&k]`, `split_at` | `.get(i)`, `.get(a..b)`, `.first()`, `split_first()`, `split_at_checked()`, iterators, `let [a, b] = arr` |
 | `a + b`, `a * b`, `a / b`, `instant + dur` | `checked_*` then `?`; `saturating_*` / `wrapping_*` when that is the intended meaning |
+| an index the code around it already proves in range, with no error to return | first a shape that cannot go out of range: iterators, `zip`, `chunks_exact`, `split_first`, slice patterns (`while let [b, rest @ ..] = bytes`); only then `#[expect(clippy::indexing_slicing, reason = "<the proof, in words>")]` on the smallest item that holds it |
 | `x as T` | `T::from(x)`, `T::try_from(x)?`, `u64::try_from(len).unwrap_or(u64::MAX)` |
+| `x as T` inside a `const fn`, where `From` cannot be called yet | first a shape with no cast: a `match` on the value, or a `const` table indexed by a value of the right type; otherwise, for a widening only, `#[expect(clippy::as_conversions, reason = "const fn: <from> to <to> is lossless")]` on that function |
 | `match e { A => …, _ => … }` | name every variant; for foreign `#[non_exhaustive]` enums use `matches!(e, A \| B)` |
 | `assert!`, `panic!`, `unreachable!`, `todo!` | a typed error; `const { assert!(…) }` for compile-time facts; `debug_assert!` for internal invariants |
 | `let _ = fallible();` | handle it, or `if let Err(error) = … { tracing::warn!(%error, "…") }` |
