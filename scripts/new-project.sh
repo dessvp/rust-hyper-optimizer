@@ -72,6 +72,7 @@ sed -e "s|^description = .*|description = \"The $NAME service: configuration, wi
 mv "$TARGET/crates/app/Cargo.toml.kit-tmp" "$TARGET/crates/app/Cargo.toml"
 
 install_docs "$KIT" "$TARGET" "$([ "$PG" -eq 1 ] && echo "new project, postgres" || echo "new project, no postgres")"
+record_rules "$KIT" "$TARGET"
 install_agent_hooks "$KIT" "$TARGET"
 
 cd "$TARGET"

@@ -78,6 +78,7 @@ place "$REPO/.cargo-config.kit-tmp" ".cargo/config.toml"
 rm -f "$REPO/.cargo-config.kit-tmp"
 
 install_docs "$KIT" "$REPO" "adopted"
+record_rules "$KIT" "$REPO"
 
 # ── lint and profile policy in the root manifest ─────────────────────────────
 ROOT="$REPO/Cargo.toml"

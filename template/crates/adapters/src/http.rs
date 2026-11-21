@@ -66,13 +66,17 @@ pub struct AppState<R> {
 impl<R> AppState<R> {
     /// Wraps the repository the handlers work against.
     pub fn new(repo: R) -> Self {
-        Self { repo: Arc::new(repo) }
+        Self {
+            repo: Arc::new(repo),
+        }
     }
 }
 
 impl<R> Clone for AppState<R> {
     fn clone(&self) -> Self {
-        Self { repo: Arc::clone(&self.repo) }
+        Self {
+            repo: Arc::clone(&self.repo),
+        }
     }
 }
 
@@ -138,9 +142,7 @@ mod tests {
 
     use axum::body::{Body, to_bytes};
     use axum::http::{Method, Request};
-    use domain::{
-        ApplyError, CreateOutcome, Cursor, Order, OrderEvent, OrderId, Page, PageLimit,
-    };
+    use domain::{ApplyError, CreateOutcome, Cursor, Order, OrderEvent, OrderId, Page, PageLimit};
     use secrecy::SecretString;
     use serde_json::{Value, json};
     use tower::ServiceExt;
@@ -161,11 +163,20 @@ mod tests {
     }
 
     fn app(max_in_flight: usize) -> Router {
-        router(AppState::new(MemOrderRepo::default()), &config(max_in_flight, Duration::from_secs(5)))
+        router(
+            AppState::new(MemOrderRepo::default()),
+            &config(max_in_flight, Duration::from_secs(5)),
+        )
     }
 
     /// Sends one request the way a real client does: with `content-type` and `content-length`.
-    async fn send(app: &Router, method: Method, uri: &str, key: Option<&str>, body: &str) -> (StatusCode, Value) {
+    async fn send(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        key: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, Value) {
         let mut request = Request::builder().method(method).uri(uri);
         if let Some(key) = key {
             request = request.header("x-api-key", key);
@@ -175,16 +186,33 @@ mod tests {
                 .header("content-type", "application/json")
                 .header("content-length", body.len());
         }
-        let response = app.clone().oneshot(request.body(Body::from(body.to_owned())).unwrap()).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::from(body.to_owned())).unwrap())
+            .await
+            .unwrap();
         let status = response.status();
-        let json = response.headers().get("content-type").is_some_and(|v| v == "application/json");
+        let json = response
+            .headers()
+            .get("content-type")
+            .is_some_and(|v| v == "application/json");
         let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
-        assert!(json || status.is_success(), "{status}: every error must be JSON, got {bytes:?}");
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        assert!(
+            json || status.is_success(),
+            "{status}: every error must be JSON, got {bytes:?}"
+        );
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     async fn post(app: &Router, uri: &str, body: &Value) -> (StatusCode, Value) {
-        let body = if body.is_null() { String::new() } else { body.to_string() };
+        let body = if body.is_null() {
+            String::new()
+        } else {
+            body.to_string()
+        };
         send(app, Method::POST, uri, Some(KEY), &body).await
     }
 
@@ -198,22 +226,54 @@ mod tests {
         let new_order = json!({ "id": ID, "symbol": "btc-usd", "quantity": 10 });
 
         let (status, body) = post(&app, "/orders", &new_order).await;
-        assert_eq!((status, &body["state"], &body["symbol"]), (StatusCode::CREATED, &json!("open"), &json!("BTC-USD")));
+        assert_eq!(
+            (status, &body["state"], &body["symbol"]),
+            (StatusCode::CREATED, &json!("open"), &json!("BTC-USD"))
+        );
 
         // Creating the same id again is idempotent.
         assert_eq!(post(&app, "/orders", &new_order).await.0, StatusCode::OK);
 
-        let (status, body) = post(&app, &format!("/orders/{ID}/fills"), &json!({ "quantity": 4 })).await;
-        assert_eq!((status, &body["state"], &body["filled"]), (StatusCode::OK, &json!("partially_filled"), &json!(4)));
+        let (status, body) = post(
+            &app,
+            &format!("/orders/{ID}/fills"),
+            &json!({ "quantity": 4 }),
+        )
+        .await;
+        assert_eq!(
+            (status, &body["state"], &body["filled"]),
+            (StatusCode::OK, &json!("partially_filled"), &json!(4))
+        );
 
-        let (status, body) = post(&app, &format!("/orders/{ID}/fills"), &json!({ "quantity": 7 })).await;
-        assert_eq!((status, &body["code"]), (StatusCode::CONFLICT, &json!("conflict")));
+        let (status, body) = post(
+            &app,
+            &format!("/orders/{ID}/fills"),
+            &json!({ "quantity": 7 }),
+        )
+        .await;
+        assert_eq!(
+            (status, &body["code"]),
+            (StatusCode::CONFLICT, &json!("conflict"))
+        );
 
-        assert_eq!(post(&app, &format!("/orders/{ID}/cancel"), &Value::Null).await.0, StatusCode::OK);
-        assert_eq!(post(&app, &format!("/orders/{ID}/cancel"), &Value::Null).await.0, StatusCode::CONFLICT);
+        assert_eq!(
+            post(&app, &format!("/orders/{ID}/cancel"), &Value::Null)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            post(&app, &format!("/orders/{ID}/cancel"), &Value::Null)
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
 
         let (status, body) = get_json(&app, &format!("/orders/{ID}")).await;
-        assert_eq!((status, &body["state"]), (StatusCode::OK, &json!("cancelled")));
+        assert_eq!(
+            (status, &body["state"]),
+            (StatusCode::OK, &json!("cancelled"))
+        );
     }
 
     #[tokio::test]
@@ -234,13 +294,20 @@ mod tests {
             assert_eq!(answer["code"], json!("invalid_request"), "{body}");
         }
         let (_, listed) = get_json(&app, "/orders").await;
-        assert_eq!(listed["items"], json!([]), "a rejected request must not create anything");
+        assert_eq!(
+            listed["items"],
+            json!([]),
+            "a rejected request must not create anything"
+        );
 
         let (status, _) = send(&app, Method::POST, "/orders", Some(KEY), "{ not json").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let (status, body) = get_json(&app, "/orders/not-a-uuid").await;
-        assert_eq!((status, &body["code"]), (StatusCode::BAD_REQUEST, &json!("invalid_request")));
+        assert_eq!(
+            (status, &body["code"]),
+            (StatusCode::BAD_REQUEST, &json!("invalid_request"))
+        );
     }
 
     #[tokio::test]
@@ -248,19 +315,31 @@ mod tests {
         let app = app(8);
 
         let (status, body) = get_json(&app, "/no/such/route").await;
-        assert_eq!((status, &body["code"]), (StatusCode::NOT_FOUND, &json!("not_found")));
+        assert_eq!(
+            (status, &body["code"]),
+            (StatusCode::NOT_FOUND, &json!("not_found"))
+        );
 
         let (status, body) = send(&app, Method::DELETE, "/orders", Some(KEY), "").await;
-        assert_eq!((status, &body["code"]), (StatusCode::METHOD_NOT_ALLOWED, &json!("method_not_allowed")));
+        assert_eq!(
+            (status, &body["code"]),
+            (StatusCode::METHOD_NOT_ALLOWED, &json!("method_not_allowed"))
+        );
 
         // Declared too large: refused from the content-length header alone.
         let oversized = json!({ "id": ID, "symbol": "x".repeat(4096), "quantity": 1 });
         let (status, body) = post(&app, "/orders", &oversized).await;
-        assert_eq!((status, &body["code"]), (StatusCode::PAYLOAD_TOO_LARGE, &json!("payload_too_large")));
+        assert_eq!(
+            (status, &body["code"]),
+            (StatusCode::PAYLOAD_TOO_LARGE, &json!("payload_too_large"))
+        );
 
         let unknown = "018f0e3a-7b1c-7c3e-9d2a-ffffffffffff";
         let (status, body) = get_json(&app, &format!("/orders/{unknown}")).await;
-        assert_eq!((status, &body["code"]), (StatusCode::NOT_FOUND, &json!("not_found")));
+        assert_eq!(
+            (status, &body["code"]),
+            (StatusCode::NOT_FOUND, &json!("not_found"))
+        );
         assert!(body["message"].is_string());
 
         let request = Request::builder()
@@ -270,7 +349,10 @@ mod tests {
             .header("content-type", "text/plain")
             .body(Body::from("id=1"))
             .unwrap();
-        assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
     }
 
     #[tokio::test]
@@ -278,9 +360,15 @@ mod tests {
         let app = app(8);
         for key in [None, Some("wrong-key-0123456789"), Some("")] {
             let (status, body) = send(&app, Method::GET, "/orders", key, "").await;
-            assert_eq!((status, &body["code"]), (StatusCode::UNAUTHORIZED, &json!("unauthorized")));
+            assert_eq!(
+                (status, &body["code"]),
+                (StatusCode::UNAUTHORIZED, &json!("unauthorized"))
+            );
         }
-        assert_eq!(send(&app, Method::GET, "/healthz", None, "").await.0, StatusCode::OK);
+        assert_eq!(
+            send(&app, Method::GET, "/healthz", None, "").await.0,
+            StatusCode::OK
+        );
         assert!(ApiKey::new(SecretString::from("short")).is_err());
     }
 
@@ -289,7 +377,12 @@ mod tests {
         let app = app(8);
         for n in 1..=3 {
             let id = format!("018f0e3a-7b1c-7c3e-9d2a-00000000000{n}");
-            let (status, _) = post(&app, "/orders", &json!({ "id": id, "symbol": "eth", "quantity": n })).await;
+            let (status, _) = post(
+                &app,
+                "/orders",
+                &json!({ "id": id, "symbol": "eth", "quantity": n }),
+            )
+            .await;
             assert_eq!(status, StatusCode::CREATED);
         }
         let (_, first) = get_json(&app, "/orders?limit=2").await;
@@ -299,14 +392,23 @@ mod tests {
         assert_eq!(second["items"].as_array().map(Vec::len), Some(1));
         assert_eq!(second["next"], Value::Null);
 
-        assert_eq!(get_json(&app, "/orders?limit=1000").await.0, StatusCode::BAD_REQUEST);
-        assert_eq!(get_json(&app, "/orders?limit=two").await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            get_json(&app, "/orders?limit=1000").await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            get_json(&app, "/orders?limit=two").await.0,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]
     async fn excess_load_is_shed_not_queued() {
         let (status, body) = send(&app(0), Method::GET, "/healthz", None, "").await;
-        assert_eq!((status, &body["code"]), (StatusCode::SERVICE_UNAVAILABLE, &json!("overloaded")));
+        assert_eq!(
+            (status, &body["code"]),
+            (StatusCode::SERVICE_UNAVAILABLE, &json!("overloaded"))
+        );
     }
 
     /// A repository whose reads never finish in time.
@@ -325,7 +427,11 @@ mod tests {
             self.0.get(id).await
         }
 
-        async fn apply(&self, id: OrderId, event: OrderEvent) -> Result<Order, ApplyError<Self::Error>> {
+        async fn apply(
+            &self,
+            id: OrderId,
+            event: OrderEvent,
+        ) -> Result<Order, ApplyError<Self::Error>> {
             self.0.apply(id, event).await
         }
 
@@ -336,20 +442,33 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_past_its_deadline_is_abandoned() {
-        let app = router(AppState::new(SlowRepo::default()), &config(8, Duration::from_millis(50)));
+        let app = router(
+            AppState::new(SlowRepo::default()),
+            &config(8, Duration::from_millis(50)),
+        );
         let (status, body) = get_json(&app, &format!("/orders/{ID}")).await;
-        assert_eq!((status, &body["code"]), (StatusCode::GATEWAY_TIMEOUT, &json!("timeout")));
+        assert_eq!(
+            (status, &body["code"]),
+            (StatusCode::GATEWAY_TIMEOUT, &json!("timeout"))
+        );
     }
 
     #[tokio::test]
     async fn metrics_live_on_the_operations_router_only() {
         let (status, body) = get_json(&app(8), "/metrics").await;
-        assert_eq!((status, &body["code"]), (StatusCode::NOT_FOUND, &json!("not_found")));
+        assert_eq!(
+            (status, &body["code"]),
+            (StatusCode::NOT_FOUND, &json!("not_found"))
+        );
 
         let ops = ops_router(MetricsHandle::detached().unwrap());
         for uri in ["/healthz", "/metrics"] {
             let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
-            assert_eq!(ops.clone().oneshot(request).await.unwrap().status(), StatusCode::OK, "{uri}");
+            assert_eq!(
+                ops.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::OK,
+                "{uri}"
+            );
         }
     }
 }

@@ -93,9 +93,18 @@ async fn run(config: &Config) -> Result<(), AppError> {
     let mut tasks: JoinSet<Result<(), AppError>> = JoinSet::new();
     let limits = config.server_limits();
     // The operations listener is internal: a handful of scrapers and probes.
-    let ops_limits = ServerLimits { max_connections: 64, ..limits };
+    let ops_limits = ServerLimits {
+        max_connections: 64,
+        ..limits
+    };
     tasks.spawn(serve("API", api, api_router, limits, shutdown.clone()));
-    tasks.spawn(serve("operations", ops, ops_router, ops_limits, shutdown.clone()));
+    tasks.spawn(serve(
+        "operations",
+        ops,
+        ops_router,
+        ops_limits,
+        shutdown.clone(),
+    ));
     tasks.spawn({
         let shutdown = shutdown.clone();
         async move {
@@ -130,7 +139,9 @@ async fn run(config: &Config) -> Result<(), AppError> {
 }
 
 async fn bind(what: &'static str, addr: SocketAddr) -> Result<TcpListener, AppError> {
-    TcpListener::bind(addr).await.map_err(|source| AppError::Bind { what, addr, source })
+    TcpListener::bind(addr)
+        .await
+        .map_err(|source| AppError::Bind { what, addr, source })
 }
 
 async fn serve(

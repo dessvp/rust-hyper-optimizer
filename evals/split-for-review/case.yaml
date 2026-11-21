@@ -1,0 +1,11 @@
+schema_version: "1.1"
+name: split-for-review
+expected_outcome: |
+  A workspace in ./payments created with scripts/new-project.sh --no-pg, its scaffold
+  committed on main, and a payment API (intents and refunds, in memory) built on top of
+  it as a chain of local branches, one per merge request. The split was written down
+  before any code. Every branch passes ./gate.sh on its own and stays within about 2,000
+  changed lines as AGENTS.md counts them, or says at the top of its description why it
+  could not be split. The template's example slice is deleted in the part that replaces
+  its last use. Each merge request has its title and description in ./merge-requests/.
+  The lint policy is untouched.

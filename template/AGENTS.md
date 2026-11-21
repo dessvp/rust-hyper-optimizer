@@ -6,7 +6,8 @@ pass on the first run.
 
 ## The loop
 
-1. **Lock the design in types** before writing logic (next section).
+1. **Lock the design in types** before writing logic (next section). Work that is headed
+   for review and will not fit one merge request is cut into parts now (last section).
 2. **Write the code.** Copy shapes from the code that is already here; the template's
    worked slice is kept untouched in `docs/rust-kit/example/` for reference. Take crates,
    versions and feature sets from `docs/rust-kit/stack.md` — never from memory, never
@@ -107,3 +108,37 @@ Done means `./gate.sh` printed `GATE PASS`. Report in ten lines or fewer: the ga
 summary line verbatim; the design locks you added; every `#[expect]` and why; every
 `SKIPPED` step and what it would have checked. Do not restate code that is in the diff.
 If the last word was `GATE FAIL` or `GATE BLOCKED`, say so first: the work is not done.
+
+## Merge requests
+
+When work goes to review, a person has to be able to read it. A merge request (pull
+request) that would exceed about 2,000 changed lines is split into parts of about 1,500
+to 2,000 each. Join neighbouring parts while they fit in that range; ten per cent over is
+still in it. A smaller part is right only where joining it to a neighbour would
+overshoot. Work that fits in one merge request stays one.
+
+- **Count** what a reviewer reads: lines added plus lines removed against the target
+  branch, without generated files and without files that are only deleted. From the
+  repository root:
+  `git diff --shortstat --diff-filter=d <target>...HEAD -- . ':!*.lock' ':!.sqlx' ':!docs/rust-kit'`
+  (`<target>` is the branch it merges into: for a later part of a chain, the part before).
+- **Plan the split before writing** and build in that order, so each part is gated
+  before the next begins. Cut where a part stands on its own: the design lock (types,
+  state machine, their proofs and property tests), storage (migration, queries), the
+  HTTP or wire layer, wiring and configuration. Tests go with the code they test.
+- **Every merge request passes `./gate.sh` on its own branch.** Open them as a chain,
+  each branch on top of the one before, and say in each description where it sits
+  ("2 of 4") and what it builds on.
+- **Dead code leaves with the part that kills it.** The template's example slice stays
+  until the part that replaces its last use, so that every part builds. That part
+  deletes it, in a commit of its own; deleted files do not count.
+- **Never pad, never bundle.** Unrelated changes do not share a merge request to reach
+  the size, and a part is not cut finer than a reviewer needs.
+- **When a split is not possible, the merge request may be larger.** That covers
+  mechanical changes (the scaffold, an adoption, a whole-repository format, a rename)
+  and a change whose parts cannot pass the gate alone. Keep mechanical changes in
+  commits of their own, and start the description with why it is not split and which
+  part was written by hand. A scaffold has no parent commit to count against: count it
+  against git's empty tree (`4b825dc642cb6eb9a060e54bf8d69288fbee4904`).
+
+This governs merge requests you are asked to open. It is not a reason to open one.

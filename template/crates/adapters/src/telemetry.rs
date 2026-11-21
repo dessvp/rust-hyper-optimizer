@@ -150,7 +150,10 @@ mod tests {
     #[test]
     fn error_chain_names_every_cause() {
         let error = Top(Middle(Root));
-        assert_eq!(ErrorChain(&error).to_string(), "request failed: cannot write the batch: disk is full");
+        assert_eq!(
+            ErrorChain(&error).to_string(),
+            "request failed: cannot write the batch: disk is full"
+        );
         assert_eq!(ErrorChain(&Root).to_string(), "disk is full");
     }
 

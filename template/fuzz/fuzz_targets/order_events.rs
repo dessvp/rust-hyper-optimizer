@@ -9,12 +9,20 @@ use libfuzzer_sys::fuzz_target;
 use uuid::Uuid;
 
 fuzz_target!(|data: &[u8]| {
-    let Some((&symbol_len, rest)) = data.split_first() else { return };
+    let Some((&symbol_len, rest)) = data.split_first() else {
+        return;
+    };
     let (raw_symbol, events) = rest.split_at(usize::from(symbol_len).min(rest.len()));
 
-    let Ok(symbol) = Symbol::try_new(String::from_utf8_lossy(raw_symbol)) else { return };
-    let Some((&quantity, events)) = events.split_first() else { return };
-    let Ok(quantity) = Quantity::try_new(u64::from(quantity)) else { return };
+    let Ok(symbol) = Symbol::try_new(String::from_utf8_lossy(raw_symbol)) else {
+        return;
+    };
+    let Some((&quantity, events)) = events.split_first() else {
+        return;
+    };
+    let Ok(quantity) = Quantity::try_new(u64::from(quantity)) else {
+        return;
+    };
 
     let total = quantity.into_inner();
     let mut order = Order::new(OrderId::new(Uuid::nil()), symbol, quantity);

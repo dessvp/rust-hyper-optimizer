@@ -103,6 +103,7 @@ once per session which steps were skipped.
 | Bring a large old codebase in gradually | `adopt.sh` starts a lint ratchet; the gate passes while the count only falls |
 | Allow ungated Rust somewhere | `RUST_GUARD_SCRATCH=/path/a:/path/b` (default: the system temp directories) |
 | Change the kit | Open a session in the kit folder, then `scripts/selftest.sh` |
+| Bring a project's rules and pages up to the current kit | `scripts/update-project.sh <project>` from the kit folder. It never touches code or policy, and keeps an `AGENTS.md` you edited |
 
 For the desktop app, set environment variables in the `env` block of
 `~/.claude/settings.json` rather than on a command line.
@@ -155,6 +156,10 @@ than a skip, and a stale lock file or stale `.sqlx/` fails the build.
 - **The gate proves what its checks cover.** Lints, tests, proofs and fuzzing cannot find
   a wrong requirement, or logic that no test exercises. Whether each new invariant got its
   property test is an instruction, not a mechanism. Read the design lock.
+- **Merge-request size is an instruction, not a mechanism.** `AGENTS.md` tells the agent
+  to split work for review into merge requests of about 1,500 to 2,000 changed lines.
+  Nothing blocks a larger one, because some changes cannot be split; its description has
+  to say why.
 - **Hooks keep a cooperative model on the rails; they are not a sandbox.** A model that
   set out to defeat them could write files through a script, forge the stamp, or edit
   your settings. The policy checksum and CI catch the ordinary routes; nothing here claims

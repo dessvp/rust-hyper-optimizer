@@ -40,12 +40,18 @@ struct ErrorBody<'a> {
 impl ApiError {
     /// A field failed domain validation.
     pub(super) fn invalid(field: &'static str, reason: &dyn Error) -> Self {
-        Self::Invalid { field, reason: reason.to_string() }
+        Self::Invalid {
+            field,
+            reason: reason.to_string(),
+        }
     }
 
     /// The request could not be read as what the route expects.
     pub(super) fn rejected(status: StatusCode, detail: impl Into<String>) -> Self {
-        Self::Rejected { status, detail: detail.into() }
+        Self::Rejected {
+            status,
+            detail: detail.into(),
+        }
     }
 
     /// Logs the real cause, with every underlying cause, and hides it from the client.
@@ -100,7 +106,14 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status();
         let message = self.to_string();
-        (status, Json(ErrorBody { code: code(status), message: &message })).into_response()
+        (
+            status,
+            Json(ErrorBody {
+                code: code(status),
+                message: &message,
+            }),
+        )
+            .into_response()
     }
 }
 

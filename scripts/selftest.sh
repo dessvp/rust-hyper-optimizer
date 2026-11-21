@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # selftest.sh — prove the kit still works. Run it after changing any pin, lint or doc.
 #
-#   scripts/selftest.sh           test the hooks and installer, scaffold both variants and
-#                                 run the fast gate on each, then compile and run every
-#                                 Rust block in references/*.md
+#   scripts/selftest.sh           test the hooks, the installer and the project updater,
+#                                 scaffold both variants, check they are formatted as
+#                                 scaffolded and run the fast gate on each, then compile
+#                                 and run every Rust block in references/*.md
 #   scripts/selftest.sh --full    run the full gate on the scaffolds (Docker, Kani, fuzz)
 #   scripts/selftest.sh --docs    only the references/*.md snippets and the stack pins
 #
@@ -16,7 +17,12 @@ KIT="$(cd "$(dirname "$0")/.." && pwd)"
 MODE="${1:-}"
 # A space in the path on purpose: real projects live under names like "Application Support".
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/kit selftest.XXXXXX")"
-trap 'rm -rf "${WORK:?}"' EXIT
+# The probe crate at the end builds every crate in the catalog, and jemalloc's configure
+# refuses a build path with a space in it ("Prefix should not contain spaces"). Its build
+# output therefore goes to a directory without one; the scaffolds keep theirs under $WORK.
+PLAIN="$(mktemp -d "${TMPDIR:-/tmp}/kit-selftest.XXXXXX")"
+trap 'rm -rf "${WORK:?}" "${PLAIN:?}"' EXIT
+PROBE_TARGET="${CARGO_TARGET_DIR:-$PLAIN/target}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$WORK/target}"
 STATUS=0
 
@@ -33,20 +39,38 @@ run_gate() { # run_gate <dir> <label> [gate-mode]
     fi
 }
 
-if [ "$MODE" != "--docs" ]; then
-    # Hooks and installer, in a sandbox: no Claude session, no build, nothing global touched.
-    if out="$("$KIT/scripts/test-enforcement.sh" 2>&1)"; then
-        echo "ok    enforcement: $(printf '%s\n' "$out" | tail -1)"
+# A project has to be formatted as it is scaffolded. The gate formats on a local pass, so
+# it would hide this; CI is read-only and fails on any file rustfmt would change.
+check_format() { # check_format <dir> <label>
+    local out
+    if out="$(cd "$1" && cargo fmt --all -- --check -l 2>&1)"; then
+        echo "ok    $2: formatted as scaffolded"
     else
-        echo "FAIL  enforcement"
-        printf '%s\n' "$out" | tail -40
+        echo "FAIL  $2: not formatted as scaffolded (format the template: cd template && cargo fmt --all)"
+        printf '%s\n' "$out" | sed "s|^$1/||" | sort -u | head -20
         STATUS=1
     fi
+}
+
+if [ "$MODE" != "--docs" ]; then
+    # Hooks, installer and updater, each in a sandbox: no Claude session, nothing global
+    # touched.
+    for suite in enforcement update; do
+        if out="$("$KIT/scripts/test-$suite.sh" 2>&1)"; then
+            echo "ok    $suite: $(printf '%s\n' "$out" | tail -1)"
+        else
+            echo "FAIL  $suite"
+            printf '%s\n' "$out" | tail -40
+            STATUS=1
+        fi
+    done
     gate_mode=fast
     [ "$MODE" = "--full" ] && gate_mode=full
     "$KIT/scripts/new-project.sh" "$WORK/with-pg" --name selftest >/dev/null
+    check_format "$WORK/with-pg" "scaffold (postgres)"
     run_gate "$WORK/with-pg" "scaffold (postgres)" "$gate_mode"
     "$KIT/scripts/new-project.sh" "$WORK/no-pg" --name selftest --no-pg >/dev/null
+    check_format "$WORK/no-pg" "scaffold (--no-pg)"
     run_gate "$WORK/no-pg" "scaffold (--no-pg)" "$gate_mode"
 fi
 
@@ -120,6 +144,7 @@ mkdir -p "$P/crates/probe/tests"
 cp "$KIT/scripts/selftest-behaviour.rs" "$P/crates/probe/tests/behaviour.rs"
 
 (cd "$P" && ./gate.sh relock >/dev/null)
+export CARGO_TARGET_DIR="$PROBE_TARGET"
 run_gate "$P" "references: $count snippets + stack pins"
 
 [ "$STATUS" -eq 0 ] && echo "SELFTEST PASS" || echo "SELFTEST FAIL"

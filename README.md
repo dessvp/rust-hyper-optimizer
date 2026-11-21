@@ -43,6 +43,7 @@ Or run the scripts yourself:
 scripts/new-project.sh ~/code/my-service            # with Postgres
 scripts/new-project.sh ~/code/my-worker --no-pg     # without
 scripts/adopt.sh ~/code/existing-repo               # gate + lint ratchet, nothing overwritten
+scripts/update-project.sh ~/code/older-project      # rules and pages from the current kit
 ```
 
 Inside a project the only command that matters is `./gate.sh`. `GATE PASS` means done.
@@ -69,8 +70,8 @@ Use the skill in <path to the rust-hyper-optimizer folder>: read SKILL.md first.
 [New project](#start-a-new-project) · [Add to a project](#add-to-a-project) ·
 [Fix](#fix-something) · [Harden and verify](#harden-and-verify) ·
 [Make it faster](#make-it-faster) · [Existing code](#bring-existing-code-under-the-gate) ·
-[Dependencies](#dependencies-and-upkeep) · [Questions](#ask-without-changing-anything) ·
-[The kit itself](#change-the-kit-itself)
+[Review](#send-work-for-review) · [Dependencies](#dependencies-and-upkeep) ·
+[Questions](#ask-without-changing-anything) · [The kit itself](#change-the-kit-itself)
 
 ### Start a new project
 
@@ -471,6 +472,62 @@ to run in production: no panics on bad input, typed errors, and nothing a review
 send back. Keep the behaviour for valid input.
 ```
 
+### Send work for review
+
+Merge requests are kept to a size a person can read. Work larger than about 2,000 changed
+lines is split into merge requests (pull requests on GitHub) of about 1,500 to 2,000
+lines each, and every one passes the gate on its own branch. Neighbouring parts are
+joined while they fit in that range (ten per cent over still counts), so a part is
+smaller only where joining it would overshoot. Work that fits in one merge request stays
+one. Lock files, `.sqlx/`, the copied reference pages and files that are only deleted do
+not count. A change that cannot be split may be larger, with the reason at the top of its
+description.
+
+The rule is in each project's `AGENTS.md` under "Merge requests", so these prompts do not
+have to repeat it. It is an instruction, not a hook: nothing blocks a larger merge request.
+
+**Plan the split before the work starts**
+
+```text
+Build <feature> for review as merge requests. Before writing code, show me the planned
+split: what each merge request contains, roughly how many lines, and the order. Wait for
+my go-ahead.
+```
+
+**Open merge requests for finished work**
+
+```text
+Open merge requests for the work on this branch against <target branch>, split for
+review. If a part cannot be split, say why at the top of its description.
+```
+
+**A branch that grew too large**
+
+```text
+This branch is too large to review. Count it against <target branch> the way AGENTS.md
+counts, propose a split into merge requests, and wait for my answer.
+```
+
+**An adopted repository**
+
+```text
+Send the lint burn-down for review as a chain of merge requests: one lint or one module
+at a time, each within the size rule.
+```
+
+A project created before kit 2026.11.21 does not carry the rule yet
+(`docs/rust-kit/VERSION` in the project shows its kit version). Bring it up to date from
+the kit folder:
+
+```bash
+scripts/update-project.sh ~/code/<project>
+```
+
+It replaces the project's `AGENTS.md` and `docs/rust-kit/` with the kit's current ones and
+touches neither code nor the gate's policy. An `AGENTS.md` you have edited is kept, with
+the kit's version next to it as `AGENTS.md.kit` to merge. Add `--check` to only see what
+is out of date.
+
 ### Dependencies and upkeep
 
 **A new dependency**
@@ -508,6 +565,14 @@ breaks for us, then migrate and bring docs/rust-kit/stack.md in line.
 ```text
 I changed rust-toolchain.toml to <version> and ran ./gate.sh relock. Fix whatever the gate
 reports now.
+```
+
+**A project made with an older kit**
+
+```text
+Bring this project's rules and reference pages up to the current kit: run
+<path to the kit>/scripts/update-project.sh on it, and tell me what it replaced and what
+it kept. If it left an AGENTS.md.kit, show me the differences before merging anything.
 ```
 
 ### Ask without changing anything
@@ -580,10 +645,12 @@ compiles and a test that exercises it.
 | `references/` | Ten short pages (stack, design locks, async, HTTP, SQL, wire, security, performance, verification, refactoring). Copied into each project as `docs/rust-kit/` |
 | `scripts/new-project.sh` | Scaffold a project from the template |
 | `scripts/adopt.sh` | Put an existing repository under the gate, with a ratchet |
+| `scripts/update-project.sh` | Bring an existing project's rules (`AGENTS.md`) and reference pages up to this kit. Never its code or the gate's policy; `--check` only reports |
 | `scripts/install-claude.sh` | Register the skill, the hooks and the standing rule in `~/.claude` (`--status`, `--uninstall`) |
 | `scripts/test-enforcement.sh` | About 145 checks of the hooks, the installer and the gate's bookkeeping, run in a sandbox |
-| `scripts/selftest.sh` | Proves the kit itself: scaffolds both variants, runs their gates, compiles and runs every code block in `references/` against every pin in the stack |
-| `evals/` | Two test prompts with pass criteria (new service; harden a sloppy crate), in the layout `claude plugin eval` reads. Each run is a real, billed agent session |
+| `scripts/test-update.sh` | 53 checks of the updater, in a sandbox with a kit history of its own |
+| `scripts/selftest.sh` | Proves the kit itself: runs both test suites, scaffolds both variants, checks each is formatted as scaffolded, runs their gates, compiles and runs every code block in `references/` against every pin in the stack |
+| `evals/` | Three test prompts with pass criteria (new service; harden a sloppy crate; build a feature as merge requests), in the layout `claude plugin eval` reads. Each run is a real, billed agent session |
 
 ## How it gets "write once"
 
@@ -670,7 +737,8 @@ Run on macOS (Apple silicon) with Rust 1.100.0 on 2026-11-20, unless a line says
 - **Two runs at once**: a second gate run in the same checkout is refused while the first
   is alive, the first one's database survives, and a stop during the run is not held.
 - **A path with a space in it**: the full gate from a cold start, including Kani and
-  fuzzing, with the sources and the build output both under it (3 minutes).
+  fuzzing, with the sources and the build output both under it (3 minutes). One crate in
+  the catalog cannot be built there: `tikv-jemallocator` (see the note in `stack.md`).
 - **CI mode** (`./gate.sh ci`): passes with all tools present; fails on an unformatted
   file, a stale lock file, and — naming each one — on missing tools.
 - **Runtime**: the built service answered real HTTP requests in memory and against
@@ -695,6 +763,44 @@ Run on macOS (Apple silicon) with Rust 1.100.0 on 2026-11-20, unless a line says
   and relocked; editing the gate without relocking fails the policy check; then Miri runs.
 - **Interrupted runs**: a gate killed with SIGTERM removes its database; one killed with
   SIGKILL has it removed by the next run.
+- **Formatted as scaffolded** (2026-11-21): a new project of either variant passes
+  `cargo fmt --all -- --check` before anything has run in it, and the self-test checks
+  that on every run. Until this date eight template files were not formatted to the
+  template's own `rustfmt.toml`: the first local gate run rewrote them, and a project
+  pushed before that run would have failed CI on the format step. A project created
+  earlier needs one local `./gate.sh` run, committed, before its first push. The
+  reformat changed layout only (the same tokens apart from whitespace, commas and
+  semicolons) and the order of two blocks in `app/src/config.rs`. Since then only the
+  steps that need no extra tool have been rerun on the template (lint, 25 tests,
+  benchmark build, format); the Postgres tests, `cargo deny`, Kani and fuzzing were last
+  run on it the day before.
+- **The self-test as documented** (2026-11-21): `scripts/selftest.sh` without arguments
+  passes from a cold start: 145 enforcement checks, 53 update checks, both scaffolds
+  formatted and through the fast gate, 14 snippets with every pin. Until this date a
+  default run failed at its last step: the probe crate was built under the temporary
+  folder with a space in its name, and jemalloc's `configure` refuses such a path. The
+  probe now builds in a folder without one.
+- **Merge requests, one agent trial** (2026-11-21, no remote, so local branches): a
+  payment API with refunds (about 3,000 new lines, in memory) was built from a
+  scaffold, asked for as merge requests with the plan first. Counted afterwards from the
+  repository, not from the agent's report: 1,342, 702 and 1,070 lines in three branches,
+  each on top of the one before, each passing the full gate (the supply-chain, Kani and
+  fuzz steps skipped on this machine), policy untouched, the example slice deleted in
+  the last part. Its first split was finer than needed, so the rule now says to join
+  neighbours while they fit (the chain became 1,342 and 1,772); the counting command
+  now leaves out files that are only deleted; a small follow-up came back as one merge
+  request of 144 lines. The agent used 551k tokens and about 46 minutes for the build,
+  16 of them planning. `evals/split-for-review/` repeats the task; it has not been run
+  through `claude plugin eval`.
+- **Updating older projects** (2026-11-21): 53 checks of `update-project.sh` in a
+  sandbox, on macOS under bash 3.2 and on Debian 12 under bash 5.2 with mawk. Rules found
+  in the kit's git history or noted at install are replaced; edited rules are never
+  overwritten and each version of the kit's rules is offered once; a project on another
+  gate keeps its rules and pages; no policy file and no code changes; the gate's
+  fingerprint and a verified state survive; a second run changes nothing; the hooks let
+  a project session run the script and do not hold the turn afterwards. Each of five
+  deliberate defects planted in the updater makes the suite fail. A project created with
+  the kit as pushed on 2026-11-20 was brought up to this one.
 
 Not run:
 
@@ -710,39 +816,6 @@ Not run:
   payment-intent task has been through an agent end to end (the trial below), in
   different words. The command-line, library, worker, gRPC and engine kinds all start
   from the HTTP template, and none of them has been built and gated yet.
-
-## One trial against the original spec
-
-The same task (a payment-intent API on Postgres with an atomic lifecycle) was given once
-to an agent with this kit and once to an agent with the original spec. One run each is an
-anecdote, not a measurement. The machine was shared with other test runs, so the times
-are not comparable, and a cleanup command of mine may have killed one clippy run in
-either trial, so the run counts below could be off by one.
-
-| | This kit (as of an earlier version) | Original spec |
-|---|---|---|
-| First full verification run on its own work | green | not green: clippy passed on its 4th run, Kani on its 3rd, cargo-deny on its 3rd |
-| Verification it had to design itself | none | the gate script, `deny.toml`, the database workflow, the test-code lint exemptions |
-| Tokens | 526k | 598k |
-| Tool calls | 193 | 152 |
-| Result, re-run independently | gate passes; lint policy byte-identical to the template | its own gate passes; `cargo audit` not installed |
-
-Both results were good. What the trial changed in the kit: the kit agent's review found
-six template defects (causes missing from error logs, unreadable startup failures, four
-error responses without the JSON body, an untested atomicity claim, positional JSON
-arrays accepted, metrics on the public listener), and the original-spec agent built a
-bounded server loop that was better than the template's. All of that is now in the
-template, with tests.
-
-## Keeping it current
-
-Pins are deliberate: `rust-toolchain.toml` (1.100.0), the stack catalog, the tool versions
-at the top of `gate.sh`, and `template/Cargo.lock`. To move any of them:
-
-1. Edit the pin (in `template/` and, for crates, in `references/stack.md`).
-2. `cd template && ./gate.sh relock` if a policy file changed.
-3. `scripts/selftest.sh --full`. Fix what it reports — usually a renamed feature flag or a
-   new clippy lint.
-
-The lock file will age; when `cargo deny` starts reporting advisories in a generated
-project, run `cargo update` there and rerun the gate.
+- The merge-request rule at scale: it was tried once, in one session, on one task. It
+  has not been run through `claude plugin eval`, on Postgres, or on an adopted
+  repository.

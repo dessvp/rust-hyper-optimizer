@@ -53,10 +53,6 @@ pub(crate) struct Config {
     #[arg(long, env = "APP_SHUTDOWN_GRACE_MS", default_value_t = 10_000, value_parser = clap::value_parser!(u64).range(0..=600_000))]
     shutdown_grace_ms: u64,
 
-    /// Log format: `json` or `text`.
-    #[arg(long, env = "APP_LOG_FORMAT", default_value = "json")]
-    pub(crate) log_format: LogFormat,
-
     // kit:pg-begin
     /// Postgres connection string.
     #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
@@ -73,7 +69,11 @@ pub(crate) struct Config {
     /// Server-side cap on any single statement, in milliseconds.
     #[arg(long, env = "APP_PG_STATEMENT_TIMEOUT_MS", default_value_t = 5_000, value_parser = clap::value_parser!(u64).range(1..=600_000))]
     pg_statement_timeout_ms: u64,
+
     // kit:pg-end
+    /// Log format: `json` or `text`.
+    #[arg(long, env = "APP_LOG_FORMAT", default_value = "json")]
+    pub(crate) log_format: LogFormat,
 }
 
 impl Config {
@@ -92,16 +92,6 @@ impl Config {
         Duration::from_millis(self.shutdown_grace_ms)
     }
 
-    /// Connection-level limits of the API listener.
-    pub(crate) fn server_limits(&self) -> ServerLimits {
-        ServerLimits {
-            max_connections: usize::try_from(self.max_connections).unwrap_or(usize::MAX),
-            header_read_timeout: Duration::from_secs(self.header_timeout_secs),
-            drain_timeout: self.shutdown_grace(),
-            ..ServerLimits::default()
-        }
-    }
-
     // kit:pg-begin
     /// Pool sizing and timeouts.
     pub(crate) fn pg(&self) -> PgConfig {
@@ -114,7 +104,17 @@ impl Config {
             idle_timeout: Duration::from_secs(300),
         }
     }
+
     // kit:pg-end
+    /// Connection-level limits of the API listener.
+    pub(crate) fn server_limits(&self) -> ServerLimits {
+        ServerLimits {
+            max_connections: usize::try_from(self.max_connections).unwrap_or(usize::MAX),
+            header_read_timeout: Duration::from_secs(self.header_timeout_secs),
+            drain_timeout: self.shutdown_grace(),
+            ..ServerLimits::default()
+        }
+    }
 }
 
 /// A secret command-line or environment value.

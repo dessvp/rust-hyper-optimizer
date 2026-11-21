@@ -145,6 +145,9 @@ loom = { version = "0.7.3", default-features = false }
 - **tracing**: `release_max_level_info` strips `debug!`/`trace!` from release builds.
   Remove that feature if you need them in production.
 - **criterion 0.8**: use `std::hint::black_box`.
+- **tikv-jemallocator**: the build runs jemalloc's `configure`, which stops with "Prefix
+  should not contain spaces" when the build directory's path has a space in it. Build
+  under a path without one (`CARGO_TARGET_DIR`), or stay with `mimalloc`, the default.
 - **tonic 0.14**: code generation moved to `tonic-prost-build` (a build-dependency, needs
   `protoc`). Put the generated module in its own crate with an empty `[lints]` table and
   list that crate in `LINT_EXEMPT` in `gate.sh` (owner runs `./gate.sh relock`).

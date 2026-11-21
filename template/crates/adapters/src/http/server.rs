@@ -84,7 +84,9 @@ pub async fn serve(
         .max_buf_size(limits.max_head_bytes.max(MIN_HEAD_BYTES));
 
     let graceful = GracefulShutdown::new();
-    let slots = Arc::new(Semaphore::new(limits.max_connections.clamp(1, Semaphore::MAX_PERMITS)));
+    let slots = Arc::new(Semaphore::new(
+        limits.max_connections.clamp(1, Semaphore::MAX_PERMITS),
+    ));
     let mut connections = JoinSet::new();
 
     loop {
@@ -122,9 +124,18 @@ pub async fn serve(
     // Stop accepting, then let requests in flight finish within the drain timeout.
     drop(listener);
     reap(&mut connections);
-    tracing::info!(open_connections = connections.len(), "listener closed, draining");
-    if tokio::time::timeout(limits.drain_timeout, graceful.shutdown()).await.is_err() {
-        tracing::warn!(open_connections = connections.len(), "drain timeout elapsed, aborting connections");
+    tracing::info!(
+        open_connections = connections.len(),
+        "listener closed, draining"
+    );
+    if tokio::time::timeout(limits.drain_timeout, graceful.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            open_connections = connections.len(),
+            "drain timeout elapsed, aborting connections"
+        );
     }
     connections.shutdown().await;
     Ok(())
@@ -146,7 +157,10 @@ async fn accept(
     listener: &TcpListener,
     slots: &Arc<Semaphore>,
 ) -> io::Result<(TcpStream, SocketAddr, OwnedSemaphorePermit)> {
-    let slot = Arc::clone(slots).acquire_owned().await.map_err(io::Error::other)?;
+    let slot = Arc::clone(slots)
+        .acquire_owned()
+        .await
+        .map_err(io::Error::other)?;
     let (stream, peer) = listener.accept().await?;
     Ok((stream, peer, slot))
 }

@@ -64,6 +64,24 @@ NOTE
     printf 'kit %s · %s · %s\n' "$(cat "$kit/VERSION" 2>/dev/null || echo unknown)" "$3" "$(date -u +%Y-%m-%d)" >"$docs/VERSION"
 }
 
+# Notes in the second line of docs/rust-kit/VERSION which of the kit's rules the project
+# has seen: "rules <sum>" when its AGENTS.md is the kit's own, "offered <sum>" when it
+# keeps its own and the kit's lies next to it as AGENTS.md.kit. update-project.sh reads
+# this to tell a copy nobody edited (safe to replace) from one the owner changed (kept).
+record_rules() { # record_rules <kit> <project>
+    local rec="${2:?}/docs/rust-kit/VERSION" sum
+    [ -f "$rec" ] || return 0
+    sum="$(cksum <"$1/template/AGENTS.md" | awk '{ print $1 "-" $2 }')"
+    sed -n '1p' "$rec" >"$rec.kit-tmp"
+    if cmp -s "$1/template/AGENTS.md" "$2/AGENTS.md"; then
+        printf 'rules %s\n' "$sum" >>"$rec.kit-tmp"
+    elif cmp -s "$1/template/AGENTS.md" "$2/AGENTS.md.kit"; then
+        printf 'offered %s\n' "$sum" >>"$rec.kit-tmp"
+    fi
+    cat "$rec.kit-tmp" >"$rec"
+    rm -f "$rec.kit-tmp"
+}
+
 # The repository's own copy of the agent hooks, so enforcement travels with the code
 # (cloud sessions, other machines, teammates), not only with one user's settings.
 install_agent_hooks() { # install_agent_hooks <kit> <project>

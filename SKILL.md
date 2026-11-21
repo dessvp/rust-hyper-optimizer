@@ -44,6 +44,9 @@ ratchet at today's problem count so the gate can pass while the count is burned 
 Read `docs/rust-kit/refactor.md` in that repository next.
 
 **A project that already has `gate.sh`** was created by this skill. Skip the scripts.
+When the user asks to bring its rules up to this kit, run
+`scripts/update-project.sh <project-dir>`: it replaces `AGENTS.md` and `docs/rust-kit/`,
+keeps an `AGENTS.md` the owner edited, and never touches code or the gate's policy.
 
 **Then, in the project** (change into it first; `template/` in this folder is the source
 every project is copied from, never a place to build or run the gate):
@@ -56,6 +59,10 @@ every project is copied from, never a place to build or run the gate):
 4. Run `./gate.sh` until it prints `GATE PASS`. `./gate.sh fast` is the inner loop.
 5. Report in ten lines or fewer: the gate summary line, the design locks added, every
    `#[expect]` with its reason, every `SKIPPED` step.
+6. Work that goes to review goes as merge requests of about 1,500 to 2,000 changed lines
+   each, every one passing the gate on its own branch. Plan that split in step 2, not
+   afterwards; a change that cannot be split may be larger if its description says why
+   (`AGENTS.md`, "Merge requests").
 
 Never weaken the gate to make code pass: no edits to lints, profiles, `clippy.toml`,
 `deny.toml`, the toolchain pin or `gate.sh`, no `#[allow]`, no deleted tests. The gate
@@ -106,6 +113,8 @@ look for another route.
 ## Maintaining the kit
 
 After changing a version pin, a lint, a hook or a page: `scripts/selftest.sh` (add
-`--full` for the database, Kani and fuzz steps). It tests the hooks and the installer in a
-sandbox, scaffolds both variants and runs their gates, and compiles and runs every snippet
-in the pages against every line of the stack catalog.
+`--full` for the database, Kani and fuzz steps). It tests the hooks, the installer and the
+project updater in a sandbox, scaffolds both variants, checks that each is formatted as
+scaffolded and runs their gates, and compiles and runs every snippet in the pages against
+every line of the stack catalog. After editing template code, format it before the
+self-test: `cd template && cargo fmt --all`.

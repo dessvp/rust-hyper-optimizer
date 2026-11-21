@@ -37,7 +37,10 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
             .await
             .map_err(|rejection| ApiError::rejected(rejection.status(), rejection.body_text()))?;
         if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
-            return Err(ApiError::rejected(StatusCode::BAD_REQUEST, "the request body must be a JSON object"));
+            return Err(ApiError::rejected(
+                StatusCode::BAD_REQUEST,
+                "the request body must be a JSON object",
+            ));
         }
         serde_json::from_slice(&body)
             .map(Self)

@@ -102,7 +102,12 @@ async fn create<R: OrderRepo>(
     ApiJson(body): ApiJson<CreateOrder>,
 ) -> Result<Response, ApiError> {
     let order = Order::try_from(body)?;
-    match state.repo.create(&order).await.map_err(|e| ApiError::internal(&e))? {
+    match state
+        .repo
+        .create(&order)
+        .await
+        .map_err(|e| ApiError::internal(&e))?
+    {
         CreateOutcome::Created => Ok(respond(StatusCode::CREATED, &order)),
         CreateOutcome::AlreadyExists(existing) => Ok(respond(StatusCode::OK, &existing)),
     }
@@ -113,7 +118,12 @@ async fn fetch<R: OrderRepo>(
     State(state): State<AppState<R>>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Response, ApiError> {
-    match state.repo.get(OrderId::new(id)).await.map_err(|e| ApiError::internal(&e))? {
+    match state
+        .repo
+        .get(OrderId::new(id))
+        .await
+        .map_err(|e| ApiError::internal(&e))?
+    {
         Some(order) => Ok(respond(StatusCode::OK, &order)),
         None => Err(ApiError::NotFound),
     }

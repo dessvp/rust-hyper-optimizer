@@ -8,7 +8,9 @@ merged, and nothing regresses between sessions.
 
 0. **Commit the adoption, then the first formatting pass, as two commits of their own.**
    The first passing gate run applies clippy's mechanical fixes and formats every file;
-   keeping that apart makes every later diff readable.
+   keeping that apart makes every later diff readable. Both are mechanical and larger
+   than any review limit: when they go to review, each is one merge request, marked as
+   mechanical (the allowed exception in `AGENTS.md`, "Merge requests").
 1. **Pin behaviour before touching it.** If the code has few tests, add characterisation
    tests first: feed representative inputs through the public entry points and assert
    today's outputs. For anything performance-sensitive, record a criterion baseline:
@@ -42,6 +44,10 @@ merged, and nothing regresses between sessions.
   disappear, and never add `#[allow]` or blanket `#[expect]` to shrink the number.
 - Do not change behaviour and structure in the same step. A fix that changes observable
   behaviour gets its own test that states the new behaviour.
+- Work sent to review follows the size rule in `AGENTS.md` ("Merge requests"): one lint,
+  or one module's move, is the natural part. The merge requests are a chain, never
+  parallel branches: each one lowers `.gate-baseline`, so two cut from the same commit
+  conflict on that file.
 - When the count reaches zero the ratchet file removes itself and the gate is strict.
 
 ## What to report
