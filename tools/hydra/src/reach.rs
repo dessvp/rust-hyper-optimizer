@@ -32,6 +32,9 @@ pub(crate) struct Test {
     /// `-p name --lib`, `-p name --test api`, `-p name --bin tool`.
     pub(crate) target: String,
     pub(crate) name: String,
+    /// Whether its run left a profile. One that did not (stopped at the limit, killed) ran
+    /// code no map says: an answer runs it with the measured ones, never counts it out.
+    pub(crate) measured: bool,
 }
 
 /// The measured map: every test, and per file each executed function's first line with the
@@ -135,10 +138,16 @@ fn build_now(repo: &Path, started: Instant) -> Result<String> {
     let ran = Instant::now();
     // Each binary's functions placed by its coverage map, from one of its profiles.
     let mut places: HashMap<String, (String, u32)> = HashMap::new();
+    // A binary whose coverage map cannot be read (llvm-cov says nothing for it) places none of
+    // its own functions; the others still place theirs, and the summary counts it.
+    let mut unplaced = 0usize;
     for (at, binary) in binaries.iter().enumerate() {
         let sample = profiles.join(format!("b{at}.profdata"));
         if sample.exists() {
-            places.extend(functions_of(repo, binary, &sample, &tools)?);
+            match functions_of(repo, binary, &sample, &tools) {
+                Ok(found) => places.extend(found),
+                Err(_) => unplaced = unplaced.saturating_add(1),
+            }
         }
     }
     let mut hits: HashMap<String, BTreeMap<u32, Vec<u32>>> = HashMap::new();
@@ -168,7 +177,9 @@ fn build_now(repo: &Path, started: Instant) -> Result<String> {
         features,
         tests: tests
             .iter()
-            .map(|(binary_at, name)| Test {
+            .enumerate()
+            .map(|(id, (binary_at, name))| Test {
+                measured: runs.get(id).is_some_and(Option::is_some),
                 target: binaries
                     .get(*binary_at)
                     .map_or_else(String::new, |b| b.target.clone()),
@@ -190,7 +201,7 @@ fn build_now(repo: &Path, started: Instant) -> Result<String> {
     std::fs::write(dir.join(REACH_FILE), write(&reach))?;
     let measured = runs.iter().filter(|run| run.is_some()).count();
     Ok(format!(
-        "reach {} tests in {} binaries ({} measured), {} functions placed in {} files, features {} · build {} · runs {} · placing {}",
+        "reach {} tests in {} binaries ({} measured, {unplaced} binaries whose coverage map could not be read), {} functions placed in {} files, features {} · build {} · runs {} · placing {}",
         reach.tests.len(),
         binaries.len(),
         measured,
@@ -503,7 +514,14 @@ fn write(reach: &Reach) -> String {
     writeln!(out, "digest\t{}", reach.digest).ok();
     writeln!(out, "features\t{}", reach.features).ok();
     for test in &reach.tests {
-        writeln!(out, "test\t{}\t{}", test.target, test.name).ok();
+        writeln!(
+            out,
+            "test\t{}\t{}\t{}",
+            test.target,
+            test.name,
+            u8::from(test.measured)
+        )
+        .ok();
     }
     let mut paths: Vec<&String> = reach.hits.keys().collect();
     paths.sort();
@@ -531,6 +549,7 @@ fn read(text: &str) -> Option<Reach> {
             "digest" => fields.next()?.clone_into(&mut reach.digest),
             "features" => fields.next()?.clone_into(&mut reach.features),
             "test" => reach.tests.push(Test {
+                measured: fields.clone().nth(2) != Some("0"),
                 target: fields.next()?.to_owned(),
                 name: fields.next()?.to_owned(),
             }),
@@ -565,10 +584,12 @@ mod tests {
                 Test {
                     target: "-p a --lib".to_owned(),
                     name: "t::one".to_owned(),
+                    measured: true,
                 },
                 Test {
                     target: "-p a --test api".to_owned(),
                     name: "two".to_owned(),
+                    measured: false,
                 },
             ],
             hits: std::collections::HashMap::new(),
@@ -585,6 +606,10 @@ mod tests {
         assert_eq!(back.measured("src/lib.rs", 30, 40), None);
         assert_eq!(back.measured("src/other.rs", 1, 99), None);
         assert_eq!(back.test(1).map(|t| t.name.as_str()), Some("two"));
+        assert_eq!(
+            back.tests.iter().map(|t| t.measured).collect::<Vec<_>>(),
+            [true, false]
+        );
         assert_eq!(back.features, "all");
     }
 }

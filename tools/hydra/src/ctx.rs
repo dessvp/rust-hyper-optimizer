@@ -764,46 +764,100 @@ fn measured_tests(out: &mut String, repo: &Path, index: &Index, file: &File, ite
     } else {
         ""
     };
-    // Doc tests are not measured (each is its own program, built by rustdoc): where the crate
-    // has doc examples, they are run with the measured tests, never left out of a "none".
-    let doc = crate::meta::of(repo).and_then(|meta| {
-        let package = meta.owner_of(&file.path)?;
-        let examples = index.files.iter().any(|other| {
-            !other.examples.is_empty()
-                && (package.dir.is_empty() || other.path.starts_with(&format!("{}/", package.dir)))
-        });
-        (package.has_library() && examples).then(|| {
-            format!(
-                "  run: cargo test -p {}{features} --doc   (its doc tests: not measured, so all of them)",
-                package.name
+    // Doc tests are not measured (each is its own program, built by rustdoc): the doc tests of
+    // the item's package and of every package that depends on it (a doc example may use it)
+    // run with the measured tests, never left out of a "none".
+    let doc: Vec<String> = crate::meta::of(repo)
+        .and_then(|meta| {
+            let owner = meta.owner_of(&file.path)?;
+            // The owner and everything that depends on it, directly or through others (a doc
+            // example of `core` that uses `tower_sessions::MemoryStore` reaches the store).
+            let mut reaching: BTreeSet<&str> = BTreeSet::from([owner.name.as_str()]);
+            loop {
+                let before = reaching.len();
+                for package in &meta.packages {
+                    if package
+                        .dependencies
+                        .iter()
+                        .any(|dependency| reaching.contains(dependency.as_str()))
+                    {
+                        reaching.insert(package.name.as_str());
+                    }
+                }
+                if reaching.len() == before {
+                    break;
+                }
+            }
+            Some(
+                meta.packages
+                    .iter()
+                    .filter(|package| reaching.contains(package.name.as_str()))
+                    .filter(|package| {
+                        package.has_library()
+                            && index.files.iter().any(|other| {
+                                !other.examples.is_empty()
+                                    && (package.dir.is_empty()
+                                        || other.path.starts_with(&format!("{}/", package.dir)))
+                            })
+                    })
+                    .map(|package| {
+                        format!(
+                            "  run: cargo test -p {}{features} --doc   (doc tests: not measured, so all of them)",
+                            package.name
+                        )
+                    })
+                    .collect(),
             )
         })
-    });
-    if ids.is_empty() {
-        match &doc {
-            Some(doc) => writeln!(
-                out,
-                "tests that run it (measured{when}): no unit or integration test, with {} features; its crate's doc tests are not measured:\n{doc}",
-                reach.features
-            ),
-            None => writeln!(
+        .unwrap_or_default();
+    // A test whose run left no profile ran code no map says: it runs with the measured ones.
+    let unmeasured: Vec<&crate::reach::Test> =
+        reach.tests.iter().filter(|test| !test.measured).collect();
+    if ids.is_empty() && unmeasured.is_empty() {
+        if doc.is_empty() {
+            writeln!(
                 out,
                 "tests that run it (measured{when}): none, with {} features — it owes one",
                 reach.features
-            ),
+            )
+            .ok();
+        } else {
+            writeln!(
+                out,
+                "tests that run it (measured{when}): no unit or integration test, with {} features; doc tests are not measured:\n{}",
+                reach.features,
+                doc.join("\n")
+            )
+            .ok();
         }
-        .ok();
         return true;
     }
     let mut by_target: std::collections::BTreeMap<&str, Vec<&str>> =
         std::collections::BTreeMap::new();
-    for test in ids.iter().filter_map(|id| reach.test(*id)) {
+    for test in ids
+        .iter()
+        .filter_map(|id| reach.test(*id))
+        .chain(unmeasured.iter().copied())
+    {
         by_target
             .entry(test.target.as_str())
             .or_default()
             .push(test.name.as_str());
     }
-    writeln!(out, "tests that run it (measured{when}, {}):", ids.len()).ok();
+    let more = if unmeasured.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; with them the {} tests whose runs could not be measured",
+            unmeasured.len()
+        )
+    };
+    writeln!(
+        out,
+        "tests that run it (measured{when}, {}{more}):",
+        ids.len()
+    )
+    .ok();
     for (target, names) in &by_target {
         if names.len() <= list() {
             writeln!(
@@ -821,8 +875,8 @@ fn measured_tests(out: &mut String, repo: &Path, index: &Index, file: &File, ite
             .ok();
         }
     }
-    if let Some(doc) = doc {
-        writeln!(out, "{doc}").ok();
+    for line in &doc {
+        writeln!(out, "{line}").ok();
     }
     true
 }
