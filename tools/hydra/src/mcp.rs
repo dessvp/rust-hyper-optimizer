@@ -30,12 +30,17 @@ const VERSIONS: [&str; 5] = [
 ];
 
 /// What the model reads once, at connection: when to reach for hydra.
-const INSTRUCTIONS: &str = "Rust code intelligence for this repository, from an index kept in memory. \
-Before reading or changing a Rust item, call hydra_ctx (exact span and read window, what it uses, who uses it, \
-the tests that reach it and the cargo test line). For the change in progress call hydra_brief. After editing, \
-call hydra_check (compile and lint problems placed in their items). Use hydra_edit to replace one item by name \
-instead of reading and string-matching its file, hydra_rename for renames. Answers say whether they are exact \
-(rust-analyzer, after hydra_exact) or matched by name.";
+const INSTRUCTIONS: &str = "hydra does the mechanical work on Rust code at every place at once; you decide what it should mean. \
+Pick the tool by what you want, never cat/grep/sed/cargo by hand on Rust code:\n\
+- see one item before changing it: hydra_ctx target= (span, read window, uses, users, the tests that reach it); read only that window\n\
+- what a change reaches: hydra_impact target= (one item), hydra_brief (the change in progress)\n\
+- where it is: hydra_find (definitions), hydra_refs (every use), hydra_grep (text), hydra_outline / hydra_map / hydra_graph (a file, the surface, the crates)\n\
+- change one item: hydra_edit (replace; insert=after|before|end to add; delete=true to remove)\n\
+- the same change at many places: hydra_check lint= shapes=true, then one hydra_rewrite with several rules and expect='places=N tests' (accept=<code> takes the compiler's fix, repeat for nested places)\n\
+- rename: hydra_exact once, then hydra_rename\n\
+- is it right: hydra_check (compile and lint, placed), hydra_test target= (failures placed), hydra_mutants, then hydra_gate until GATE PASS\n\
+- hydra cannot do it: hydra_wish wanted= instead=\n\
+Every tool takes repo= for another repository. Answers say exact (rust-analyzer) or by name.";
 
 pub(crate) fn serve() -> std::process::ExitCode {
     // The project Claude Code opened, when it says; else where the server was started.
@@ -126,7 +131,7 @@ struct Tool {
     args: &'static [(&'static str, &'static str, bool, &'static str)],
 }
 
-const TOOLS: [Tool; 14] = [
+const TOOLS: [Tool; 22] = [
     Tool {
         name: "hydra_ctx",
         about: "Everything before changing one Rust item: exact span and read window, what it uses, who uses it, tests that reach it and the cargo test line.",
@@ -374,6 +379,77 @@ const TOOLS: [Tool; 14] = [
         ],
     },
     Tool {
+        name: "hydra_impact",
+        about: "What a change to one item reaches: its users, their users, level by level, and the tests at the end of it; the blast radius of a signature change before making it.",
+        args: &[
+            ("target", "string", true, "the item, as hydra_ctx names it"),
+            (
+                "path",
+                "string",
+                false,
+                "only items in files under this path",
+            ),
+            ("kind", "string", false, "only items of this kind"),
+            ("all", "boolean", false, "no limit on how much is listed"),
+        ],
+    },
+    Tool {
+        name: "hydra_graph",
+        about: "The crates of the workspace: their roles, their dependency edges and their sizes.",
+        args: &[],
+    },
+    Tool {
+        name: "hydra_map",
+        about: "The public surface, one line per item: what a crate or directory offers, without reading it.",
+        args: &[
+            ("path", "string", false, "only files under this path"),
+            (
+                "grep",
+                "string",
+                false,
+                "only items whose line contains this text",
+            ),
+        ],
+    },
+    Tool {
+        name: "hydra_audit",
+        about: "The gate's design rules (the Machine line, owned data in adapters and app), checked in milliseconds.",
+        args: &[],
+    },
+    Tool {
+        name: "hydra_mutants",
+        about: "The gate's mutation step alone: changed code no test notices, each mutant placed in its item.",
+        args: &[],
+    },
+    Tool {
+        name: "hydra_count",
+        about: "Changed lines against a branch, as the merge-request size rule counts them (no lock files, .sqlx or deleted files).",
+        args: &[(
+            "target",
+            "string",
+            true,
+            "the branch the change merges into",
+        )],
+    },
+    Tool {
+        name: "hydra_split",
+        about: "A proposal to cut the change into merge requests of 1,500 to 2,000 lines along its natural boundaries.",
+        args: &[
+            (
+                "target",
+                "string",
+                true,
+                "the branch the change merges into",
+            ),
+            ("files", "boolean", false, "list the files of each part"),
+        ],
+    },
+    Tool {
+        name: "hydra_wishes",
+        about: "What Claude needed and hydra could not give, ranked by how often it came up: the list of tools to build next.",
+        args: &[],
+    },
+    Tool {
         name: "hydra_wish",
         about: "Say what you needed from hydra and could not get (a question it cannot answer, an edit it cannot make, an answer that was too long or missed the point), and what you did instead. Wishes are ranked by how often they come up and become hydra's next tools; refused and empty answers are noted on their own.",
         args: &[
@@ -559,6 +635,58 @@ fn asked(args: &Value) -> String {
         .join(" ")
 }
 
+/// The tools that report on the repository as a whole: blast radius, crates, surface, design
+/// rules, mutation, change size, the wish list. `None` for a name that is none of them.
+fn more(name: &str, args: &Value, repo: &Path, started: Instant) -> Option<Result<String>> {
+    const MORE: [&str; 8] = [
+        "hydra_impact",
+        "hydra_graph",
+        "hydra_map",
+        "hydra_audit",
+        "hydra_mutants",
+        "hydra_count",
+        "hydra_split",
+        "hydra_wishes",
+    ];
+    MORE.contains(&name)
+        .then(|| whole_repository(name, args, repo, started))
+}
+
+fn whole_repository(name: &str, args: &Value, repo: &Path, started: Instant) -> Result<String> {
+    match name {
+        "hydra_impact" => query::impact(repo, needed(args, "target")?, &options(args)?, started),
+        "hydra_graph" => query::graph(
+            repo,
+            &query::Options {
+                path: None,
+                kind: None,
+                budget: 0,
+                depth: query::Options::DEFAULT_DEPTH,
+            },
+            started,
+        ),
+        "hydra_map" => Ok(crate::map::run(
+            repo,
+            &crate::map::Options {
+                path: text(args, "path").map(str::to_owned),
+                grep: text(args, "grep").map(str::to_owned),
+                budget: 0,
+            },
+            started,
+        )),
+        "hydra_audit" => Ok(crate::audit::run(repo, started).text),
+        "hydra_mutants" => {
+            crate::gate::run(repo, crate::gate::Mode::Mutants, started).map(|report| report.text)
+        }
+        "hydra_count" => crate::count::run(needed(args, "target")?, repo, started),
+        "hydra_split" => {
+            crate::split::run(needed(args, "target")?, repo, flag(args, "files"), started)
+        }
+        "hydra_wishes" => crate::wish::report(),
+        other => Err(Error::usage(&format!("unknown tool: {other}"))),
+    }
+}
+
 fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
@@ -687,7 +815,8 @@ fn run(name: &str, args: &Value, root: &Path, started: Instant) -> Result<String
             crate::gate::run_fixing(&repo, mode, flag(args, "fix"), started)
                 .map(|report| report.text)
         }
-        other => Err(Error::usage(&format!("unknown tool: {other}"))),
+        other => more(other, args, &repo, started)
+            .unwrap_or_else(|| Err(Error::usage(&format!("unknown tool: {other}")))),
     }
 }
 

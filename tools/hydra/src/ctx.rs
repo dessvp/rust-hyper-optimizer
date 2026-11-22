@@ -429,7 +429,7 @@ impl<'a> Graph<'a> {
         if !self.stale.is_empty() {
             write!(
                 stale,
-                ", {} changed files not counted: hydra exact",
+                ", {} files changed since hydra_exact are not in this answer: run hydra_exact again",
                 self.stale.len()
             )
             .ok();
@@ -437,7 +437,7 @@ impl<'a> Graph<'a> {
         if self.unseen > 0 {
             write!(
                 stale,
-                ", {} files outside rust-analyzer's workspace",
+                ", {} files rust-analyzer did not load (examples, benches or unlisted targets): uses there are not in this answer",
                 self.unseen
             )
             .ok();

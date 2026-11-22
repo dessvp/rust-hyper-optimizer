@@ -1,0 +1,84 @@
+# hydra findings ledger
+
+Every finding from a trial, where it came from, and what became of it. A trial is a fresh
+Claude session that works on a real GitHub project through hydra alone and records a wish for
+every gap; findings marked *self* came from this session's own trial runs. Status: **fixed**
+(with a test), **open**, or **won't** (with the reason).
+
+The aim, in one line: Claude decides what the code should mean; hydra finds, plans, applies,
+checks and answers, at every place at once, in the fewest exact tokens. A finding is anything
+that made Claude work out by hand what hydra could have computed, or that hydra got wrong.
+
+## Round one: lint burn-downs on single crates (2026-11-21/22)
+
+Projects: `mitsuhiko/similar`, `rust-lang/glob`, `tailhook/humantime` (*self*),
+`rapidfuzz/strsim-rs`, `andreasots/base32` (fresh sessions).
+
+| # | Project | Finding | Status |
+|---|---|---|---|
+| 1 | similar | A rewrite applied 144 places and left 16 compile errors (`saturating_add` on an ambiguous `{integer}`) | fixed: the compiler checks every applied rewrite; rejected places are handed back |
+| 2 | similar | Rejected places came back one by one, the useful part of the message cut off | fixed: grouped by diagnosis with the compiler's help and an `at:` |
+| 3 | similar | Naming `usize` moved the error to another line of the function: the whole rewrite was refused | fixed: errors are blamed by span, line, then enclosing function |
+| 4 | similar | A workspace `[lints.cargo]` lint failed cargo before anything compiled | fixed: manifest lints after compiling count as compiled; tests run from the binaries |
+| 5 | advisor | `RUSTFLAGS` replaced the project's own flags | fixed: hydra wraps rustc to cap lints |
+| 6 | advisor | Two crates: a failing one could hide the other's errors | fixed: `--keep-going`, tested |
+| 7 | advisor | A killed run left files rewritten with no record | fixed: journal + `--restore` |
+| 8 | advisor | Printed lines went stale after a multi-line replacement | fixed: lines counted in the file as it is |
+| 9 | advisor | A test failing before the rewrite was blamed on it | fixed: baseline of failing tests |
+| 10 | humantime | Claude read every place to write rules | fixed: `check --shapes` |
+| 11 | glob | One compile loop per rule | fixed: several rules per call, `--repeat` for nested places |
+| 12 | glob | `1..` in `v[i + 1..]` read as `1` plus field accesses | fixed |
+| 13 | glob | `idx == b.len() - 1` left alone although `==` binds more loosely | fixed: Rust's binding powers on both sides |
+| 14 | advisor | The replacement's own precedence unchecked (`x - y * 2` → `x - y + y`) | fixed: parenthesised |
+| 15 | similar | `?;` read as one unknown operator | fixed: longest known operator |
+| 16 | similar | `--accept` reported a try that never happened; one fix cost another place | fixed: per-round lessons, fixes suspected before places |
+| 17 | strsim | MCP served only the session's folder | fixed: `repo` on every tool, guarded |
+| 18 | base32 | `shapes` without a path: "no problem in scope" for 79 places | fixed |
+| 19 | base32 | Indexing shapes dropped the index | fixed |
+| 20 | base32 | `ctx` found no caller of `self.method()` before `exact` | fixed |
+| 21 | base32 | Doubled parentheses `usize::from(((x)))` | fixed |
+| 22 | base32 | Wish count "asked 0 times" | fixed |
+| 23 | base32 | MCP server did not connect in 30 s during a rebuild | fixed, then refined in round two (#29) |
+| 24 | base32 | Check and gate lint lists did not add up | fixed |
+| 25 | base32 | Gate showed `kani 0s` for steps that did not run | fixed: `none` |
+| 26 | strsim | `$a + $b` matched a trait bound | fixed: never inside types, bounds, `where` |
+| 27 | strsim | A bench broken before blocked every rewrite | fixed: baseline of compile errors, "no new compile errors" |
+| 28 | strsim | `--lint` header and summary read as a contradiction | fixed |
+| — | *self* | The after-edit hook repeated ~330 tokens of old problems | fixed: `check --new` |
+| — | *self* | The launcher dated a build by its copy: a source edited mid-build ran stale | fixed |
+| — | *self* | `mutants` passed silently with nothing to mutate | fixed: `mutants none(no domain crate)` |
+
+## Round two: a workspace and error handling (2026-11-22)
+
+Projects: `Peternator7/strum` (4-crate workspace), `chyh1990/yaml-rust` (unwraps into errors).
+
+| # | Project | Finding | Status |
+|---|---|---|---|
+| 29 | both | A build served during a rebuild ignored `insert=` and replaced the item | fixed: unknown arguments refused; a stale build says so in every answer |
+| 30 | *self* | `hydra_check` read `target`, `all`, `base` without declaring them | fixed: a test keeps reads and schema in step |
+| 31 | strum | "tests pass" on a tree whose gate test build failed (lints capped) | fixed: count and build named |
+| 32 | yaml-rust | `lint=panic` matched five other lints | fixed: exact names |
+| 33 | strum | A `pub` after an attribute was "inside a larger expression" | fixed |
+| 34 | strum | Rules matched inside `quote!` templates | fixed |
+| 35 | yaml-rust | `$x.unwrap() ==>> $x?` left alone before `.len()` | fixed |
+| 36 | strum | "left for you (5)" showed 3 | fixed |
+| 37 | strum | No way to delete an item | fixed: `delete=true` |
+| 38 | yaml-rust | Compiler hints `let _ =`, `unwrap().` relayed | fixed: dropped |
+| 39 | yaml-rust | First after-edit check listed 195 old problems | fixed: baseline from touched items |
+| 40 | yaml-rust | Hook fired after a plan-only rewrite, cut mid-line | fixed |
+| 41 | strum | `hydra_test` on a test function: "nothing reaches it" | fixed: runs it |
+| 42 | yaml-rust | Trait-dispatched methods had no callers or tests | fixed by name (no inherent method of that name) |
+| 43 | strum | Item-level shapes were `$a` | fixed: keywords kept, whole items by their head |
+| 44 | yaml-rust | MCP answers hinted `--budget 0` | fixed: `all=true` |
+| 45 | strum | The gate's test step hid build errors behind warnings | fixed |
+| 46 | strum | Tests that reach proc-macro code through a `#[derive]` in another crate | open |
+| 47 | yaml-rust | By-name callers in a child module file attributed to the wrong file (iso8601) | won't: not reproducible on the current build, by name or exact (all 8 callers in `src/parsers.rs`); most likely the stale build of #29 |
+| 51 | yaml-rust | "4 files outside rust-analyzer's workspace", "changed files not counted" read as noise | fixed: each says what it leaves out of the answer and what to do |
+| 48 | glob | `repeat` and `at` do not combine | open |
+| 49 | yaml-rust | Gate `test ok(162)` against `hydra_test` 165 | open: counts differ (doc tests, ignored) |
+| 50 | *self* | `impact`, `graph`, `map`, `audit`, `mutants`, `count`, `split`, `wishes` were command-line only: a session on MCP could not reach them | fixed: 22 MCP tools, every one also on the command line |
+
+## Round three: scale, async, structure (running)
+
+Projects chosen by the sessions: a large codebase (20k+ lines), a tokio codebase, and a
+structural refactor (rename, signature change, split).

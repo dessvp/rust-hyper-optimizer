@@ -713,7 +713,7 @@ index and records live under `~/.local/state/hydra`, its binary under
 | `find`, `refs`, `outline`, `impact`, `graph` | Where an item is, where a name is used, what a file holds, what a change reaches, how the crates hang together |
 | `grep <pattern>` | ripgrep's own engine (SIMD literal search), every hit labelled with its item |
 | `edit <item> <file> [--insert after\|before\|end]` | Replace one item by name (`name`, `Owner::name`, `path.rs:name`, `path:line`) with new text, its doc comments and attributes included; or, with `--insert`, add new items after or before it, or at the end of a file. The whole file is parse-checked before anything is written. Only Rust sources of a gated repository |
-| `mcp` | Every command as an MCP tool over stdio (`hydra_ctx`, `hydra_brief`, `hydra_check`, `hydra_edit`, `hydra_rename`, …), with the index kept in memory between calls |
+| `mcp` | Every command as an MCP tool over stdio, 22 in all (`hydra_ctx`, `hydra_impact`, `hydra_check`, `hydra_rewrite`, `hydra_edit`, `hydra_test`, `hydra_gate`, `hydra_wish`, …), with the index kept in memory between calls; an argument a tool does not take is refused |
 | `gate [--fast]`, `audit`, `map`, `count`, `split`, `fp` | The gate reported short and cached; the design rules; the public surface; merge-request size and split |
 
 **Measured** (Apple M1 Max, 10 cores, warm unless it says cold):
@@ -951,7 +951,8 @@ test ok(162)`), 25 wishes between them. What changed:
 - The gate's test step shows the errors that stopped a test build before any warning.
 
 Still open: tests that reach proc-macro code through a `#[derive]` in another crate, `repeat`
-with `at`, and by-name callers in a child module file (iso8601) not reproduced yet.
+with `at`, and by-name callers in a child module file (iso8601) not reproduced yet. Every
+finding of every round, with its status, is in `tools/hydra/FINDINGS.md`.
 
 **What Claude could not get is recorded.** `hydra_wish` takes what Claude wanted and what it
 did instead; the server also notes every call it refused or answered with nothing (`0 items`,

@@ -270,7 +270,18 @@ do_session() {
         root="$R"
         remember "$root"
         status="$(cd "$root" && ./gate.sh verified 2>&1 | head -1)"
-        context SessionStart "Rust gate: this repository ($root) is under the rust-hyper-optimizer gate. AGENTS.md there is the contract: read it before changing code. Work is done only when ./gate.sh prints GATE PASS, and a Stop hook holds you to that. Policy files ($POLICY) and the commands ./gate.sh relock and ./gate.sh baseline belong to the owner: never touch them, fix the code instead. ./gate.sh setup installs tools: run it only when the user says so. AGENTS.md says to run ./gate.sh: here that is \"$KIT_SHOWN/scripts/hydra\" gate <repo> [--fast] (the same gate, reported short, and cached when the tree already passed); a hook refuses running ./gate.sh or raw clippy by hand. Work loop, in this order: (1) hydra graph <repo> once, for the crates and their roles. (2) Before reading or changing any item: hydra ctx <name|Owner::name|path:line> <repo>. One answer gives its exact span and the read window (offset/limit), what it uses, who uses it and the tests that reach it, with the cargo test command; read only that window. (3) After editing: hydra check <repo> (compile and lint problems in changed files, each placed in its item, with the definitions it names), then the tests ctx named, then hydra mutants <repo> (changed code no test notices), then hydra gate <repo>. Also: hydra find <name>, hydra refs <name>, hydra outline <file>, hydra impact <name>, hydra grep <pattern> instead of grep/rg/cat; hydra exact <repo> once per session makes ctx type-exact (rust-analyzer), and every answer says whether it was resolved exactly or by name. hydra audit (design rules, milliseconds), hydra map <repo> --path <dir> (a Rust file over 300 lines is not read whole), hydra count <target> and hydra split <target> (merge-request size) instead of git or wc. Current state: $status"
+        context SessionStart "Rust gate: this repository ($root) is under the rust-hyper-optimizer gate. AGENTS.md there is the contract: read it before changing code. Done means GATE PASS from hydra_gate, and a Stop hook holds you to it. Policy files ($POLICY) and the gate's relock and baseline commands are the owner's: fix the code instead. The gate's setup installs tools: only when the user says so.
+Use the hydra MCP tools for every step on Rust code. Without them, the command line is the same engine: hydra_<command> is \"$KIT_SHOWN/scripts/hydra\" <command> <repo>, so the gate is \"$KIT_SHOWN/scripts/hydra\" gate <repo> [--fast]. Never cat, grep, sed, wc, git diff --stat, cargo test or clippy by hand on Rust code:
+- see one item before changing it: hydra_ctx target= (span, read window, uses, users, tests); read only that window
+- what a change reaches: hydra_impact target=, or hydra_brief for the change in progress
+- where things are: hydra_find, hydra_refs, hydra_grep, hydra_outline, hydra_map, hydra_graph
+- change one item: hydra_edit (insert=after|before|end to add, delete=true to remove)
+- the same change at many places: hydra_check lint= shapes=true, then one hydra_rewrite of several rules with expect='places=N tests'
+- rename: hydra_exact once, then hydra_rename
+- check: hydra_check, hydra_test target=, hydra_mutants, then hydra_gate (fast=true while iterating)
+- size of the change: hydra_count, hydra_split
+- hydra cannot do it: hydra_wish
+Current state: $status"
     fi
     scratch "$CWD" && exit 0
     if cargo_root "$CWD"; then
