@@ -26,6 +26,20 @@ pub(crate) struct Options {
     /// Rust sources only.
     pub(crate) rust_only: bool,
     pub(crate) budget: usize,
+    /// The pattern is plain text, not a regular expression.
+    pub(crate) literal: bool,
+}
+
+/// `pattern` as a regular expression that matches exactly its text.
+fn escaped(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len().saturating_mul(2));
+    for c in pattern.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// One matching line.
@@ -44,9 +58,16 @@ pub(crate) fn grep(
     options: &Options,
     started: Instant,
 ) -> Result<String> {
+    // `parse()` as a regex is `parse` and an empty group: never what is meant. Plain text then.
+    let literal = options.literal || pattern.contains("()");
+    let regex = if literal {
+        escaped(pattern)
+    } else {
+        pattern.to_owned()
+    };
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(options.ignore_case)
-        .build(pattern)
+        .build(&regex)
         .map_err(|error| Error::usage(&format!("not a valid pattern: {error}")))?;
     let prefix = options
         .path
@@ -232,6 +253,7 @@ mod tests {
             ignore_case: false,
             rust_only: false,
             budget: 60,
+            literal: false,
         };
         let text = grep(&dir, "beta", &options, Instant::now()).unwrap();
         assert!(
@@ -263,6 +285,7 @@ mod tests {
             ignore_case: false,
             rust_only: false,
             budget: 3,
+            literal: false,
         };
         let text = grep(&dir, "x", &options, Instant::now()).unwrap();
         assert!(

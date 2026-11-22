@@ -49,6 +49,7 @@ mod index;
 mod map;
 mod mapped;
 mod mcp;
+mod perf;
 mod query;
 mod rename;
 mod rewrite;
@@ -104,7 +105,7 @@ fn main() -> ExitCode {
 const USAGE: &str = "usage: hydra fp [repo] | map [repo] [--path P] [--grep T] [--budget N] | audit [repo] | count <target> [repo] | \
 check [repo] [--target ITEM] [--path P] [--lint L [--shapes]] [--new] [--budget N] [--base <branch>] | split <target> [repo] [--files] | gate [repo] [--fast] [--no-fix] | \
 brief [repo] [--base B] | ctx <name|path:line> [repo] | index [repo] | find <name> [repo] | refs <name> [repo] | outline <file|dir> [repo] | impact <name> [repo] [--depth N] | \
-graph [repo] | grep <pattern> [repo] [-i] [--rs] | exact [repo] | edit <item|file.rs> <file|-> [repo] [--insert after|before|end] | edit <item> --delete [repo] | mcp | rename <item> <new> [repo] [--apply] [--all] | rewrite '<pattern> ==>> <replacement>' [repo] [--path P] [--at 'F:L,L …'] [--expect 'places=N … tests'] [--accept 'E0689 …'|all] [--repeat] [--apply] | rewrite --suggested <lint> [repo] [--path P] [--expect …] [--apply] | rewrite --restore [repo] | mutants [repo] | test [repo] [--target ITEM] [--base B] | wishes  (query options: --path P --kind K --budget N)";
+graph [repo] | grep <pattern> [repo] [-i] [--rs] [-F] | exact [repo] | edit <item|file.rs> <file|-> [repo] [--insert after|before|end] | edit <item> --delete [repo] | mcp | rename <item> <new> [repo] [--apply] [--all] | rewrite '<pattern> ==>> <replacement>' [repo] [--path P] [--at 'F:L,L …'] [--expect 'places=N … tests'] [--accept 'E0689 …'|all] [--repeat] [--apply] | rewrite --suggested <lint> [repo] [--path P] [--expect …] [--apply] | rewrite --restore [repo] | mutants [repo] | path <from> <to> [repo] | allocs <item> [repo] [--depth N] | bench [repo] [--bench B] [--filter F] [--save NAME] [--against NAME] | test [repo] [--target ITEM] [--base B] | wish <what you wanted> [--instead <what you did>] | wishes  (query options: --path P --kind K --budget N)";
 
 /// `hydra <command> --help`: that command's usage, from the one list of them.
 fn help(command: &str) -> Result<Report> {
@@ -124,12 +125,13 @@ fn help(command: &str) -> Result<Report> {
 }
 
 /// The commands `engine` answers from the code index.
-const ENGINE: [&str; 8] = [
-    "ctx", "find", "refs", "outline", "impact", "graph", "index", "grep",
+const ENGINE: [&str; 10] = [
+    "ctx", "find", "refs", "outline", "impact", "graph", "index", "grep", "path", "allocs",
 ];
 /// The commands `act` runs: tools, the gate, edits.
-const ACT: [&str; 10] = [
+const ACT: [&str; 11] = [
     "check", "split", "gate", "mutants", "brief", "edit", "rename", "rewrite", "exact", "test",
+    "bench",
 ];
 
 fn run(args: &[String], started: Instant) -> Result<Report> {
@@ -159,6 +161,11 @@ fn run(args: &[String], started: Instant) -> Result<Report> {
             count::run(target, &repo, started).map(Report::ok)
         }
         Some("wishes") => wish::report().map(Report::ok),
+        Some("wish") => {
+            let parsed = Parsed::read(it, &["--instead"], &[])?;
+            let wanted = parsed.positional.join(" ");
+            wish::wish(&wanted, parsed.value("--instead")).map(Report::ok)
+        }
         Some("audit") => {
             let repo = repo_arg(it.next())?;
             Ok(audit::run(&repo, started))
@@ -194,6 +201,25 @@ fn engine<'a>(
             }
             .map(Report::ok)
         }
+        "path" => {
+            let parsed = Parsed::read(it, &[], &[])?;
+            let (Some(from), Some(to)) = (parsed.positional.first(), parsed.positional.get(1))
+            else {
+                return Err(Error::usage("path <from> <to> [repo]"));
+            };
+            let repo = repo_arg(parsed.positional.get(2).copied())?;
+            perf::path(&repo, from, to, started).map(Report::ok)
+        }
+        "allocs" => {
+            let parsed = Parsed::read(it, &["--depth"], &[])?;
+            let target = parsed
+                .positional
+                .first()
+                .ok_or_else(|| Error::usage("allocs <item> [repo] [--depth N]"))?;
+            let repo = repo_arg(parsed.positional.get(1).copied())?;
+            let depth = parsed.number("--depth", 2)?;
+            perf::allocs(&repo, target, depth, started).map(Report::ok)
+        }
         "graph" => {
             let parsed = Parsed::read(it, &["--path", "--budget"], &[])?;
             let repo = repo_arg(parsed.positional.first().copied())?;
@@ -215,7 +241,7 @@ fn engine<'a>(
             )))
         }
         _ => {
-            let parsed = Parsed::read(it, &["--path", "--budget"], &["-i", "--rs"])?;
+            let parsed = Parsed::read(it, &["--path", "--budget"], &["-i", "--rs", "-F"])?;
             let pattern = parsed.positional.first().ok_or_else(|| {
                 Error::usage("grep <pattern> [repo] [--path P] [-i] [--rs] [--budget N]")
             })?;
@@ -225,6 +251,7 @@ fn engine<'a>(
                 ignore_case: parsed.flag("-i"),
                 rust_only: parsed.flag("--rs"),
                 budget: parsed.number("--budget", query::Options::DEFAULT_BUDGET)?,
+                literal: parsed.flag("-F"),
             };
             search::grep(&repo, pattern, &options, started).map(Report::ok)
         }
@@ -238,6 +265,17 @@ fn act<'a>(
     started: Instant,
 ) -> Result<Report> {
     match command {
+        "bench" => {
+            let parsed = Parsed::read(it, &["--bench", "--filter", "--save", "--against"], &[])?;
+            let repo = repo_arg(parsed.positional.first().copied())?;
+            let how = perf::BenchOptions {
+                bench: parsed.value("--bench"),
+                filter: parsed.value("--filter"),
+                save: parsed.value("--save"),
+                against: parsed.value("--against"),
+            };
+            perf::bench(&repo, &how, started).map(Report::ok)
+        }
         "check" => {
             let parsed = Parsed::read(
                 it,
@@ -475,7 +513,7 @@ impl<'a> Parsed<'a> {
                 parsed.values.push((name, value));
             } else if let Some(flag) = flags.iter().find(|flag| **flag == arg) {
                 parsed.flags.push(flag);
-            } else if arg.starts_with('-') {
+            } else if arg.starts_with('-') && arg != "-" {
                 return Err(Error::usage(&format!("unknown option: {arg}")));
             } else {
                 parsed.positional.push(arg);

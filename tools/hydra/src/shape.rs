@@ -306,6 +306,24 @@ pub(crate) fn widen(source: &str, start: usize, end: usize) -> (usize, usize) {
             break;
         }
         let mut seg = colons;
+        // `<$T>::` or `<Vec<u8>>::`: the qualified type, brackets matched.
+        if bytes.get(seg.saturating_sub(1)) == Some(&b'>') {
+            let mut depth = 0_usize;
+            while let Some(at) = seg.checked_sub(1) {
+                match bytes.get(at) {
+                    Some(b'>') => depth = depth.saturating_add(1),
+                    Some(b'<') => depth = depth.saturating_sub(1),
+                    Some(b'\n') | None => break,
+                    Some(_) => {}
+                }
+                seg = at;
+                if depth == 0 {
+                    break;
+                }
+            }
+            from = seg;
+            continue;
+        }
         while seg > 0 && bytes.get(seg.saturating_sub(1)).copied().is_some_and(word) {
             seg = seg.saturating_sub(1);
         }

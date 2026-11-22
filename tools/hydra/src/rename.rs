@@ -33,6 +33,42 @@ pub(crate) struct How {
     pub(crate) all: bool,
 }
 
+/// The one item a rename names, found as ctx finds it (`Owner::name`, `module::name`,
+/// `path:line`): code before tests, and a test only when no code matches.
+fn the_item<'a>(
+    index: &'a crate::index::Index,
+    target: &str,
+) -> Result<(&'a crate::index::File, &'a crate::index::Item)> {
+    let options = query::Options {
+        path: None,
+        kind: None,
+        budget: 0,
+        depth: 0,
+    };
+    let candidates: Vec<(&crate::index::File, &crate::index::Item)> =
+        crate::ctx::resolve(index, target, &options)
+            .into_iter()
+            .filter_map(|(file_at, item_at)| {
+                let file = index.files.get(file_at)?;
+                Some((file, file.items.get(item_at)?))
+            })
+            .filter(|(_, item)| item.kind != Kind::Impl)
+            .collect();
+    let code: Vec<_> = candidates
+        .iter()
+        .copied()
+        .filter(|(_, item)| !item.test)
+        .collect();
+    let found = if code.is_empty() { candidates } else { code };
+    let [(file, item)] = found.as_slice() else {
+        return Err(Error::usage(&format!(
+            "{} items match {target}: name exactly one (Owner::name, module::name, or path:line)",
+            found.len()
+        )));
+    };
+    Ok((file, item))
+}
+
 pub(crate) fn run(
     repo: &Path,
     target: &str,
@@ -47,17 +83,7 @@ pub(crate) fn run(
     let index = query::open(repo)?;
     let exact = exact::load(repo)
         .ok_or_else(|| Error::usage("a rename needs the exact index: run hydra exact first"))?;
-    // The item: exactly one definition outside tests.
-    let found: Vec<(&crate::index::File, &crate::index::Item)> = index
-        .items()
-        .filter(|(_, item)| query::matches(item, target) && !item.test && item.kind != Kind::Impl)
-        .collect();
-    let [(file, item)] = found.as_slice() else {
-        return Err(Error::usage(&format!(
-            "{} items match {target}: name exactly one (Owner::name, or hydra ctx path:line to see which)",
-            found.len()
-        )));
-    };
+    let (file, item) = the_item(&index, target)?;
     if item.name == new {
         return Err(Error::usage("the new name is the old name"));
     }
@@ -67,9 +93,23 @@ pub(crate) fn run(
             file.path
         )));
     }
+    if !item.written_by.is_empty() {
+        return Err(Error::usage(&format!(
+            "{} is written by macro_rules! {}: rust-analyzer has no symbol for it there; change the macro's text with hydra_rewrite (a macro's own `$T` is `$$T` in a rule)",
+            item.qualified(),
+            item.written_by
+        )));
+    }
     let symbol = definition(&exact, &file.path, item)
         .ok_or_else(|| Error::usage("rust-analyzer has no symbol for this item"))?;
-    let plan = plan(&exact, symbol);
+    let mut plan = plan(&exact, symbol);
+    // rust-analyzer gives each impl's method a symbol of its own: renaming a trait's method
+    // renames every impl of it (a blanket `impl<I: Integer> Average for I` too), and the calls
+    // that resolve to those impls.
+    let impls = match add_impl_places(&index, &exact, file, item, &mut plan) {
+        0 => String::new(),
+        n => format!(", {n} impls of the trait method included"),
+    };
     let stale: Vec<&str> = plan
         .keys()
         .filter(|path| !exact.fresh(repo, path))
@@ -84,7 +124,6 @@ pub(crate) fn run(
     // Doc comments are not code: rust-analyzer resolves nothing in them, yet a doc-test or an
     // intra-doc link that keeps the old name breaks. Whole-word mentions there are renamed
     // too, and counted apart, because they are matched by name.
-    let mut plan = plan;
     let in_docs = add_doc_places(&index, repo, &item.name, &mut plan);
     // A `macro_rules!` body is a template rust-analyzer resolves nothing in: a call there keeps
     // the old name and stops compiling. Whole-word mentions are renamed, counted apart.
@@ -122,7 +161,7 @@ pub(crate) fn run(
         }
         write!(
             out,
-            "renamed {} to {new}: {total} places in {} files (type-exact; by name: {in_docs} in doc comments, {in_macros} in macro_rules bodies) {} · next: hydra check, then hydra exact to refresh",
+            "renamed {} to {new}: {total} places in {} files (type-exact{impls}; by name: {in_docs} in doc comments, {in_macros} in macro_rules bodies) {} · next: hydra check, then hydra exact to refresh",
             item.qualified(),
             edited.len(),
             elapsed(started)
@@ -131,7 +170,7 @@ pub(crate) fn run(
     } else {
         write!(
             out,
-            "plan: {} to {new}: {total} places in {} files (type-exact; by name: {in_docs} in doc comments, {in_macros} in macro_rules bodies), nothing written · --apply to do it {}",
+            "plan: {} to {new}: {total} places in {} files (type-exact{impls}; by name: {in_docs} in doc comments, {in_macros} in macro_rules bodies), nothing written · --apply to do it {}",
             item.qualified(),
             edited.len(),
             elapsed(started)
@@ -158,6 +197,48 @@ fn definition(exact: &Exact, path: &str, item: &crate::index::Item) -> Option<u3
         .filter(|o| o.definition && o.line >= item.start && o.line <= item.end)
         .find(|o| exact::names(exact.symbol(o.symbol), &item.name))
         .map(|o| o.symbol)
+}
+
+/// When `item` is a trait's method: adds every impl's method of that name, of that trait, and
+/// the occurrences of its symbol; returns how many impls there were.
+fn add_impl_places(
+    index: &crate::index::Index,
+    exact: &Exact,
+    file: &crate::index::File,
+    item: &crate::index::Item,
+    plan: &mut BTreeMap<String, Vec<(u32, u32)>>,
+) -> usize {
+    let in_trait = file.items.iter().any(|outer| {
+        outer.kind == Kind::Trait
+            && outer.name == item.owner
+            && outer.start <= item.start
+            && item.end <= outer.end
+    });
+    if item.kind != Kind::Method || !in_trait {
+        return 0;
+    }
+    let mut impls = 0_usize;
+    for (file_at, other_file) in index.files.iter().enumerate() {
+        for (item_at, other) in other_file.items.iter().enumerate() {
+            if other.kind != Kind::Method
+                || other.name != item.name
+                || query::trait_of(index, (file_at, item_at)) != Some(item.owner.as_str())
+            {
+                continue;
+            }
+            let Some(symbol) = definition(exact, &other_file.path, other) else {
+                continue;
+            };
+            impls = impls.saturating_add(1);
+            for (path, places) in self::plan(exact, symbol) {
+                let entry = plan.entry(path).or_default();
+                entry.extend(places);
+                entry.sort_unstable();
+                entry.dedup();
+            }
+        }
+    }
+    impls
 }
 
 /// Every occurrence of the symbol, definition included, by file: `(line, column)`, 1-based.

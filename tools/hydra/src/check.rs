@@ -356,6 +356,37 @@ fn keep_new(
     Ok(hidden)
 }
 
+/// The rewrite pattern of one place; a shape with no name in it (`$a`, `$a()`) takes the
+/// operand's own names, widened to its path and arguments.
+fn shape_of(source: &str, bytes: (usize, usize), text: &str) -> Option<String> {
+    let shape = crate::shape::of(text)?;
+    if !vague(&shape) {
+        return Some(shape);
+    }
+    let (from, to) = crate::shape::widen(source, bytes.0, bytes.1);
+    Some(
+        source
+            .get(from..to)
+            .and_then(crate::shape::of_operand)
+            .unwrap_or(shape),
+    )
+}
+
+/// A shape with no name left once its placeholders are taken out (`$a`, `$a()`, `$a.$b`):
+/// nothing a rule could match on.
+fn vague(shape: &str) -> bool {
+    let mut rest = String::new();
+    let mut chars = shape.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '$' {
+            while chars.next_if(|next| next.is_alphanumeric()).is_some() {}
+            continue;
+        }
+        rest.push(c);
+    }
+    !rest.chars().any(char::is_alphabetic)
+}
+
 /// A note when some crates keep their own `[lints]`: the kit's lints do not reach them, so an
 /// empty answer there may mean the lint is off, not that the code is clean.
 fn lints_not_inherited(repo: &Path) -> String {
@@ -445,6 +476,7 @@ fn shapes(
     // shape → (example, file → lines)
     let mut found: BTreeMap<String, (String, PlacesByFile)> = BTreeMap::new();
     let mut places = 0_usize;
+    let mut spans_seen: BTreeSet<(String, (usize, usize))> = BTreeSet::new();
     for problem in parsed.problems.iter().filter(|problem| {
         // Shapes are for burning a lint down: with no path or item, the whole code.
         !problem.error
@@ -457,18 +489,12 @@ fn shapes(
         let Some(text) = source.get(problem.bytes.0..problem.bytes.1) else {
             continue;
         };
-        let Some(shape) = crate::shape::of(text) else {
+        // One place per source span: a macro's body is one place however often it expands.
+        if !spans_seen.insert((problem.file.clone(), problem.bytes)) {
             continue;
-        };
-        // A place that is one operand whole says only `$a`: its names are the shape.
-        let shape = if shape == "$a" {
-            let (from, to) = crate::shape::widen(source, problem.bytes.0, problem.bytes.1);
-            source
-                .get(from..to)
-                .and_then(crate::shape::of_operand)
-                .unwrap_or(shape)
-        } else {
-            shape
+        }
+        let Some(shape) = shape_of(source, problem.bytes, text) else {
+            continue;
         };
         places = places.saturating_add(1);
         // A lint that marks one name (a catch-all arm's binding) says nothing by that name: the
@@ -569,6 +595,48 @@ pub(crate) fn suggested_edits(repo: &Path, lint: &str) -> Result<(Vec<Suggested>
             .collect(),
         firing.len(),
     ))
+}
+
+/// The lint problems clippy reports now on the given lines (`(file, first, last)`), as
+/// `(file, line, lint)`: what a rewrite's new code brings, before the gate counts it.
+pub(crate) fn lints_at(
+    repo: &Path,
+    lines: &[(String, usize, usize)],
+) -> Result<Vec<(String, usize, String)>> {
+    let state = crate::state::dir_for(repo)?;
+    let tree = crate::fingerprint::compute(repo, &state).digest;
+    let mut parsed = Parsed::default();
+    for tests in [false, true] {
+        let (stdout, _, _) = clippy_cached(repo, &state, &tree, &clippy_args(tests))?;
+        merge(&mut parsed, parse(&stdout, repo));
+    }
+    let mut found: Vec<(String, usize, String)> = parsed
+        .problems
+        .iter()
+        .filter(|problem| !problem.error)
+        .filter(|problem| {
+            let line = usize::try_from(problem.line).unwrap_or(usize::MAX);
+            lines
+                .iter()
+                .any(|(file, first, last)| *file == problem.file && *first <= line && line <= *last)
+        })
+        .map(|problem| {
+            let lint = problem
+                .text
+                .strip_prefix('[')
+                .and_then(|rest| rest.split(']').next())
+                .unwrap_or("")
+                .to_owned();
+            (
+                problem.file.clone(),
+                usize::try_from(problem.line).unwrap_or(0),
+                lint,
+            )
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    Ok(found)
 }
 
 /// One clippy pass, from the state directory when the same tree was checked with the same

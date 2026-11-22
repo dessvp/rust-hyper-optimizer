@@ -196,3 +196,12 @@ rename); the macro-written ones are found but not yet named by their types.
 | 129 | num-integer (re-run) | The command line has no `wish` | open |
 | 130 | num-integer (re-run) | The test line for `test_roots!(i8, u8)` is `-- i8`, where `--test roots -- i8:: u8::` selects exactly its tests; `ctx test_roots` counts 14 for 13 | open |
 | 131 | num-integer (re-run) | By-name users inside a test's local macro show as `macro check_binomial`, not the test that holds it | open |
+| 132 | tinyjson (perf) | By name, `ctx parse_string` listed `JsonParser::new` and `JsonValue::format` as uses, `impact` listed `parse_number` as a caller | open |
+| 133 | tinyjson (perf) | Exact `ctx from_str`: "none … owes one" where tests reach it through `str::parse` | open |
+| 134 | tinyjson (perf) | `hydra edit <item> -` (standard input, as the usage says): "unknown option: -" | open |
+| 135 | tinyjson (perf) | `edit JsonParser` with text that had no docs dropped the struct's doc block (21 lines → 10) without a word | open |
+| 136 | tinyjson (perf) | `grep 'parse()'` read the text as a regular expression and matched `fn parse_true(` | open |
+| 137 | tinyjson (perf) | `brief --base main` in a repository whose branch is `master`: "no merge base with main", nothing more | open |
+| 138 | tinyjson (perf) | `mutants none(no domain crate)` reads like a pass and tested nothing; a hand-made mutation survived all 48 tests | open |
+| 139 | tinyjson (perf) | Performance work had nothing from hydra: the call path from a bench to the hot function, allocation sites, a bench run that compares with a baseline and warns of noise | open |
+| 140 | tinyjson (perf) | `check --new` totals jumped (82, 68, 67, 81) after a revert | open |

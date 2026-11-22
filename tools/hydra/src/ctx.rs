@@ -262,9 +262,46 @@ pub(crate) fn resolve(index: &Index, target: &str, options: &Options) -> Vec<(us
         .collect();
     if unqualified && !types.is_empty() && types.len() < chosen.len() {
         types
+    } else if chosen.is_empty() {
+        for_type_of_macro(index, target)
     } else {
         chosen
     }
+}
+
+/// `i8::div_floor` where a macro writes `impl Integer for $T { fn div_floor … }` and is
+/// invoked for `i8`: the written method, found through the invocation that names the type.
+fn for_type_of_macro(index: &Index, target: &str) -> Vec<(usize, usize)> {
+    let Some((owner, name)) = target.rsplit_once("::") else {
+        return Vec::new();
+    };
+    let names_owner = |text: &str| {
+        text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| word == owner)
+    };
+    let invoked_for = |macro_name: &str| {
+        let invocation = format!("{macro_name}!");
+        index
+            .items()
+            .any(|(_, item)| item.name == invocation && names_owner(&item.signature))
+    };
+    index
+        .files
+        .iter()
+        .enumerate()
+        .flat_map(|(file_at, file)| {
+            file.items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    item.name == name
+                        && item.owner.starts_with('$')
+                        && !item.written_by.is_empty()
+                        && invoked_for(&item.written_by)
+                })
+                .map(move |(item_at, _)| (file_at, item_at))
+        })
+        .collect()
 }
 
 /// `path:line` or `path:line:column`.
@@ -955,6 +992,14 @@ pub(crate) fn report_tests(
     }
 }
 
+/// Whether every use of `name` inside `item` is a method call, `x.name(…)`.
+fn only_method_calls(file: &File, item: &Item, name: u32) -> bool {
+    file.refs
+        .iter()
+        .filter(|r| r.name == name && r.line >= item.start && r.line <= item.end)
+        .all(|r| r.column & crate::index::METHOD_CALL != 0)
+}
+
 /// The workspace items this item names, each where it is defined.
 fn uses(out: &mut String, index: &Index, file: &File, item: &Item) {
     let mut named: BTreeSet<u32> = file
@@ -978,7 +1023,11 @@ fn uses(out: &mut String, index: &Index, file: &File, item: &Item) {
         {
             continue;
         }
-        let candidates = definitions_of(index, file, item, reference.name);
+        let mut candidates = definitions_of(index, file, item, reference.name);
+        // Named here only as `x.name(…)`: a method, never a free function of that name.
+        if only_method_calls(file, item, reference.name) {
+            candidates.retain(|(_, d)| d.kind != Kind::Fn);
+        }
         if candidates.is_empty() {
             continue;
         }

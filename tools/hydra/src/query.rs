@@ -847,7 +847,9 @@ const COMMON_METHODS: [&str; 48] = [
 /// `None` when the name alone is enough: the only definition of that name in the workspace,
 /// and not a common method name.
 pub(crate) fn owner_to_name(index: &Index, item: &Item) -> Option<u32> {
-    if item.kind != Kind::Method || item.owner.is_empty() {
+    // A macro's `impl … for $T`: every type it is invoked for owns the method, and none is
+    // spelled `$T`.
+    if item.kind != Kind::Method || item.owner.is_empty() || item.owner.starts_with('$') {
         return None;
     }
     if COMMON_METHODS.contains(&item.name.as_str()) {
@@ -905,7 +907,11 @@ pub(crate) fn owner_to_name(index: &Index, item: &Item) -> Option<u32> {
 /// The places `(file, line)` where `Owner::name` is written: the uses of `name` qualified by
 /// its own type. A qualified use elsewhere is another type's `name`.
 pub(crate) fn qualified_by_owner(index: &Index, item: &Item) -> Option<HashSet<(u32, u32)>> {
-    if item.owner.is_empty() || !matches!(item.kind, Kind::Method | Kind::Fn) {
+    // `$T::name` is reached as `Trait::name` or `i8::name`: no qualifier rules it out.
+    if item.owner.is_empty()
+        || item.owner.starts_with('$')
+        || !matches!(item.kind, Kind::Method | Kind::Fn)
+    {
         return None;
     }
     let combined = index.id(&format!("{}::{}", item.owner, item.name));

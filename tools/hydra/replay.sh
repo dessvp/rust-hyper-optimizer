@@ -16,10 +16,13 @@ SQL=$SCRATCH/a002b49c-f5e4-41b3-92b8-06deace1080c/scratchpad/sqlparser
 REDIS=$SCRATCH/09d15d10-8d62-49bb-8de6-2bb7489447df/scratchpad/mini-redis
 NUM=$SCRATCH/515081f5-c7e3-4217-a7b8-5c91fe2a0e83/scratchpad/trial/num-integer
 MEAS=$SCRATCH/8be05576-27b6-4722-ac51-535cfd15f6b2/scratchpad/measurements
+R5=$SCRATCH/763a63b9-e980-40fa-bdfb-0485455545d8/scratchpad
+NUM5=$R5/r5-macros/num-integer
+JSON=$R5/r5-perf/tinyjson
 
 # The lines of an answer that carry its counts: users, tests, places, the footer.
 summary() {
-    grep -E '^(used by|tests that reach|plan:|depth|impact|[0-9]+ items match|def )|^ctx |places in' |
+    grep -E '^(used by|tests that reach|plan:|depth|impact|[0-9]+ items match|def |path |hydra: )|^ctx |places in|lines in' |
         sed -E 's/^(def [^ ]+).*/\1/' | cut -c1-160
 }
 
@@ -48,3 +51,7 @@ ask "559 users, the enum" "$SQL" ctx Keyword
 ask "5 users exact" "$REDIS" ctx server::run
 ask "1 user, 13 tests" "$REDIS" ctx Db::new
 ask "macro + 6 tests call it" "$MEAS" ctx Measurement::get_appropriate_units
+ask "the blanket impl average.rs:56 included" "$NUM5" rename Average::average_floor avg_floor
+ask "the method impl_integer_for_isize! writes" "$NUM5" ctx i8::div_floor
+ask "bench -> parse -> parse_any -> parse_string" "$JSON" path bench/benches/parse.rs:6 JsonParser::parse_string
+ask "format!, push, String::new on the string path" "$JSON" allocs JsonParser::parse_string

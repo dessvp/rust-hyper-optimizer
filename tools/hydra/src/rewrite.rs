@@ -201,6 +201,7 @@ fn run_rule(repo: &Path, rule: &Rule, options: &Options<'_>, started: Instant) -
     if let Some(note) = note {
         write!(out, "\n{note}").ok();
     }
+    lints_brought(repo, &plan, &mut out);
     if options.repeat && plan.total > 0 {
         let promise = Promise {
             tests,
@@ -422,6 +423,53 @@ fn code_of(why: &str) -> &str {
         .map_or("", |(code, _)| code)
 }
 
+/// What clippy says now at the rewritten places, the lints capped while verifying: the gate
+/// counts these (`Self::MIN` on a crate whose minimum Rust is older brings
+/// `incompatible_msrv`). Said in one line, by lint.
+fn lints_brought(repo: &Path, plan: &Plan, out: &mut String) {
+    if plan.total == 0 {
+        return;
+    }
+    let lines: Vec<(String, usize, usize)> = plan
+        .rewritten
+        .iter()
+        .flat_map(|file| {
+            file.done
+                .places
+                .iter()
+                .map(move |place| (file.path.clone(), place.new_from.0, place.new_to.0))
+        })
+        .collect();
+    let Ok(found) = crate::check::lints_at(repo, &lines) else {
+        return;
+    };
+    if found.is_empty() {
+        write!(out, "\nthe rewritten places are lint-clean").ok();
+        return;
+    }
+    let mut by_lint: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (file, line, lint) in &found {
+        by_lint
+            .entry(lint.as_str())
+            .or_default()
+            .push(format!("{file}:{line}"));
+    }
+    let parts: Vec<String> = by_lint
+        .iter()
+        .map(|(lint, at)| {
+            let shown: Vec<&str> = at.iter().take(3).map(String::as_str).collect();
+            let more = if at.len() > shown.len() { " …" } else { "" };
+            format!("{} {lint} ({}{more})", at.len(), shown.join(" "))
+        })
+        .collect();
+    write!(
+        out,
+        "\nclippy now reports at the rewritten places, which the gate counts: {}",
+        parts.join(" · ")
+    )
+    .ok();
+}
+
 /// The reply after an applied rewrite: one line when everything went as Claude expected,
 /// with only what Claude did not foresee spelled out.
 fn answer(
@@ -463,6 +511,23 @@ fn answer(
             plan.broken_before
         )
         .ok();
+        // A file that did not compile before was never compiled with the rewrite either.
+        let unchecked: Vec<(&str, usize)> = plan
+            .rewritten
+            .iter()
+            .filter(|file| plan.broken_files.contains(&file.path) && !file.done.places.is_empty())
+            .map(|file| (file.path.as_str(), file.done.places.len()))
+            .collect();
+        if !unchecked.is_empty() {
+            let count: usize = unchecked.iter().map(|(_, n)| n).sum();
+            let files: Vec<&str> = unchecked.iter().map(|(path, _)| *path).collect();
+            writeln!(
+                out,
+                "{count} of the kept places are in files that did not compile before ({}): the compiler could not check them",
+                files.join(", ")
+            )
+            .ok();
+        }
     }
     if expect.is_none() {
         write!(
@@ -859,6 +924,7 @@ fn verify_rounds(
                     }
                 });
                 plan.broken_before = counts.values().sum();
+                plan.broken_files = counts.keys().map(|(file, _)| file.clone()).collect();
             }
         }
         if errors.is_empty() {
@@ -1592,6 +1658,8 @@ struct Plan {
     rules: usize,
     /// Compile errors the code had before the rewrite, and still has: not its doing.
     broken_before: usize,
+    /// The files those errors are in: places there were never compiled.
+    broken_files: std::collections::BTreeSet<String>,
     left_count: usize,
     rewritten: Vec<FilePlan>,
     broken: Vec<String>,
@@ -2419,7 +2487,8 @@ fn find_all(
                 ) else {
                     break;
                 };
-                let with = fill(replacement, &bound, source);
+                let template = reindent(replacement, indent_at(source, first.start));
+                let with = fill(&template, &bound, source);
                 // The replacement must fit where the match stood: one that binds more loosely
                 // (`y * 2` becoming `y + y` in `x - y * 2`) is put in parentheses.
                 let with = if is_statement(pattern)
@@ -2449,6 +2518,48 @@ fn find_all(
         }
         at = at.saturating_add(1);
     }
+}
+
+/// The leading whitespace of the line holding byte `at`.
+fn indent_at(source: &str, at: usize) -> &str {
+    let start = source
+        .get(..at)
+        .and_then(|head| head.rfind('\n'))
+        .map_or(0, |line| line.saturating_add(1));
+    let line = source.get(start..).unwrap_or("");
+    let width = line
+        .len()
+        .saturating_sub(line.trim_start_matches([' ', '\t']).len());
+    line.get(..width).unwrap_or("")
+}
+
+/// A multi-line replacement indented for its place: the lines after the first keep their
+/// indentation relative to each other, the least indented of them at the place's own.
+fn reindent(replacement: &str, base: &str) -> String {
+    let mut lines = replacement.split('\n');
+    let Some(first) = lines.next() else {
+        return replacement.to_owned();
+    };
+    let rest: Vec<&str> = lines.collect();
+    if rest.is_empty() {
+        return replacement.to_owned();
+    }
+    let width = |line: &str| line.len().saturating_sub(line.trim_start().len());
+    let least = rest
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| width(line))
+        .min()
+        .unwrap_or(0);
+    let mut out = String::from(first);
+    for line in rest {
+        out.push('\n');
+        if !line.trim().is_empty() {
+            out.push_str(base);
+            out.push_str(line.get(least..).unwrap_or_else(|| line.trim_start()));
+        }
+    }
+    out
 }
 
 /// A rule that starts with a keyword of a statement or an item (`for $x in $r $b`, `pub fn
@@ -3100,6 +3211,15 @@ mod tests {
         assert_eq!(
             apply("return $x ==>> return Ok($x)", source),
             "fn f(a: u8, b: u8) -> u8 { let x = a + b; match a { 1 => return Ok(x), _ => return Ok(b) } }\n"
+        );
+    }
+
+    #[test]
+    fn a_multi_line_replacement_takes_the_indentation_of_its_place() {
+        let source = "fn f() {\n        let x = old(1);\n}\n";
+        assert_eq!(
+            apply("old($a) ==>> {\n    let y = $a;\n    y\n}", source),
+            "fn f() {\n        let x = {\n            let y = 1;\n            y\n        };\n}\n"
         );
     }
 

@@ -55,6 +55,21 @@ pub(crate) fn run(repo: &Path, target: &str, source: &str, started: Instant) -> 
     let path = repo.join(&file.path);
     let original = std::fs::read_to_string(&path)?;
     let (head, tail) = span(&original, item);
+    // New text with no docs or attributes of its own replaces the item from its signature:
+    // its doc comment and attributes stay, and the answer says so.
+    let bare = source
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|first| {
+            let text = first.trim_start();
+            !(text.starts_with("///") || text.starts_with("#[") || text.starts_with("//"))
+        });
+    let kept_above = if bare && head < item.start {
+        item.start.saturating_sub(head)
+    } else {
+        0
+    };
+    let head = if kept_above > 0 { item.start } else { head };
     let head = restated_above(&original, head, source);
     let rewritten = splice(&original, head, tail, source);
     if let Err(error) = syn::parse_file(&rewritten) {
@@ -72,11 +87,16 @@ pub(crate) fn run(repo: &Path, target: &str, source: &str, started: Instant) -> 
     let mut out = String::new();
     write!(
         out,
-        "replaced {} {} at {}:{head}-{tail} ({} lines) with {new_lines} lines, now {head}-{new_tail}; the file parses {} · next: hydra_check",
+        "replaced {} {} at {}:{head}-{tail} ({} lines) with {new_lines} lines, now {head}-{new_tail}; the file parses{} {} · next: hydra_check",
         item.kind.name(),
         item.qualified(),
         file.path,
         tail.saturating_sub(head).saturating_add(1),
+        if kept_above > 0 {
+            format!("; its {kept_above} doc and attribute lines above are kept (the new text has none)")
+        } else {
+            String::new()
+        },
         elapsed(started)
     )
     .ok();

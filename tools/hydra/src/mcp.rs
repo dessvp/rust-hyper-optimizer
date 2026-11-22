@@ -39,6 +39,7 @@ Pick the tool by what you want, never cat/grep/sed/cargo by hand on Rust code:\n
 - the same change at many places: hydra_check lint= shapes=true, then one hydra_rewrite with several rules and expect='places=N tests' (accept=<code> takes the compiler's fix, repeat for nested places)\n\
 - rename: hydra_exact once, then hydra_rename\n\
 - is it right: hydra_check (compile and lint, placed), hydra_test target= (failures placed), hydra_mutants, then hydra_gate until GATE PASS\n\
+- is it fast: hydra_path from=<bench> to=<hot fn>, hydra_allocs target= (what allocates on the way), hydra_bench save=/against= (results, change, noise)\n\
 - hydra cannot do it: hydra_wish wanted= instead=\n\
 Every tool takes repo= for another repository. Answers say exact (rust-analyzer) or by name.";
 
@@ -131,7 +132,7 @@ struct Tool {
     args: &'static [(&'static str, &'static str, bool, &'static str)],
 }
 
-const TOOLS: [Tool; 22] = [
+const TOOLS: [Tool; 25] = [
     Tool {
         name: "hydra_ctx",
         about: "Everything before changing one Rust item: exact span and read window, what it uses, who uses it, tests that reach it and the cargo test line.",
@@ -293,7 +294,13 @@ const TOOLS: [Tool; 22] = [
         about: "Regex search with ripgrep's engine; every hit labelled with the item it sits in.",
         args: &[
             ("all", "boolean", false, "no limit on how much is listed"),
-            ("pattern", "string", true, "regular expression"),
+            (
+                "pattern",
+                "string",
+                true,
+                "regular expression (one with `()` is read as plain text)",
+            ),
+            ("literal", "boolean", false, "the pattern is plain text"),
             ("path", "string", false, "only under this path"),
         ],
     },
@@ -403,6 +410,57 @@ const TOOLS: [Tool; 22] = [
             ),
             ("kind", "string", false, "only items of this kind"),
             ("all", "boolean", false, "no limit on how much is listed"),
+        ],
+    },
+    Tool {
+        name: "hydra_path",
+        about: "The shortest chain of calls from one item to another, by name: from a benchmark or a test to the function it reaches, each step with its span.",
+        args: &[
+            (
+                "from",
+                "string",
+                true,
+                "where the chain starts (a bench fn, a test, an entry point)",
+            ),
+            ("to", "string", true, "the item it should reach"),
+        ],
+    },
+    Tool {
+        name: "hydra_allocs",
+        about: "The lines that allocate or copy (Vec::new, format!, clone, collect, to_string, Box::new, push …) in an item and in what it calls, by name, depth by depth: where to look on a hot path. A guide to read, not a profile.",
+        args: &[
+            ("target", "string", true, "the item, as hydra_ctx names it"),
+            (
+                "depth",
+                "integer",
+                false,
+                "calls down to follow (default 2)",
+            ),
+        ],
+    },
+    Tool {
+        name: "hydra_bench",
+        about: "Runs the criterion benchmarks: one line per result with its time, its change against the last run (or a saved baseline) and criterion's verdict; results whose spread is over 5% are marked NOISY.",
+        args: &[
+            (
+                "bench",
+                "string",
+                false,
+                "one bench target (benches/<name>.rs)",
+            ),
+            (
+                "filter",
+                "string",
+                false,
+                "only benchmarks whose name contains this",
+            ),
+            ("save", "string", false, "save this run as a named baseline"),
+            (
+                "against",
+                "string",
+                false,
+                "compare with this saved baseline",
+            ),
         ],
     },
     Tool {
@@ -645,8 +703,11 @@ fn asked(args: &Value) -> String {
 /// The tools that report on the repository as a whole: blast radius, crates, surface, design
 /// rules, mutation, change size, the wish list. `None` for a name that is none of them.
 fn more(name: &str, args: &Value, repo: &Path, started: Instant) -> Option<Result<String>> {
-    const MORE: [&str; 8] = [
+    const MORE: [&str; 11] = [
         "hydra_impact",
+        "hydra_path",
+        "hydra_allocs",
+        "hydra_bench",
         "hydra_graph",
         "hydra_map",
         "hydra_audit",
@@ -662,6 +723,28 @@ fn more(name: &str, args: &Value, repo: &Path, started: Instant) -> Option<Resul
 fn whole_repository(name: &str, args: &Value, repo: &Path, started: Instant) -> Result<String> {
     match name {
         "hydra_impact" => query::impact(repo, needed(args, "target")?, &options(args)?, started),
+        "hydra_path" => {
+            crate::perf::path(repo, needed(args, "from")?, needed(args, "to")?, started)
+        }
+        "hydra_allocs" => crate::perf::allocs(
+            repo,
+            needed(args, "target")?,
+            args.get("depth")
+                .and_then(Value::as_u64)
+                .and_then(|depth| usize::try_from(depth).ok())
+                .unwrap_or(2),
+            started,
+        ),
+        "hydra_bench" => crate::perf::bench(
+            repo,
+            &crate::perf::BenchOptions {
+                bench: text(args, "bench"),
+                filter: text(args, "filter"),
+                save: text(args, "save"),
+                against: text(args, "against"),
+            },
+            started,
+        ),
         "hydra_graph" => query::graph(
             repo,
             &query::Options {
@@ -793,6 +876,7 @@ fn run(name: &str, args: &Value, root: &Path, started: Instant) -> Result<String
                 path: text(args, "path").map(str::to_owned),
                 ignore_case: false,
                 rust_only: false,
+                literal: flag(args, "literal"),
                 budget: if flag(args, "all") {
                     0
                 } else {
