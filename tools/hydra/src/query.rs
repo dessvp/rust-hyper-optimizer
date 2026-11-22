@@ -437,7 +437,10 @@ pub(crate) fn impact(
         )
         .ok();
     }
-    budget.note(&mut out, "lower --depth, or --budget 0 for all");
+    budget.note(
+        &mut out,
+        "lower the depth, or all=true (--budget 0) for all",
+    );
     let total: usize = levels.iter().map(Vec::len).sum();
     footer(
         &mut out,
@@ -621,11 +624,43 @@ pub(crate) fn owner_to_name(index: &Index, item: &Item) -> Option<u32> {
     if item.kind != Kind::Method || item.owner.is_empty() {
         return None;
     }
-    let unique = index
-        .id(&item.name)
-        .is_some_and(|id| index.definitions(id).nth(1).is_none());
-    if unique && !COMMON_METHODS.contains(&item.name.as_str()) {
-        return None;
+    if COMMON_METHODS.contains(&item.name.as_str()) {
+        return index.id(&item.owner);
+    }
+    let Some(id) = index.id(&item.name) else {
+        return index.id(&item.owner);
+    };
+    // The only definition: the name alone says which method it is.
+    index.definitions(id).nth(1)?;
+    // A trait's method, called on whatever implements it: when no type has an inherent method
+    // of that name, every call by it goes through a trait, and may reach this impl.
+    let position = index.files.iter().enumerate().find_map(|(file_at, file)| {
+        file.items
+            .iter()
+            .position(|other| std::ptr::eq(other, item))
+            .map(|item_at| (file_at, item_at))
+    });
+    if let Some(trait_name) = position
+        .and_then(|at| trait_of(index, at))
+        .filter(|name| !name.is_empty())
+    {
+        let traits: HashSet<&str> = index
+            .files
+            .iter()
+            .flat_map(|file| file.items.iter())
+            .filter(|item| item.kind == Kind::Trait)
+            .map(|item| item.name.as_str())
+            .collect();
+        let all_of_trait = index.definitions(id).all(|(file_at, item_at)| {
+            item_at_of(index, file_at, item_at).is_some_and(|def| {
+                def.kind == Kind::Method
+                    && (traits.contains(def.owner.as_str())
+                        || trait_of(index, (file_at, item_at)).is_some_and(|t| !t.is_empty()))
+            })
+        }) && !trait_name.is_empty();
+        if all_of_trait {
+            return None;
+        }
     }
     index.id(&item.owner)
 }

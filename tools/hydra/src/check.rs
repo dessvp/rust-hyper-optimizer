@@ -137,10 +137,18 @@ impl Scope {
 }
 
 impl Focus {
+    /// The problem is of the lint asked for, by its exact name: `panic` is `clippy::panic`,
+    /// never `panic_in_result_fn` or `missing_panics_doc`.
     fn lint_holds(&self, problem: &Problem) -> bool {
-        self.lint
-            .as_deref()
-            .is_none_or(|lint| problem.text.contains(lint))
+        self.lint.as_deref().is_none_or(|lint| {
+            let code = problem
+                .text
+                .strip_prefix('[')
+                .and_then(|rest| rest.split(']').next())
+                .unwrap_or("");
+            let lint = lint.trim();
+            code == lint || code.rsplit("::").next() == Some(lint) && !lint.contains("::")
+        })
     }
 }
 
@@ -255,7 +263,7 @@ pub(crate) fn run(
         return shapes(repo, &parsed, &changed, focus, &scope, started);
     }
     let known = if focus.new {
-        keep_new(repo, &mut parsed, index.as_deref())?
+        keep_new(repo, &mut parsed, index.as_deref(), &scope)?
     } else {
         0
     };
@@ -287,8 +295,20 @@ fn problem_key(problem: &Problem, index: Option<&Index>) -> String {
 /// Drops from `parsed` the lint problems the last `--new` check of this repository had, records
 /// the current ones for next time, and says how many were dropped. Per file, item and words, as
 /// many as there were before are old; the rest are what the edit added.
-fn keep_new(repo: &Path, parsed: &mut Parsed, index: Option<&Index>) -> Result<usize> {
+fn keep_new(
+    repo: &Path,
+    parsed: &mut Parsed,
+    index: Option<&Index>,
+    scope: &Scope,
+) -> Result<usize> {
     let at = crate::state::dir_for(repo)?.join("check-last.tsv");
+    // No earlier answer to compare with: what the change touches is new, the rest was there.
+    let first = !at.exists();
+    let touched = |problem: &Problem| match scope {
+        Scope::Changed(spans) => spans.iter().any(|span| span.holds(problem)),
+        Scope::Item(span) => span.holds(problem),
+        Scope::Path(prefix) => problem.file.starts_with(prefix.as_str()),
+    };
     let mut before: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for line in std::fs::read_to_string(&at).unwrap_or_default().lines() {
         let count = before.entry(line.to_owned()).or_insert(0);
@@ -305,6 +325,14 @@ fn keep_new(repo: &Path, parsed: &mut Parsed, index: Option<&Index>) -> Result<u
         }
         let key = problem_key(&problem, index);
         now.push(key.clone());
+        if first {
+            if touched(&problem) {
+                kept.insert(problem);
+            } else {
+                hidden = hidden.saturating_add(1);
+            }
+            continue;
+        }
         match before.get_mut(&key) {
             Some(count) if *count > 0 => {
                 *count = count.saturating_sub(1);
@@ -640,6 +668,14 @@ fn suggested(message: &Value, repo: &Path) -> Vec<Suggested> {
         if spans.is_empty() {
             continue;
         }
+        let defeats = spans.iter().any(|span| {
+            span.get("suggested_replacement")
+                .and_then(Value::as_str)
+                .is_some_and(defeats_the_rules)
+        });
+        if defeats {
+            continue; // the gate forbids what it would write: never offered, never accepted
+        }
         let confident = spans.iter().all(|span| {
             matches!(
                 span.get("suggestion_applicability").and_then(Value::as_str),
@@ -683,10 +719,29 @@ fn suggestion(message: &Value) -> Option<&str> {
         .find_map(|span| span.get("suggested_replacement")?.as_str())
 }
 
+/// A compiler suggestion that would bring back what the kit forbids: an `unwrap`, a swallowed
+/// result, a panic, a cast. Relayed, it would undo the burn-down it was asked about.
+pub(crate) fn defeats_the_rules(text: &str) -> bool {
+    [
+        ".unwrap()",
+        "unwrap().",
+        ".expect(",
+        "let _ =",
+        "panic!",
+        "unreachable!",
+        "todo!",
+        " as ",
+    ]
+    .iter()
+    .any(|bad| text.contains(bad))
+        || text.trim() == "unwrap()"
+}
+
 /// A short single-line suggestion, shown as the gate shows it.
 fn fix_text(fix: Option<&str>) -> String {
     match fix {
         None => String::new(),
+        Some(fix) if defeats_the_rules(fix) => String::new(),
         Some(fix) if fix.contains('\n') || fix.chars().count() > 80 => String::new(),
         Some("") => String::from("  → remove"),
         Some(fix) => format!("  → `{fix}`"),
@@ -716,13 +771,11 @@ fn report(
             .copied()
             .filter(|p| p.file.starts_with(prefix.as_str()))
             .collect();
-        // Every lint here, also when one is asked for: the next one to burn down is a choice.
-        let every = if focus.lint.is_some() {
-            " (every lint)"
-        } else {
-            ""
-        };
-        lines.push(format!("under {prefix}{every}: {}", per_lint(&in_path)));
+        // Every lint here, to choose the next one to burn down; with one asked for, the summary
+        // line counts it and this would only be noise.
+        if focus.lint.is_none() {
+            lines.push(format!("under {prefix}: {}", per_lint(&in_path)));
+        }
     }
     let (mut mine, others): (Vec<&Problem>, Vec<&Problem>) = warnings
         .into_iter()

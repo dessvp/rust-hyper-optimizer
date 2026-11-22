@@ -920,6 +920,39 @@ the code already proves in range, and with a cast inside a `const fn`. `check --
 its last full answer while the code does not compile, so the check after the fix does not call
 every old problem new. Still open: `repeat` with `at`.
 
+**Round two** (2026-11-22): fresh sessions on `Peternator7/strum` (a four-crate workspace,
+arithmetic 5 to 0 and indexing 6 to 0, ending in `GATE PASS (ratchet: 163 lint problems left)
+· … · test ok(167)`) and `chyh1990/yaml-rust` (`unwrap_used` 21 to 0 and `expect_used` 1 to 0
+with 16 new error-path tests, ending in `GATE PASS (ratchet: 530 lint problems left) · … ·
+test ok(162)`), 25 wishes between them. What changed:
+
+- The worst: both sessions were served the previous build while the new one was built, and
+  `hydra_edit insert=after` from that build replaced the item instead. Every tool now refuses
+  an argument it does not take (`nothing done: hydra_edit takes no …`), a test keeps every
+  argument a tool reads in its schema (`hydra_check` had never declared `target`, `all` or
+  `base`), and a build served while a newer one is built says so in every answer.
+- A rewrite's `tests pass` now says how many and how they were built (`167 tests passed, built
+  with lints capped (the gate builds them with its lints)`): on strum the gate's own test
+  build failed on a lint hydra had capped.
+- `lint=panic` matches `clippy::panic` only, not `panic_in_result_fn`; with a lint asked for,
+  the every-lint header is gone.
+- The engine: a `pub` after an attribute or doc comment starts an item (it was "inside a
+  larger expression"); nothing matches inside `quote!` templates; `x.unwrap().len()` becomes
+  `x?.len()`; "left for you" counts a line once.
+- `hydra_edit delete=true` removes an item with its docs and attributes; compiler suggestions
+  that would bring back what the kit forbids (`unwrap()`, `let _ =`, a cast) are neither
+  shown nor accepted.
+- The after-edit hook takes its first baseline from the items the change touches, stays
+  quiet after a plan-only rewrite or rename, and cuts on whole lines.
+- `hydra_test` on a test function runs that test. By name, a method no type defines as an
+  inherent method is reached through its trait: on yaml-rust, `YamlLoader::on_event` went from
+  no user and no test to 7 users and 29 tests.
+- Shapes keep item keywords (`pub struct $a`) and show a whole-item span by its head.
+- The gate's test step shows the errors that stopped a test build before any warning.
+
+Still open: tests that reach proc-macro code through a `#[derive]` in another crate, `repeat`
+with `at`, and by-name callers in a child module file (iso8601) not reproduced yet.
+
 **What Claude could not get is recorded.** `hydra_wish` takes what Claude wanted and what it
 did instead; the server also notes every call it refused or answered with nothing (`0 items`,
 `no item matches`). Both go to one local log in hydra's state directory, and `hydra wishes`
@@ -935,7 +968,7 @@ lifetime). rust-analyzer's own structural search and replace (`ssr`) was tried: 
 rust-analyzer on `similar` and finds no files in a fresh scaffold, so `hydra rename` uses the
 exact index instead.
 
-**Tests.** 132 unit tests, held to the same lints as the template, `unsafe` included: denied
+**Tests.** 137 unit tests, held to the same lints as the template, `unsafe` included: denied
 everywhere but the one module, which carries an `#[expect]` with its reason.
 
 ## Design rules the gate refuses to skip
@@ -992,7 +1025,7 @@ project's first full gate takes about a minute. Measured on one machine (10 core
 | `scripts/adopt.sh` | Put an existing repository under the gate, with a ratchet |
 | `scripts/update-project.sh` | Bring an existing project's rules (`AGENTS.md`) and reference pages up to this kit. Never its code or the gate's policy; `--check` only reports |
 | `scripts/install-claude.sh` | Register the skill, the hooks and the standing rule in `~/.claude` (`--status`, `--uninstall`) |
-| `scripts/test-enforcement.sh` | 201 checks of the hooks, the installer and the gate's bookkeeping, run in a sandbox |
+| `scripts/test-enforcement.sh` | 202 checks of the hooks, the installer and the gate's bookkeeping, run in a sandbox |
 | `scripts/test-backstop.sh` | 12 checks of the pre-push hook against a real bare remote |
 | `scripts/test-rules.sh` | 15 checks that the gate's design rules and `hydra audit` agree on a scaffold, clean and broken |
 | `scripts/hydra` | The kit's local speed tool, built from `tools/hydra` on first use and after any change to its source, then run. Parallel and cached; it writes nothing into a repository |
@@ -1123,8 +1156,8 @@ Run on macOS (Apple silicon) with Rust 1.100.0 on 2026-11-20, unless a line says
   benchmark build, format); the Postgres tests, `cargo deny`, Kani and fuzzing were last
   run on it the day before.
 - **The self-test as documented** (2026-11-21): `scripts/selftest.sh` without arguments
-  passes from a cold start: 201 enforcement checks, 55 update checks, 15 rule checks, 12
-  backstop checks, 132 hydra tests, every scaffold kind formatted and through the fast gate,
+  passes from a cold start: 202 enforcement checks, 55 update checks, 15 rule checks, 12
+  backstop checks, 137 hydra tests, every scaffold kind formatted and through the fast gate,
   17 snippets with every pin. Until this date a
   default run failed at its last step: the probe crate was built under the temporary
   folder with a space in its name, and jemalloc's `configure` refuses such a path. The

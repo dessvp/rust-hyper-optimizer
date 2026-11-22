@@ -23,6 +23,12 @@ pub(crate) fn run(
     base: Option<&str>,
     started: Instant,
 ) -> Result<String> {
+    // A test itself is run, not searched for: its own crate, filtered to its name.
+    if let Some(target) = target
+        && let Some(args) = a_test_itself(repo, target)
+    {
+        return execute(repo, &[args], started);
+    }
     let named = match target {
         Some(target) => {
             let options = crate::query::Options {
@@ -47,10 +53,43 @@ pub(crate) fn run(
             }
         ));
     }
+    execute(repo, &commands, started)
+}
+
+/// The arguments that run `target` alone when it is a test function.
+fn a_test_itself(repo: &Path, target: &str) -> Option<Vec<String>> {
+    let index = crate::query::open(repo).ok()?;
+    let options = crate::query::Options {
+        path: None,
+        kind: None,
+        budget: 0,
+        depth: 0,
+    };
+    let [(file_at, item_at)] = crate::ctx::resolve(&index, target, &options)[..] else {
+        return None;
+    };
+    let file = index.files.get(file_at)?;
+    let item = file.items.get(item_at)?;
+    if !item.test_fn {
+        return None;
+    }
+    let crates = crate::query::crates(repo);
+    let mut args = Vec::new();
+    if let Some(krate) = crate::query::owner_of(&crates, &file.path) {
+        args.push("-p".to_owned());
+        args.push(krate.name.clone());
+    }
+    args.push("--".to_owned());
+    args.push(item.name.clone());
+    Some(args)
+}
+
+/// Runs each `cargo test` argument list and answers with the totals and the placed failures.
+fn execute(repo: &Path, commands: &[Vec<String>], started: Instant) -> Result<String> {
     let mut total = Tally::default();
     let mut failures: Vec<Failure> = Vec::new();
     let mut broken: Vec<String> = Vec::new();
-    for args in &commands {
+    for args in commands {
         let output = std::process::Command::new("cargo")
             .current_dir(repo)
             .arg("test")
@@ -150,6 +189,11 @@ impl Tally {
         self.failed = self.failed.saturating_add(other.failed);
         self.ignored = self.ignored.saturating_add(other.ignored);
     }
+}
+
+/// How many tests passed, over every `test result:` line of a run.
+pub(crate) fn passed(text: &str) -> usize {
+    tally(text).passed
 }
 
 /// The sum of every `test result:` line.

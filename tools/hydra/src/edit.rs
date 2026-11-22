@@ -285,6 +285,80 @@ pub(crate) fn run_from(repo: &Path, target: &str, from: &str, started: Instant) 
     run(repo, target, &source, started)
 }
 
+/// Removes the item `target` names, its doc comments and attributes with it, and one blank
+/// line after it so no gap of two is left. The file is parse-checked before it is written.
+pub(crate) fn delete(repo: &Path, target: &str, started: Instant) -> Result<String> {
+    if !repo.join("gate.sh").is_file() {
+        return Err(Error::usage(
+            "this repository is not under the gate: adopt it first (scripts/adopt.sh), then edit",
+        ));
+    }
+    let index = query::open_items(repo)?;
+    let options = query::Options {
+        path: None,
+        kind: None,
+        budget: 0,
+        depth: 0,
+    };
+    let found = crate::ctx::resolve(&index, target, &options);
+    let [(file_at, item_at)] = found.as_slice() else {
+        return Err(Error::usage(&format!(
+            "{} items match {target}: name exactly one (Owner::name, or path:line)",
+            found.len()
+        )));
+    };
+    let (Some(file), Some(item)) = (
+        index.files.get(*file_at),
+        index
+            .files
+            .get(*file_at)
+            .and_then(|f| f.items.get(*item_at)),
+    ) else {
+        return Err(Error::usage("the item is gone from the index"));
+    };
+    if item.kind == Kind::Variant {
+        return Err(Error::usage("a variant is edited through its enum"));
+    }
+    let original = std::fs::read_to_string(repo.join(&file.path))?;
+    let (head, tail) = span(&original, item);
+    let blank_after = original
+        .lines()
+        .nth(usize::try_from(tail).unwrap_or(usize::MAX))
+        .is_some_and(|line| line.trim().is_empty());
+    let last = if blank_after {
+        tail.saturating_add(1)
+    } else {
+        tail
+    };
+    let rewritten: String = original
+        .split_inclusive('\n')
+        .enumerate()
+        .filter(|(at, _)| {
+            let number = u32::try_from(*at).unwrap_or(u32::MAX).saturating_add(1);
+            number < head || number > last
+        })
+        .map(|(_, line)| line)
+        .collect();
+    if let Err(error) = syn::parse_file(&rewritten) {
+        let pos = error.span().start();
+        return Err(Error::usage(&format!(
+            "nothing written: {} would not parse at line {}:{} without it ({error})",
+            file.path,
+            pos.line,
+            pos.column.saturating_add(1)
+        )));
+    }
+    write_aside(&repo.join(&file.path), &rewritten)?;
+    Ok(format!(
+        "deleted {} {} at {}:{head}-{tail} ({} lines); the file parses {} · next: hydra_check (its users, if any, no longer compile)",
+        item.kind.name(),
+        item.qualified(),
+        file.path,
+        tail.saturating_sub(head).saturating_add(1),
+        elapsed(started)
+    ))
+}
+
 /// The command-line form of an insertion.
 pub(crate) fn insert_from(
     repo: &Path,
@@ -316,6 +390,21 @@ mod tests {
         std::fs::write(dir.join("src/lib.rs"), SOURCE).unwrap();
         std::fs::write(dir.join("gate.sh"), "#!/bin/sh\n").unwrap();
         dir
+    }
+
+    #[test]
+    fn an_item_is_deleted_with_its_docs_attributes_and_one_blank_line() {
+        let dir = repo("edit-delete");
+        let out = super::delete(&dir, "price", Instant::now()).unwrap();
+        assert!(
+            out.starts_with("deleted fn price at src/lib.rs:3-7 (5 lines)"),
+            "{out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+            "//! A crate.\n\npub fn quote() -> u8 {\n    price(1)\n}\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

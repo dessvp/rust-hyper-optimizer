@@ -111,6 +111,8 @@ mcp_repo_call() { jq -cn --arg t "$1" --arg c "$2" --arg r "$3" '{hook_event_nam
 check "a hydra rewrite from a gated session into an ungated repo is denied" "deny:adopt.sh" "$(run pre "$(mcp_repo_call mcp__hydra__hydra_rewrite "$G" "$U")")"
 check "a hydra rewrite from an ungated session into a gated repo is allowed" "allow" "$(run pre "$(mcp_repo_call mcp__hydra__hydra_rewrite "$U" "$G")")"
 check "a hydra edit whose repo is no directory is denied" "deny:no directory" "$(run pre "$(mcp_repo_call mcp__hydra__hydra_edit "$G" "$G/nowhere")")"
+post_plan() { jq -cn --arg t "$1" --arg c "$2" --argjson a "$3" '{hook_event_name: "PostToolUse", tool_name: $t, tool_input: {rule: "x", apply: $a}, cwd: $c, session_id: "s1"}'; }
+check "a plan-only hydra rewrite is not checked after" "allow" "$(run post "$(post_plan mcp__hydra__hydra_rewrite "$G" false)")"
 check "hydra's read-only tools are not the guard's business" "allow" "$(run pre "$(mcp_call mcp__hydra__hydra_ctx "$U")")"
 check "after an edit to a non-Rust file, the post hook says nothing" "allow" "$(run post "$(post_call Edit "$G/notes.md" "$G")")"
 check "after an edit in an ungated repo, nothing either" "allow" "$(run post "$(post_call Edit "$U/src/lib.rs" "$U")")"

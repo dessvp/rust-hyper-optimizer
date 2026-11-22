@@ -103,7 +103,7 @@ fn main() -> ExitCode {
 const USAGE: &str = "usage: hydra fp [repo] | map [repo] [--path P] [--grep T] [--budget N] | audit [repo] | count <target> [repo] | \
 check [repo] [--target ITEM] [--path P] [--lint L [--shapes]] [--new] [--budget N] [--base <branch>] | split <target> [repo] [--files] | gate [repo] [--fast] [--no-fix] | \
 brief [repo] [--base B] | ctx <name|path:line> [repo] | index [repo] | find <name> [repo] | refs <name> [repo] | outline <file|dir> [repo] | impact <name> [repo] [--depth N] | \
-graph [repo] | grep <pattern> [repo] [-i] [--rs] | exact [repo] | edit <item|file.rs> <file|-> [repo] [--insert after|before|end] | mcp | rename <item> <new> [repo] [--apply] | rewrite '<pattern> ==>> <replacement>' [repo] [--path P] [--at 'F:L,L …'] [--expect 'places=N … tests'] [--accept 'E0689 …'|all] [--repeat] [--apply] | rewrite --restore [repo] | mutants [repo] | test [repo] [--target ITEM] [--base B] | wishes  (query options: --path P --kind K --budget N)";
+graph [repo] | grep <pattern> [repo] [-i] [--rs] | exact [repo] | edit <item|file.rs> <file|-> [repo] [--insert after|before|end] | edit <item> --delete [repo] | mcp | rename <item> <new> [repo] [--apply] | rewrite '<pattern> ==>> <replacement>' [repo] [--path P] [--at 'F:L,L …'] [--expect 'places=N … tests'] [--accept 'E0689 …'|all] [--repeat] [--apply] | rewrite --restore [repo] | mutants [repo] | test [repo] [--target ITEM] [--base B] | wishes  (query options: --path P --kind K --budget N)";
 
 /// `hydra <command> --help`: that command's usage, from the one list of them.
 fn help(command: &str) -> Result<Report> {
@@ -291,23 +291,7 @@ fn act<'a>(
             let repo = repo_arg(parsed.positional.first().copied())?;
             brief::run(&repo, parsed.value("--base"), started).map(Report::ok)
         }
-        "edit" => {
-            let parsed = Parsed::read(it, &["--insert"], &[])?;
-            let (Some(target), Some(from)) = (parsed.positional.first(), parsed.positional.get(1))
-            else {
-                return Err(Error::usage(
-                    "edit <item|file.rs> <file with the new text, or -> [repo] [--insert after|before|end]",
-                ));
-            };
-            let repo = repo_arg(parsed.positional.get(2).copied())?;
-            match parsed.value("--insert") {
-                Some(at) => {
-                    edit::insert_from(&repo, target, edit::Insert::parse(at)?, from, started)
-                        .map(Report::ok)
-                }
-                None => edit::run_from(&repo, target, from, started).map(Report::ok),
-            }
-        }
+        "edit" => edit_command(it, started),
         "rename" => {
             let parsed = Parsed::read(it, &[], &["--apply"])?;
             let (Some(target), Some(new)) = (parsed.positional.first(), parsed.positional.get(1))
@@ -334,6 +318,30 @@ fn act<'a>(
             .map(Report::ok)
         }
         other => Err(Error::usage(&format!("unknown command: {other}"))),
+    }
+}
+
+/// `edit <item|file.rs> <file|-> [repo] [--insert after|before|end]`, or `edit <item> --delete`.
+fn edit_command<'a>(it: impl Iterator<Item = &'a str>, started: Instant) -> Result<Report> {
+    let parsed = Parsed::read(it, &["--insert"], &["--delete"])?;
+    if parsed.flag("--delete") {
+        let target = parsed
+            .positional
+            .first()
+            .ok_or_else(|| Error::usage("edit <item> --delete [repo]"))?;
+        let repo = repo_arg(parsed.positional.get(1).copied())?;
+        return edit::delete(&repo, target, started).map(Report::ok);
+    }
+    let (Some(target), Some(from)) = (parsed.positional.first(), parsed.positional.get(1)) else {
+        return Err(Error::usage(
+            "edit <item|file.rs> <file with the new text, or -> [repo] [--insert after|before|end]",
+        ));
+    };
+    let repo = repo_arg(parsed.positional.get(2).copied())?;
+    match parsed.value("--insert") {
+        Some(at) => edit::insert_from(&repo, target, edit::Insert::parse(at)?, from, started)
+            .map(Report::ok),
+        None => edit::run_from(&repo, target, from, started).map(Report::ok),
     }
 }
 

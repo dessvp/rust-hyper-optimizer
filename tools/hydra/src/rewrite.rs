@@ -1314,7 +1314,8 @@ fn cargo_test(repo: &Path) -> Result<Tested> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let failed = failed_tests(&stdout);
     if !failed.is_empty() || output.status.success() {
-        return Ok(Tested { failed, note: None });
+        let note = Some(ran(crate::test::passed(&stdout)));
+        return Ok(Tested { failed, note });
     }
     let why = String::from_utf8_lossy(&output.stderr);
     if finalize_only(&why) {
@@ -1329,6 +1330,12 @@ fn cargo_test(repo: &Path) -> Result<Tested> {
         failed: vec![format!("(no test named) {first}")],
         note: None,
     })
+}
+
+/// What a passing test run covered, said with how it was built: lints capped, so a lint the
+/// gate denies in a test target is the gate's to report, not this answer's.
+fn ran(passed: usize) -> String {
+    format!("{passed} tests passed, built with lints capped (the gate builds them with its lints)")
 }
 
 /// The failure is only cargo's manifest lints, which run after every crate compiled.
@@ -1400,7 +1407,7 @@ fn test_binaries(repo: &Path) -> Result<Tested> {
             note: None,
         });
     }
-    let failed: Vec<String> = {
+    let runs: Vec<(Vec<String>, usize)> = {
         use rayon::prelude::*;
         binaries
             .par_iter()
@@ -1416,22 +1423,25 @@ fn test_binaries(repo: &Path) -> Result<Tested> {
                     .output()
                 {
                     Ok(run) => {
-                        let mut failed = failed_tests(&String::from_utf8_lossy(&run.stdout));
+                        let text = String::from_utf8_lossy(&run.stdout);
+                        let mut failed = failed_tests(&text);
                         if failed.is_empty() && !run.status.success() {
                             failed.push(format!("(no test named) {executable} failed"));
                         }
-                        failed
+                        (failed, crate::test::passed(&text))
                     }
-                    Err(error) => vec![format!("(no test named) {executable}: {error}")],
+                    Err(error) => (vec![format!("(no test named) {executable}: {error}")], 0),
                 }
             })
-            .flatten()
-            .collect()
+            .collect::<Vec<_>>()
     };
+    let passed: usize = runs.iter().map(|(_, passed)| passed).sum();
+    let failed: Vec<String> = runs.into_iter().flat_map(|(failed, _)| failed).collect();
     Ok(Tested {
         failed,
         note: Some(format!(
-            "doc tests not run: the project's [lints.cargo] stop cargo before them, so hydra ran the {} test binaries itself; the gate runs the rest",
+            "{}; doc tests not run: the project's [lints.cargo] stop cargo before them, so hydra ran the {} test binaries itself and the gate runs the rest",
+            ran(passed),
             binaries.len()
         )),
     })
@@ -1565,7 +1575,9 @@ fn plan(repo: &Path, rule: &Rule, scope: &Scope<'_>, adjust: &Adjust) -> Result<
     };
     for (path, source, done) in done {
         let file_path = path;
-        plan.left_count = plan.left_count.saturating_add(done.left.len());
+        let lines: std::collections::BTreeSet<usize> =
+            done.left.iter().map(|(line, _)| *line).collect();
+        plan.left_count = plan.left_count.saturating_add(lines.len());
         let mut seen_lines = std::collections::BTreeSet::new();
         for (line, text) in done
             .left
@@ -2197,7 +2209,10 @@ fn find_all(
                 skipped.push((first.start, last.end));
             }
         }
-        if let Some(tok) = tokens.get(at) {
+        // A `quote! { … }` body is a template of generated code, not code: no rule applies there.
+        if let Some(tok) = tokens.get(at)
+            && !is_template(tokens, at)
+        {
             find_all(&tok.inner, pattern, replacement, source, out, skipped);
         }
         at = at.saturating_add(1);
@@ -2376,6 +2391,29 @@ fn stands_alone(tokens: &[Tok], at: usize, used: usize) -> bool {
     fits(tokens, at, used, top)
 }
 
+/// Whether the group at `at` is the body of a code template macro: `quote!`, `quote_spanned!`,
+/// `parse_quote!`, `parse_quote_spanned!`.
+fn is_template(tokens: &[Tok], at: usize) -> bool {
+    let bang = at.checked_sub(1).and_then(|at| tokens.get(at));
+    let name = at.checked_sub(2).and_then(|at| tokens.get(at));
+    matches!(bang.map(|tok| &tok.tree), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+        && matches!(name.map(|tok| &tok.tree), Some(TokenTree::Ident(ident)) if matches!(ident.to_string().as_str(), "quote" | "quote_spanned" | "parse_quote" | "parse_quote_spanned"))
+}
+
+/// Whether the token before `at` closes an attribute, `#[…]` or `#![…]` (doc comments are
+/// attributes too): what follows it is an item or a statement of its own.
+fn is_attribute(tokens: &[Tok], at: usize) -> bool {
+    let Some(group_at) = at.checked_sub(1) else {
+        return false;
+    };
+    let bracket = matches!(tokens.get(group_at).map(|tok| &tok.tree), Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Bracket);
+    let punct = |at: Option<usize>, c: char| matches!(at.and_then(|at| tokens.get(at)).map(|tok| &tok.tree), Some(TokenTree::Punct(p)) if p.as_char() == c);
+    let one_before = group_at.checked_sub(1);
+    bracket
+        && (punct(one_before, '#')
+            || (punct(one_before, '!') && punct(one_before.and_then(|at| at.checked_sub(1)), '#')))
+}
+
 /// The loosest binding at the top of a piece of source text, as `top_binding` counts it.
 fn binding_of_text(text: &str) -> u8 {
     TokenStream::from_str(text).map_or(0, |stream| top_binding(&flatten(stream)))
@@ -2389,7 +2427,8 @@ fn fits(tokens: &[Tok], at: usize, used: usize, top: u8) -> bool {
     // arguments, an index), never start an expression of their own. A `{…}` block before them
     // ends a statement instead.
     let before = at.checked_sub(1).and_then(|prev| tokens.get(prev));
-    let block_before = matches!(before.map(|tok| &tok.tree), Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace);
+    let block_before = matches!(before.map(|tok| &tok.tree), Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace)
+        || is_attribute(tokens, at);
     if !block_before && ends_operand(before) {
         return false;
     }
@@ -2426,11 +2465,19 @@ fn fits(tokens: &[Tok], at: usize, used: usize, top: u8) -> bool {
             let (op, _) = op_from(tokens, end);
             match op.as_str() {
                 ";" | "," | "=>" => true,
+                // `x.unwrap().len()`: a method or `?` on a match that is itself postfix binds to
+                // all of it, so `x?.len()` means the same.
+                "." | "?" if top >= POSTFIX => true,
                 _ => binding(&op).is_some_and(|power| power < top || (power == top && power != 1)),
             }
         }
         Some(TokenTree::Ident(ident)) => ident != "as" || top >= 13,
         // A block after a condition; not after a bare name, which could open a struct literal.
+        Some(TokenTree::Group(group))
+            if top >= POSTFIX && group.delimiter() == Delimiter::Bracket =>
+        {
+            true
+        }
         Some(TokenTree::Group(group)) => {
             group.delimiter() == Delimiter::Brace
                 && !matches!(
@@ -3477,6 +3524,34 @@ mod tests {
         assert_eq!(
             done.text,
             "fn f() {\n    let mut mon: i32 = 0;\n    mon = mon.saturating_add(1);\n}\n"
+        );
+    }
+
+    #[test]
+    fn attributes_templates_and_postfix_receivers_are_judged_as_rust_reads_them() {
+        let unwrap = "$a.unwrap() ==>> $a?";
+        assert_eq!(
+            apply(unwrap, "let n = s.parse().unwrap().len();"),
+            "let n = s.parse()?.len();"
+        );
+        assert_eq!(
+            apply(unwrap, "let c = v.first().unwrap()[0];"),
+            "let c = v.first()?[0];"
+        );
+        // `a + b.unwrap()` is still only `b.unwrap()`, and `(a + b).unwrap()` is a group.
+        assert_eq!(apply(unwrap, "let n = a + b.unwrap();"), "let n = a + b?;");
+        let restrict = "pub fn ==>> pub(crate) fn";
+        assert_eq!(
+            apply(
+                restrict,
+                "/// Doc.\n#[must_use]\npub fn f() {}\n#![allow(x)]\npub fn g() {}"
+            ),
+            "/// Doc.\n#[must_use]\npub(crate) fn f() {}\n#![allow(x)]\npub(crate) fn g() {}"
+        );
+        let add = "$a + $b ==>> $a.saturating_add($b)";
+        assert_eq!(
+            apply(add, "let t = quote! { #a + #b };\nlet n = a + b;"),
+            "let t = quote! { #a + #b };\nlet n = a.saturating_add(b);"
         );
     }
 

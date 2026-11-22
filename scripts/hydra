@@ -31,7 +31,7 @@ if [ -x "$CURRENT" ]; then
     if [ "${1:-}" = "mcp" ] && [ "${HYDRA_REBUILD:-}" != "now" ]; then
         mkdir -p "$CACHE"
         (HYDRA_REBUILD=now nohup "$0" --help >"$CACHE/rebuild.log" 2>&1 &)
-        exec "$CURRENT" "$@"
+        HYDRA_STALE=1 exec "$CURRENT" "$@"
     fi
 fi
 # Slow path: name the build by the sources' content, build it if it does not exist yet. A mark

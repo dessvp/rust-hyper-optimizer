@@ -33,7 +33,7 @@ command -v jq >/dev/null 2>&1 || {
 [ "${RUST_GUARD:-on}" = "off" ] && exit 0
 
 CWD="" SESSION="none" TOOL="" FILE="" CMD="" ACTIVE="false" PROMPT="" LIMIT=""
-eval "$(jq -r '@sh "CWD=\(.cwd // "") SESSION=\((.session_id // "none") | gsub("[^A-Za-z0-9._-]"; "_")) TOOL=\(.tool_name // "") FILE=\(.tool_input.file_path // .tool_input.notebook_path // "") CMD=\((.tool_input.command // "")[0:4000]) ACTIVE=\(.stop_hook_active // false) PROMPT=\((.prompt // "")[0:2000]) LIMIT=\(.tool_input.limit // "") HREPO=\(.tool_input.repo // "")"' 2>/dev/null)"
+eval "$(jq -r '@sh "CWD=\(.cwd // "") SESSION=\((.session_id // "none") | gsub("[^A-Za-z0-9._-]"; "_")) TOOL=\(.tool_name // "") FILE=\(.tool_input.file_path // .tool_input.notebook_path // "") CMD=\((.tool_input.command // "")[0:4000]) ACTIVE=\(.stop_hook_active // false) PROMPT=\((.prompt // "")[0:2000]) LIMIT=\(.tool_input.limit // "") HREPO=\(.tool_input.repo // "") APPLIED=\(.tool_input.apply // false)"' 2>/dev/null)"
 [ -n "$CWD" ] || CWD="${CLAUDE_PROJECT_DIR:-$PWD}"
 case "$CWD" in ?*/) CWD="${CWD%/}" ;; esac
 
@@ -572,6 +572,10 @@ do_post() {
     [ -n "$KIT" ] || exit 0
     case "$TOOL" in
         mcp__hydra__hydra_edit | mcp__hydra__hydra_rename | mcp__hydra__hydra_rewrite)
+            # A plan wrote nothing: there is nothing new to check.
+            case "$TOOL" in
+                mcp__hydra__hydra_rename | mcp__hydra__hydra_rewrite) [ "$APPLIED" = "true" ] || exit 0 ;;
+            esac
             hydra_target && gate_root "$R" && root="$R"
             ;;
         Edit | Write | MultiEdit)
@@ -586,8 +590,9 @@ do_post() {
     out="$("$KIT/scripts/hydra" check "$root" --new --budget 15 2>/dev/null)" && exit 0
     [ -n "$out" ] || exit 0
     # A context field holds at most 10,000 characters; the answer is kept far below that.
+    # Whole lines only: a problem cut in the middle reads as a different one.
     context PostToolUse "hydra check after this edit (fix these before going on):
-$(printf '%s' "$out" | head -c 2000)"
+$(printf '%s\n' "$out" | awk '{ n += length($0) + 1; if (n > 2000) { print "… (more: hydra check)"; exit } print }')"
 }
 
 case "$EVENT" in

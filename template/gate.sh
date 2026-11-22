@@ -572,7 +572,14 @@ count_passed() {
 }
 
 show_test_failures() {
-    # Drop the noise of passing tests; keep failures, panics and compile errors.
+    # Drop the noise of passing tests; keep failures, panics and compile errors. When the tests
+    # did not even build, the errors come first and the warnings go: a screen of warnings must
+    # never hide the error that stopped the build.
+    if grep -qE '^error(\[|:)' "$1"; then
+        awk '/^warning(\[|:)/ { skip = 1; next } /^error(\[|:)/ { skip = 0 } /^[[:space:]]*$/ { skip = 0 } !skip' "$1" |
+            grep -v '^[[:space:]]*$' | head -150
+        return
+    fi
     grep -vE '^(running [0-9]+ tests?|test result: ok\..*|[.iF]+( [0-9]+/[0-9]+)?|Testing .*|Success)$' "$1" |
         grep -v '^[[:space:]]*$' | head -150
 }

@@ -14,11 +14,26 @@ use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 /// Keywords stay what they are: they are the structure, not an operand.
 const KEYWORDS: &[&str] = &[
     "as", "break", "const", "continue", "else", "fn", "for", "if", "in", "let", "loop", "match",
-    "move", "mut", "ref", "return", "static", "unsafe", "where", "while", "async", "await",
+    "move", "mut", "ref", "return", "static", "unsafe", "where", "while", "async", "await", "pub",
+    "crate", "struct", "enum", "trait", "type", "use", "mod", "impl", "extern", "dyn", "super",
 ];
+
+/// Lines above which a span is a whole item (`panic_in_result_fn` marks a function): its head
+/// is the shape, up to the body.
+const ITEM_LINES: usize = 3;
 
 /// The rewrite pattern of one piece of source; `None` when it is not Rust tokens.
 pub(crate) fn of(text: &str) -> Option<String> {
+    if text.lines().count() > ITEM_LINES {
+        let head = text
+            .split('{')
+            .next()
+            .unwrap_or(text)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Some(format!("item: {head} {{ … }}"));
+    }
     let stream = TokenStream::from_str(text).ok()?;
     let mut holes = 0_usize;
     let mut out = String::new();
@@ -263,6 +278,17 @@ mod tests {
         assert_eq!(
             of("nanos += mult * (b[idx] as char).to_digit(10).ok_or(E::X)?").as_deref(),
             Some("$a += $b * ($c[$d] as char).to_digit($e).ok_or($f)?")
+        );
+    }
+
+    #[test]
+    fn items_keep_their_keywords_and_whole_items_their_head() {
+        assert_eq!(of("pub").as_deref(), Some("pub"));
+        assert_eq!(of("pub struct Props").as_deref(), Some("pub struct $a"));
+        assert_eq!(
+            of("pub fn load(s: &str) -> Result<Vec<Yaml>, ScanError> {\n    a;\n    b;\n    c\n}")
+                .as_deref(),
+            Some("item: pub fn load(s: &str) -> Result<Vec<Yaml>, ScanError> { … }")
         );
     }
 

@@ -152,7 +152,7 @@ fn render(found: &[(String, Vec<Hit>)], index: Option<&Index>, budget: usize) ->
             .collect();
         writeln!(
             out,
-            "… {more} more in {} files: {}; narrow with --path, or --budget 0",
+            "… {more} more in {} files: {}; narrow with path= (--path), or all=true (--budget 0)",
             left_out.len(),
             files.join(", ")
         )

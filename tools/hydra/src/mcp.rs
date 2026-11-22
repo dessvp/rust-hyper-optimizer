@@ -112,7 +112,10 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "hydra", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": INSTRUCTIONS,
+        "instructions": match stale() {
+            Some(note) => format!("{note}\n\n{INSTRUCTIONS}"),
+            None => INSTRUCTIONS.to_owned(),
+        },
     })
 }
 
@@ -127,12 +130,27 @@ const TOOLS: [Tool; 14] = [
     Tool {
         name: "hydra_ctx",
         about: "Everything before changing one Rust item: exact span and read window, what it uses, who uses it, tests that reach it and the cargo test line.",
-        args: &[(
-            "target",
-            "string",
-            true,
-            "name, Owner::name, ~text, or path:line from compiler output",
-        )],
+        args: &[
+            ("all", "boolean", false, "no limit on how much is listed"),
+            (
+                "path",
+                "string",
+                false,
+                "only items in files under this path",
+            ),
+            (
+                "kind",
+                "string",
+                false,
+                "only items of this kind (fn, method, struct, enum, trait, impl, ...)",
+            ),
+            (
+                "target",
+                "string",
+                true,
+                "name, Owner::name, ~text, or path:line from compiler output",
+            ),
+        ],
     },
     Tool {
         name: "hydra_brief",
@@ -148,6 +166,24 @@ const TOOLS: [Tool; 14] = [
         name: "hydra_check",
         about: "Compile and lint problems with the gate's own lints, each placed in its item with the read window. Default: files you changed.",
         args: &[
+            (
+                "target",
+                "string",
+                false,
+                "one item, as hydra_ctx names it: every problem inside it",
+            ),
+            (
+                "all",
+                "boolean",
+                false,
+                "no limit on how many problems are listed",
+            ),
+            (
+                "base",
+                "string",
+                false,
+                "the branch the change is against (default: main or master)",
+            ),
             (
                 "path",
                 "string",
@@ -173,6 +209,12 @@ const TOOLS: [Tool; 14] = [
         about: "Replace one Rust item (fn, method, struct, impl…) by name with new source, or with insert= add new items after or before it, or at the end of a file; parse-checked before writing, answers with the new span.",
         args: &[
             (
+                "delete",
+                "boolean",
+                false,
+                "remove the item, with its docs and attributes (source not needed)",
+            ),
+            (
                 "target",
                 "string",
                 true,
@@ -181,7 +223,7 @@ const TOOLS: [Tool; 14] = [
             (
                 "source",
                 "string",
-                true,
+                false,
                 "the complete new text of the item, attributes and docs included",
             ),
             (
@@ -196,6 +238,8 @@ const TOOLS: [Tool; 14] = [
         name: "hydra_find",
         about: "Where items are defined: exact line spans and signatures.",
         args: &[
+            ("all", "boolean", false, "no limit on how much is listed"),
+            ("path", "string", false, "only files under this path"),
             (
                 "query",
                 "string",
@@ -213,22 +257,37 @@ const TOOLS: [Tool; 14] = [
     Tool {
         name: "hydra_refs",
         about: "Every use of a name, by line and column, with the item each use sits in.",
-        args: &[("name", "string", true, "name or Owner::name")],
+        args: &[
+            ("all", "boolean", false, "no limit on how much is listed"),
+            (
+                "path",
+                "string",
+                false,
+                "only uses in files under this path",
+            ),
+            ("kind", "string", false, "only items of this kind"),
+            ("name", "string", true, "name or Owner::name"),
+        ],
     },
     Tool {
         name: "hydra_outline",
         about: "Every item of a file or directory with its line span, nested.",
-        args: &[(
-            "path",
-            "string",
-            true,
-            "file or directory, relative to the repository",
-        )],
+        args: &[
+            ("all", "boolean", false, "no limit on how much is listed"),
+            ("kind", "string", false, "only items of this kind"),
+            (
+                "path",
+                "string",
+                true,
+                "file or directory, relative to the repository",
+            ),
+        ],
     },
     Tool {
         name: "hydra_grep",
         about: "Regex search with ripgrep's engine; every hit labelled with the item it sits in.",
         args: &[
+            ("all", "boolean", false, "no limit on how much is listed"),
             ("pattern", "string", true, "regular expression"),
             ("path", "string", false, "only under this path"),
         ],
@@ -335,12 +394,20 @@ const TOOLS: [Tool; 14] = [
     Tool {
         name: "hydra_gate",
         about: "Run the repository's gate and report only the verdict and what failed; a verdict that still holds is answered from cache.",
-        args: &[(
-            "fast",
-            "boolean",
-            false,
-            "the inner-loop gate (policy, lint, tests) instead of the full one",
-        )],
+        args: &[
+            (
+                "fix",
+                "boolean",
+                false,
+                "let the gate apply clippy's mechanical fixes and format (default: report only)",
+            ),
+            (
+                "fast",
+                "boolean",
+                false,
+                "the inner-loop gate (policy, lint, tests) instead of the full one",
+            ),
+        ],
     },
 ];
 
@@ -392,7 +459,11 @@ fn call(params: &Value, root: &Path) -> Value {
         .cloned()
         .unwrap_or_else(|| json!({}));
     let started = Instant::now();
-    let outcome = run(name, &args, root, started);
+    let outcome = known_arguments(name, &args).and_then(|()| run(name, &args, root, started));
+    let outcome = outcome.map(|text| match stale() {
+        Some(note) => format!("{text}\n{note}"),
+        None => text,
+    });
     // What Claude asked for and did not get feeds `hydra wishes`.
     if name != "hydra_wish" {
         match &outcome {
@@ -416,6 +487,53 @@ fn call(params: &Value, root: &Path) -> Value {
             json!({ "content": [{ "type": "text", "text": error.to_string() }], "isError": true })
         }
     }
+}
+
+/// Set by the launcher when it serves an older build while the current one is being built.
+const STALE: &str = "HYDRA_STALE";
+
+/// The note an older build adds to every answer, so no one mistakes it for the current one.
+fn stale() -> Option<&'static str> {
+    std::env::var_os(STALE).map(|_| {
+        "note: this hydra server is an older build than the kit's sources (a newer one is being built): restart the session for the current tools"
+    })
+}
+
+/// Refuses an argument the tool does not take: an unknown one is a misunderstanding (or a
+/// newer client than this build), and acting without it can do the opposite of what was meant.
+fn known_arguments(name: &str, args: &Value) -> Result<()> {
+    let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) else {
+        return Ok(()); // an unknown tool is refused by name later
+    };
+    let Some(given) = args.as_object() else {
+        return Ok(());
+    };
+    let takes = |key: &str| {
+        (key == "repo" && tool.name != "hydra_wish")
+            || tool.args.iter().any(|(arg, ..)| *arg == key)
+    };
+    let unknown: Vec<&str> = given
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !takes(key))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let mut known: Vec<&str> = tool.args.iter().map(|(arg, ..)| *arg).collect();
+    if tool.name != "hydra_wish" {
+        known.push("repo");
+    }
+    Err(Error::usage(&format!(
+        "nothing done: {name} takes no {} (it takes {}){}",
+        unknown.join(", "),
+        known.join(", "),
+        if stale().is_some() {
+            "; this server is an older build: restart the session for the current tools"
+        } else {
+            ""
+        }
+    )))
 }
 
 /// A call's arguments in one short line: long values (an item's new text) only by length.
@@ -465,7 +583,11 @@ fn options(args: &Value) -> Result<query::Options> {
     Ok(query::Options {
         path: text(args, "path").map(str::to_owned),
         kind,
-        budget: query::Options::DEFAULT_BUDGET,
+        budget: if flag(args, "all") {
+            0
+        } else {
+            query::Options::DEFAULT_BUDGET
+        },
         depth: query::Options::DEFAULT_DEPTH,
     })
 }
@@ -498,6 +620,9 @@ fn run(name: &str, args: &Value, root: &Path, started: Instant) -> Result<String
             };
             crate::check::run(&repo, text(args, "base"), &focus, started).map(|report| report.text)
         }
+        "hydra_edit" if flag(args, "delete") => {
+            crate::edit::delete(&repo, needed(args, "target")?, started)
+        }
         "hydra_edit" => match text(args, "insert") {
             Some(at) => crate::edit::insert(
                 &repo,
@@ -521,7 +646,11 @@ fn run(name: &str, args: &Value, root: &Path, started: Instant) -> Result<String
                 path: text(args, "path").map(str::to_owned),
                 ignore_case: false,
                 rust_only: false,
-                budget: query::Options::DEFAULT_BUDGET,
+                budget: if flag(args, "all") {
+                    0
+                } else {
+                    query::Options::DEFAULT_BUDGET
+                },
             };
             crate::search::grep(&repo, needed(args, "pattern")?, &options, started)
         }
@@ -571,6 +700,74 @@ mod tests {
         let mut out = handle_line(line, root);
         assert_eq!(out.len(), 1, "{out:?}");
         out.remove(0)
+    }
+
+    /// Every argument a tool's code reads is in its schema: what is not listed cannot be found
+    /// by Claude, and is refused as unknown.
+    #[test]
+    fn every_argument_read_is_declared() {
+        let source = include_str!("mcp.rs");
+        let body = source.split("fn run(name: &str").nth(1).unwrap_or("");
+        let options = source
+            .split("fn options(args")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap_or("");
+        let reads = |text: &str| -> Vec<String> {
+            ["text(args, \"", "flag(args, \"", "needed(args, \""]
+                .iter()
+                .flat_map(|call| {
+                    text.split(call)
+                        .skip(1)
+                        .filter_map(|rest| rest.split('"').next().map(str::to_owned))
+                })
+                .collect()
+        };
+        let mut checked = 0_usize;
+        for arm in body.split("\n        \"hydra_").skip(1) {
+            let name = format!("hydra_{}", arm.split('"').next().unwrap_or(""));
+            let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) else {
+                continue;
+            };
+            let mut read = reads(arm);
+            if arm.contains("options(args)") {
+                read.extend(reads(options));
+            }
+            for key in read {
+                checked = checked.saturating_add(1);
+                assert!(
+                    key == "repo" || tool.args.iter().any(|(arg, ..)| *arg == key),
+                    "{name} reads `{key}` but does not declare it"
+                );
+            }
+        }
+        assert!(
+            checked > 30,
+            "only {checked} arguments read: the source was not split as expected"
+        );
+    }
+
+    #[test]
+    fn an_argument_the_tool_does_not_take_is_refused_not_ignored() {
+        let root = crate::testutil::temp_dir("mcp-unknown-arg");
+        let call = |args: &str| {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"hydra_edit","arguments":{args}}}}}"#
+            );
+            one(&line, &root)
+        };
+        let refused = call(r#"{"target":"f","source":"fn f() {}","inser":"after"}"#);
+        assert_eq!(refused["result"]["isError"], true);
+        let text = refused["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            text.starts_with(
+                "nothing done: hydra_edit takes no inser (it takes delete, target, source, insert, repo)"
+            ),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
