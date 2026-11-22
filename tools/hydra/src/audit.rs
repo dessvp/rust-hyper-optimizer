@@ -108,25 +108,29 @@ fn layer_of(repo: &Path, relative: &Path) -> Option<Layer> {
 /// `[package.metadata.kit] unsafe = "audited"`: unsafe is denied, and only a crate that says
 /// it cannot do without it may lower the lint.
 fn unaudited_unsafe(repo: &Path, files: &[std::path::PathBuf]) -> Vec<String> {
+    let meta = crate::meta::of(repo);
+    let audited = |path: &str| {
+        meta.as_ref()
+            .and_then(|meta| meta.owner_of(path))
+            .is_some_and(|package| {
+                package
+                    .kit
+                    .get("unsafe")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("audited")
+            })
+    };
     files
         .par_iter()
         .filter(|relative| !relative.starts_with("docs") && !relative.starts_with(".claude"))
+        .filter(|relative| relative.iter().any(|part| part == "src"))
         .filter_map(|relative| {
-            let parts: Vec<&std::ffi::OsStr> = relative.iter().collect();
-            let at = parts.iter().position(|part| *part == "src")?;
-            let crate_dir: std::path::PathBuf = parts.iter().take(at).collect();
             let text = std::fs::read_to_string(repo.join(relative)).ok()?;
-            let lines: Vec<&str> = text.lines().collect();
-            let found: Vec<usize> = (0..lines.len())
-                .filter(|at| lowers_unsafe(&lines, *at))
-                .map(|at| at.saturating_add(1))
-                .collect();
-            if found.is_empty() {
+            let found = lowering_unsafe(&text);
+            if found.is_empty() || audited(&relative.to_string_lossy()) {
                 return None;
             }
-            let manifest =
-                std::fs::read_to_string(repo.join(&crate_dir).join("Cargo.toml")).unwrap_or_default();
-            (!declares_audited(&manifest)).then(|| {
+            Some({
                 found
                     .iter()
                     .map(|line| {
@@ -142,33 +146,32 @@ fn unaudited_unsafe(repo: &Path, files: &[std::path::PathBuf]) -> Vec<String> {
         .collect()
 }
 
-/// Whether line `at` opens an attribute that lowers `unsafe_code`: `#[allow(` or
-/// `#![expect(` naming it on that line or the next two (as the gate reads it).
-fn lowers_unsafe(lines: &[&str], at: usize) -> bool {
-    let Some(line) = lines.get(at).map(|line| line.trim_start()) else {
-        return false;
-    };
-    let opens = (line.starts_with("#[") || line.starts_with("#!["))
-        && (line.contains("allow(") || line.contains("expect("));
-    opens
-        && lines
-            .iter()
-            .skip(at)
-            .take(3)
-            .any(|next| next.contains("unsafe_code"))
-}
-
-/// `[package.metadata.kit]` says `unsafe = "audited"`.
-fn declares_audited(manifest: &str) -> bool {
-    let mut in_kit = false;
-    for line in manifest.lines().map(str::trim) {
-        if line.starts_with('[') {
-            in_kit = line == "[package.metadata.kit]";
-        } else if in_kit && line.replace(' ', "") == "unsafe=\"audited\"" {
-            return true;
+/// The lines of the attributes in `source` that lower `unsafe_code` (`#[allow(unsafe_code)]`,
+/// `#![expect(unsafe_code, reason = "…")]`, over any number of lines), as the parser reads
+/// them. A file that does not parse lowers nothing it can be held to.
+fn lowering_unsafe(source: &str) -> Vec<usize> {
+    struct Found(Vec<usize>);
+    impl<'ast> syn::visit::Visit<'ast> for Found {
+        fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
+            let lowers = node.path().is_ident("allow") || node.path().is_ident("expect");
+            let names_it = || {
+                node.meta.require_list().is_ok_and(|list| {
+                    list.tokens.clone().into_iter().any(|token| {
+                        matches!(token, proc_macro2::TokenTree::Ident(ident) if ident == "unsafe_code")
+                    })
+                })
+            };
+            if lowers && names_it() {
+                self.0.push(node.pound_token.span.start().line);
+            }
         }
     }
-    false
+    let Ok(file) = syn::parse_file(source) else {
+        return Vec::new();
+    };
+    let mut found = Found(Vec::new());
+    syn::visit::Visit::visit_file(&mut found, &file);
+    found.0
 }
 
 /// A domain crate with a state machine but no `Machine: … because …` line in its docs.

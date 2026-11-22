@@ -2,173 +2,38 @@
 //! with — none, the default, each feature alone, all — built (or tested), one line each, with
 //! the first errors placed. `check` and `test` build with every feature on; a code path only
 //! one feature turns on, or one the default leaves off, is checked here.
+//!
+//! The features are cargo's (`cargo metadata`, implicit ones of optional dependencies
+//! included). A combination the crate itself refuses to build — every error it gives sits on
+//! a `compile_error!` — is reported as refused by design, from what the compiler says, not
+//! as a failure.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::fingerprint::elapsed;
 
 /// Errors shown per failing combination.
 const SHOWN: usize = 3;
 
-/// A crate's features: the `[features]` table's names (not `default`) and its optional
-/// dependencies that no `dep:` hides.
-pub(crate) fn of_manifest(text: &str) -> Vec<String> {
-    let mut features: BTreeSet<String> = BTreeSet::new();
-    let mut optional: BTreeSet<String> = BTreeSet::new();
-    let mut section = String::new();
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') {
-            line.trim_matches(['[', ']']).clone_into(&mut section);
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim().trim_matches('"');
-        // `[dependencies.serde]` with `optional = true` on its own line.
-        if key == "optional"
-            && value.trim() == "true"
-            && let Some(name) = section.strip_prefix("dependencies.")
-        {
-            optional.insert(name.trim_matches('"').to_owned());
-            continue;
-        }
-        if section == "features" && key != "default" && !key.is_empty() {
-            features.insert(key.to_owned());
-        }
-        let dependencies = section.ends_with("dependencies") && !section.contains("dev-");
-        if dependencies && value.contains("optional") && value.contains("true") {
-            optional.insert(key.to_owned());
-        }
-    }
-    // `dep:name` in a feature makes the dependency's own name no feature.
-    for dependency in optional {
-        if !text.contains(&format!("dep:{dependency}")) {
-            features.insert(dependency);
-        }
-    }
-    features.into_iter().collect()
-}
-
-/// The `[features]` table: each feature and what it turns on (`default = ["std"]`,
-/// `tls = ["dep:rustls", "webpki"]`), arrays on one line or several.
-fn feature_table(manifest: &str) -> std::collections::BTreeMap<String, Vec<String>> {
-    let mut table = std::collections::BTreeMap::new();
-    let mut in_features = false;
-    let mut current: Option<(String, String)> = None;
-    for line in manifest.lines().map(str::trim) {
-        if let Some((name, mut text)) = current.take() {
-            text.push_str(line);
-            if line.contains(']') {
-                table.insert(name, quoted(&text));
-            } else {
-                current = Some((name, text));
-            }
-            continue;
-        }
-        if line.starts_with('[') {
-            in_features = line == "[features]";
-            continue;
-        }
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
-        };
-        if !in_features {
-            continue;
-        }
-        let name = name.trim().trim_matches('"').to_owned();
-        if value.contains(']') {
-            table.insert(name, quoted(value));
-        } else {
-            current = Some((name, value.to_owned()));
-        }
-    }
-    table
-}
-
-/// The quoted strings of a TOML array's text.
-fn quoted(text: &str) -> Vec<String> {
-    text.split('"')
-        .skip(1)
-        .step_by(2)
-        .map(str::to_owned)
-        .collect()
-}
-
-/// The features `asked` turns on, through what each enables (`dep:` entries are no features).
-fn expand(
-    table: &std::collections::BTreeMap<String, Vec<String>>,
-    asked: &[String],
-) -> BTreeSet<String> {
-    let mut on: BTreeSet<String> = BTreeSet::new();
-    let mut todo: Vec<String> = asked.to_vec();
-    while let Some(feature) = todo.pop() {
-        let name = feature.split('/').next().unwrap_or(&feature).to_owned();
-        if name.starts_with("dep:") || !on.insert(name.clone()) {
-            continue;
-        }
-        todo.extend(table.get(&name).cloned().unwrap_or_default());
-    }
-    on
-}
-
-/// The crate's `compile_error!` guards under `cfg(not(any(feature = …)))`: the features of
-/// which it needs one, and where the guard is.
-fn guards_in(repo: &Path, crate_dir: &str) -> Vec<(Vec<String>, String)> {
-    let src = repo.join(crate_dir).join("src");
-    let mut found = Vec::new();
-    for relative in crate::walk::files(&src, |path| path.extension().is_some_and(|e| e == "rs")) {
-        let Ok(text) = std::fs::read_to_string(src.join(&relative)) else {
-            continue;
-        };
-        let lines: Vec<&str> = text.lines().collect();
-        for (at, line) in lines.iter().enumerate() {
-            if !line.contains("compile_error!") {
-                continue;
-            }
-            // The cfg attribute right above, over a few lines.
-            let from = at.saturating_sub(10);
-            let above = lines.get(from..at).unwrap_or_default().join(" ");
-            let Some(cfg) = above
-                .rsplit("#[cfg(not(any(")
-                .next()
-                .filter(|_| above.contains("#[cfg(not(any("))
-            else {
-                continue;
-            };
-            let needs: Vec<String> = cfg
-                .split("feature")
-                .skip(1)
-                .filter_map(|rest| rest.split('"').nth(1).map(str::to_owned))
-                .collect();
-            if !needs.is_empty() {
-                let path = std::path::Path::new(crate_dir).join("src").join(&relative);
-                found.push((
-                    needs,
-                    format!(
-                        "compile_error! at {}:{}",
-                        path.display(),
-                        at.saturating_add(1)
-                    ),
-                ));
-            }
-        }
-    }
-    found
+/// What one combination came to.
+enum Outcome {
+    Built(String),
+    /// The crate's own `compile_error!` refused it: its words.
+    Refused(String),
+    Failed(String),
 }
 
 pub(crate) fn run(repo: &Path, test: bool, started: Instant) -> Result<String> {
-    let crates = crate::query::crates(repo);
+    let meta = crate::meta::of(repo)
+        .ok_or_else(|| Error::external("cargo metadata could not read the manifests"))?;
     let mut out = String::new();
     let (mut built, mut failed, mut refused) = (0_usize, 0_usize, 0_usize);
-    for krate in crates.iter().filter(|krate| !krate.own_workspace) {
-        let manifest =
-            std::fs::read_to_string(repo.join(&krate.dir).join("Cargo.toml")).unwrap_or_default();
-        let features = of_manifest(&manifest);
+    for package in &meta.packages {
+        let features = package.feature_names();
         if features.is_empty() {
             continue;
         }
@@ -193,49 +58,26 @@ pub(crate) fn run(repo: &Path, test: bool, started: Instant) -> Result<String> {
         writeln!(
             out,
             "{} ({} features: {})",
-            krate.name,
+            package.name,
             features.len(),
             features.join(" ")
         )
         .ok();
-        let table = feature_table(&manifest);
-        let guards = guards_in(repo, &krate.dir);
         for (label, args) in &combinations {
-            // What this combination turns on, defaults and features that enable others included.
-            let asked: Vec<String> = if args.iter().any(|a| a == "--all-features") {
-                features.clone()
-            } else if args.iter().any(|a| a == "--no-default-features") {
-                args.iter()
-                    .skip_while(|a| *a != "--features")
-                    .skip(1)
-                    .cloned()
-                    .collect()
-            } else {
-                vec![String::from("default")]
-            };
-            let enabled = expand(&table, &asked);
-            // A crate that refuses to build without one of a set (`compile_error!` under
-            // `cfg(not(any(feature = …)))`): that combination is refused by design, not broken.
-            if let Some((needs, place)) = guards
-                .iter()
-                .find(|(needs, _)| !needs.iter().any(|feature| enabled.contains(feature)))
-            {
-                refused = refused.saturating_add(1);
-                writeln!(
-                    out,
-                    "  {label}: refused by design: the crate needs one of {} ({place})",
-                    needs.join(", ")
-                )
-                .ok();
-                continue;
+            match one(repo, &package.name, args, test)? {
+                Outcome::Built(line) => {
+                    built = built.saturating_add(1);
+                    writeln!(out, "  {label}: {line}").ok();
+                }
+                Outcome::Refused(why) => {
+                    refused = refused.saturating_add(1);
+                    writeln!(out, "  {label}: refused by design: {why}").ok();
+                }
+                Outcome::Failed(line) => {
+                    failed = failed.saturating_add(1);
+                    writeln!(out, "  {label}: {line}").ok();
+                }
             }
-            let line = one(repo, &krate.name, args, test)?;
-            if line.starts_with("ok") {
-                built = built.saturating_add(1);
-            } else {
-                failed = failed.saturating_add(1);
-            }
-            writeln!(out, "  {label}: {line}").ok();
         }
     }
     if built == 0 && failed == 0 && refused == 0 {
@@ -248,9 +90,13 @@ pub(crate) fn run(repo: &Path, test: bool, started: Instant) -> Result<String> {
         out,
         "features: {} combinations {}, {failed} fail{}{} {}",
         built.saturating_add(failed),
-        if test { "tested" } else { "built (lints capped, every target)" },
+        if test {
+            "tested"
+        } else {
+            "built (lints capped, every target)"
+        },
         if refused > 0 {
-            format!(", {refused} more refused by the crate's own design")
+            format!(", {refused} more refused by the crate's own compile_error!")
         } else {
             String::new()
         },
@@ -266,8 +112,8 @@ pub(crate) fn run(repo: &Path, test: bool, started: Instant) -> Result<String> {
 }
 
 /// One combination: `cargo check` (or `cargo test`) of the crate with these arguments, every
-/// target, lints capped; `ok`, or its first errors placed.
-fn one(repo: &Path, package: &str, args: &[String], test: bool) -> Result<String> {
+/// target, lints capped.
+fn one(repo: &Path, package: &str, args: &[String], test: bool) -> Result<Outcome> {
     let mut command = crate::rewrite::lints_capped(repo)?;
     command
         .arg(if test { "test" } else { "check" })
@@ -288,9 +134,9 @@ fn one(repo: &Path, package: &str, args: &[String], test: bool) -> Result<String
     if output.status.success() && errors.is_empty() {
         if test {
             let passed = crate::test::passed(&stdout);
-            return Ok(format!("ok, {passed} tests passed"));
+            return Ok(Outcome::Built(format!("ok, {passed} tests passed")));
         }
-        return Ok(String::from("ok"));
+        return Ok(Outcome::Built(String::from("ok")));
     }
     if errors.is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -299,14 +145,25 @@ fn one(repo: &Path, package: &str, args: &[String], test: bool) -> Result<String
             .filter(|line| line.starts_with("error") || line.contains("panicked"))
             .take(SHOWN)
             .collect();
-        return Ok(format!(
+        return Ok(Outcome::Failed(format!(
             "FAIL: {}",
             if words.is_empty() {
                 stderr.lines().last().unwrap_or("cargo failed").to_owned()
             } else {
                 words.join(" · ")
             }
-        ));
+        )));
+    }
+    // The crate's own `compile_error!` fired: it refuses this combination on purpose, and the
+    // other errors follow from what that combination leaves out.
+    if let Some(refusal) = errors
+        .iter()
+        .find(|error| at_compile_error(repo, &error.file, error.line))
+    {
+        return Ok(Outcome::Refused(format!(
+            "{} ({}:{})",
+            refusal.text, refusal.file, refusal.line
+        )));
     }
     // One line per place and message: the compiler repeats an error once per suggestion.
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -332,7 +189,7 @@ fn one(repo: &Path, package: &str, args: &[String], test: bool) -> Result<String
             .split('/')
             .any(|part| matches!(part, "benches" | "tests" | "examples"))
     });
-    Ok(format!(
+    Ok(Outcome::Failed(format!(
         "FAIL ({} errors): {}{}{}",
         distinct.len(),
         shown.join(" · "),
@@ -346,17 +203,18 @@ fn one(repo: &Path, package: &str, args: &[String], test: bool) -> Result<String
         } else {
             ""
         }
-    ))
+    )))
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_manifest_gives_its_features_and_its_optional_dependencies() {
-        let manifest = "[package]\nname = \"a\"\n\n[dependencies]\nserde = { version = \"1\", optional = true }\nborsh = { version = \"1\", optional = true }\nzeroize = { version = \"1\", optional = true }\n\n[dependencies.arbitrary]\nversion = \"1\"\noptional = true\n\n[dev-dependencies]\nbencher = { version = \"0.1\", optional = true }\n\n[features]\ndefault = [\"std\"]\nstd = []\nborsh = [\"dep:borsh\"]\n";
-        assert_eq!(
-            super::of_manifest(manifest),
-            vec!["arbitrary", "borsh", "serde", "std", "zeroize"]
-        );
-    }
+/// Whether the compiler placed an error on a `compile_error!` (its line, or its message's line
+/// a few below the macro's name).
+fn at_compile_error(repo: &Path, file: &str, line: u64) -> bool {
+    let Ok(text) = std::fs::read_to_string(repo.join(file)) else {
+        return false;
+    };
+    let at = usize::try_from(line).unwrap_or(0);
+    let lines: Vec<&str> = text.lines().collect();
+    (at.saturating_sub(3)..=at)
+        .filter_map(|number| number.checked_sub(1).and_then(|index| lines.get(index)))
+        .any(|line| line.contains("compile_error!"))
 }

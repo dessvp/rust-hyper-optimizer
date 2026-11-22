@@ -456,33 +456,16 @@ fn format_rewritten(repo: &Path, plan: &Plan, out: &mut String) {
     if plan.total == 0 || cfg!(test) {
         return;
     }
-    let crates = crate::query::crates(repo);
-    let edition_of = |dir: &str| -> String {
-        [repo.join(dir).join("Cargo.toml"), repo.join("Cargo.toml")]
-            .iter()
-            .filter_map(|manifest| std::fs::read_to_string(manifest).ok())
-            .find_map(|text| {
-                text.lines().find_map(|line| {
-                    let value = line
-                        .trim()
-                        .strip_prefix("edition")?
-                        .trim()
-                        .strip_prefix('=')?;
-                    let value = value.trim().trim_matches('"');
-                    value
-                        .chars()
-                        .all(|c| c.is_ascii_digit())
-                        .then(|| value.to_owned())
-                })
-            })
-            .unwrap_or_else(|| String::from("2021"))
-    };
+    // Each file in its package's edition, as cargo says it.
+    let meta = crate::meta::of(repo);
     let mut formatted = 0_usize;
     for file in &plan.rewritten {
-        let dir =
-            crate::query::owner_of(&crates, &file.path).map_or("", |krate| krate.dir.as_str());
+        let edition = meta
+            .as_ref()
+            .and_then(|meta| meta.owner_of(&file.path))
+            .map_or("2021", |package| package.edition.as_str());
         let done = std::process::Command::new("rustfmt")
-            .args(["--edition", &edition_of(dir)])
+            .args(["--edition", edition])
             .arg(&file.path)
             .current_dir(repo)
             .stdin(std::process::Stdio::null())

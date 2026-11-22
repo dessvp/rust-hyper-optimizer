@@ -87,35 +87,7 @@ pub(crate) fn run(
 
 /// Whether any workspace package has a library target, the only kind with doc tests.
 fn has_library(repo: &Path) -> bool {
-    std::process::Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(repo)
-        .output()
-        .ok()
-        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
-        .is_some_and(|meta| {
-            meta.get("packages")
-                .and_then(serde_json::Value::as_array)
-                .into_iter()
-                .flatten()
-                .flat_map(|package| {
-                    package
-                        .get("targets")
-                        .and_then(serde_json::Value::as_array)
-                        .cloned()
-                        .unwrap_or_default()
-                })
-                .any(|target| {
-                    target
-                        .get("kind")
-                        .and_then(serde_json::Value::as_array)
-                        .is_some_and(|kinds| {
-                            kinds.iter().any(|kind| {
-                                matches!(kind.as_str(), Some("lib" | "rlib" | "proc-macro"))
-                            })
-                        })
-                })
-        })
+    crate::meta::of(repo).is_some_and(|meta| meta.has_library())
 }
 
 /// The arguments that run `target` alone when it is a test function.

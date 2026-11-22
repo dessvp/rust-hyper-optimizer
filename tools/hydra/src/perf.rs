@@ -609,20 +609,9 @@ fn libtest_baselines(repo: &Path, how: &BenchOptions<'_>, benches: &mut [Bench])
     Ok(())
 }
 
-/// Whether any manifest of the repository depends on criterion.
+/// Whether any package depends on criterion, as cargo says.
 fn uses_criterion(repo: &Path) -> bool {
-    let mut manifests = vec![repo.join("Cargo.toml")];
-    manifests.extend(
-        crate::query::crates(repo)
-            .iter()
-            .map(|krate| repo.join(&krate.dir).join("Cargo.toml")),
-    );
-    manifests.iter().any(|manifest| {
-        std::fs::read_to_string(manifest).is_ok_and(|text| {
-            text.lines()
-                .any(|line| line.trim_start().starts_with("criterion"))
-        })
-    })
+    crate::meta::of(repo).is_some_and(|meta| meta.depends_on("criterion"))
 }
 
 /// What `hydra bench` runs.

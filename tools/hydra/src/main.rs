@@ -50,6 +50,7 @@ mod index;
 mod map;
 mod mapped;
 mod mcp;
+mod meta;
 mod perf;
 mod query;
 mod rename;
