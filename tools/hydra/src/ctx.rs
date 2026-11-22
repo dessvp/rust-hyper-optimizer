@@ -706,6 +706,9 @@ fn describe(
 /// The tests that run a function, as `hydra reach` measured them, when its code was
 /// instrumented: answered, and true. Code that was not (a proc macro rewrote it, cfg left it
 /// out, a generic never instantiated) is the static walk's, which says so.
+/// Measured tests named one by one, at most: beyond, their targets run whole.
+const MEASURED_NAMES: usize = 60;
+
 fn measured_tests(out: &mut String, repo: &Path, index: &Index, file: &File, item: &Item) -> bool {
     if !matches!(item.kind, Kind::Fn | Kind::Method) || item.test_fn {
         return false;
@@ -858,18 +861,39 @@ fn measured_tests(out: &mut String, repo: &Path, index: &Index, file: &File, ite
         ids.len()
     )
     .ok();
+    // One cargo run per package: its measured targets named together (one build, not one per
+    // target), their tests by name while that stays readable, else the targets whole.
+    let mut by_package: std::collections::BTreeMap<&str, (Vec<&str>, Vec<&str>)> =
+        std::collections::BTreeMap::new();
     for (target, names) in &by_target {
-        if names.len() <= list() {
+        let (package, selector) = match target.strip_prefix("-p ") {
+            Some(rest) => rest.split_once(' ').unwrap_or((rest, "")),
+            None => ("", *target),
+        };
+        let entry = by_package.entry(package).or_default();
+        entry.0.push(selector);
+        entry.1.extend(names.iter().copied());
+    }
+    for (package, (selectors, names)) in &mut by_package {
+        names.sort_unstable();
+        names.dedup();
+        let package = if package.is_empty() {
+            String::new()
+        } else {
+            format!(" -p {package}")
+        };
+        let selectors = selectors.join(" ");
+        if names.len() <= MEASURED_NAMES {
             writeln!(
                 out,
-                "  run: cargo test {target}{features} -- --exact {}",
+                "  run: cargo test{package} {selectors}{features} -- --exact {}",
                 names.join(" ")
             )
             .ok();
         } else {
             writeln!(
                 out,
-                "  run: cargo test {target}{features}   ({} of its tests)",
+                "  run: cargo test{package} {selectors}{features}   ({} of their tests)",
                 names.len()
             )
             .ok();
