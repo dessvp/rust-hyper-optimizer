@@ -677,7 +677,9 @@ fn describe(
         graph.uses(out, file, item);
         graph.used_by(out, symbol, item);
         graph.implemented_by(out, symbol);
-        graph.tests(out, crates, symbol, (file_at, item_at));
+        if !measured_tests(out, view.repo, file, item) {
+            graph.tests(out, crates, symbol, (file_at, item_at));
+        }
         report_doc_tests(out, view.repo, index, crates, item);
         return;
     }
@@ -695,8 +697,82 @@ fn describe(
     writeln!(out, "resolved by name ({why})").ok();
     uses(out, index, file, item);
     used_by(out, index, item);
-    tests(out, view.repo, index, crates, file_at, item_at);
+    if !measured_tests(out, view.repo, file, item) {
+        tests(out, view.repo, index, crates, file_at, item_at);
+    }
     report_doc_tests(out, view.repo, index, crates, item);
+}
+
+/// The tests that run a function, as `hydra reach` measured them, when its code was
+/// instrumented: answered, and true. Code that was not (a proc macro rewrote it, cfg left it
+/// out, a generic never instantiated) is the static walk's, which says so.
+fn measured_tests(out: &mut String, repo: &Path, file: &File, item: &Item) -> bool {
+    if !matches!(item.kind, Kind::Fn | Kind::Method) || item.test_fn {
+        return false;
+    }
+    let Some((reach, fresh)) = crate::reach::load(repo) else {
+        writeln!(
+            out,
+            "not measured yet: {}; the tests below are by the walk",
+            crate::reach::condition(repo)
+        )
+        .ok();
+        return false;
+    };
+    let Some(ids) = reach.measured(&file.path, item.start, item.end) else {
+        writeln!(
+            out,
+            "not measured: no test build holds its code (written by a proc macro, left out by cfg, or a generic never instantiated); the tests below are by the walk"
+        )
+        .ok();
+        return false;
+    };
+    let when = if fresh {
+        String::new()
+    } else {
+        ", before the latest change; re-measuring in the background".to_owned()
+    };
+    let features = if reach.features == "all" {
+        " --all-features"
+    } else {
+        ""
+    };
+    if ids.is_empty() {
+        writeln!(
+            out,
+            "tests that run it (measured{when}): none, with {} features — it owes one",
+            reach.features
+        )
+        .ok();
+        return true;
+    }
+    let mut by_target: std::collections::BTreeMap<&str, Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for test in ids.iter().filter_map(|id| reach.test(*id)) {
+        by_target
+            .entry(test.target.as_str())
+            .or_default()
+            .push(test.name.as_str());
+    }
+    writeln!(out, "tests that run it (measured{when}, {}):", ids.len()).ok();
+    for (target, names) in &by_target {
+        if names.len() <= list() {
+            writeln!(
+                out,
+                "  run: cargo test {target}{features} -- --exact {}",
+                names.join(" ")
+            )
+            .ok();
+        } else {
+            writeln!(
+                out,
+                "  run: cargo test {target}{features}   ({} of its tests)",
+                names.len()
+            )
+            .ok();
+        }
+    }
+    true
 }
 
 /// The symbol rust-analyzer defines at the item's name: the definition occurrence on the

@@ -1659,7 +1659,10 @@ pub(crate) fn test_binaries(repo: &Path) -> Result<Tested> {
 
 /// The library directories a test binary needs, as cargo sets them: the toolchain's `lib`, and
 /// each binary's own directory and its `deps`, then whatever the variables held already.
-fn library_path(repo: &Path, binaries: &[(String, std::path::PathBuf)]) -> std::ffi::OsString {
+pub(crate) fn library_path(
+    repo: &Path,
+    binaries: &[(String, std::path::PathBuf)],
+) -> std::ffi::OsString {
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(output) = std::process::Command::new("rustc")
         .current_dir(repo)

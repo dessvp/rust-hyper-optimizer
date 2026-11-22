@@ -58,6 +58,11 @@ pub(crate) fn run(
     }
     let index = crate::query::open(repo)?;
     let exact = crate::exact::load(repo);
+    // And with the tests measured on this tree, as the answers are given.
+    if !crate::reach::load(repo).is_some_and(|(_, fresh)| fresh) {
+        crate::reach::build(repo, started)?;
+    }
+    let reach = crate::reach::load(repo).map(|(reach, _)| reach);
     let chosen = choose(repo, &index, sample, target);
     if chosen.is_empty() {
         return Err(Error::usage(&match target {
@@ -91,19 +96,32 @@ pub(crate) fn run(
             continue;
         };
         let neighbours = crate::ctx::neighbours(repo, &index, exact.as_deref(), *at);
-        let named: Vec<&str> = neighbours
-            .tests
-            .iter()
-            .filter_map(|test| item_at(&index, *test))
-            // An invocation that writes tests names them.
-            .flat_map(|(_, test)| {
-                if test.writes.is_empty() {
-                    vec![test.name.as_str()]
-                } else {
-                    test.writes.split(' ').collect()
-                }
-            })
-            .collect();
+        // The tests the answer names: measured ones when its code was measured, else the walk's.
+        let measured: Option<Vec<String>> = reach.as_ref().and_then(|reach| {
+            let ids = reach.measured(&file.path, item.start, item.end)?;
+            Some(
+                ids.iter()
+                    .filter_map(|id| reach.test(*id))
+                    .map(|test| test.name.clone())
+                    .collect(),
+            )
+        });
+        let named: Vec<&str> = match &measured {
+            Some(names) => names.iter().map(String::as_str).collect(),
+            None => neighbours
+                .tests
+                .iter()
+                .filter_map(|test| item_at(&index, *test))
+                // An invocation that writes tests names them.
+                .flat_map(|(_, test)| {
+                    if test.writes.is_empty() {
+                        vec![test.name.as_str()]
+                    } else {
+                        test.writes.split(' ').collect()
+                    }
+                })
+                .collect(),
+        };
         // The answer Claude reads, and the commands in it.
         let place = format!("{}:{}", file.path, item.start);
         let answer = crate::ctx::run(repo, &place, &options, started)?;
@@ -323,7 +341,7 @@ fn check(tree: &Path, file: &File, item: &Item, judged: &Judged<'_>) -> Result<V
             !judged
                 .named
                 .iter()
-                .any(|test| name.split("::").any(|part| part == *test))
+                .any(|test| *name == test || name.split("::").any(|part| part == *test))
         })
         .map(|name| (*name).clone())
         .collect();
