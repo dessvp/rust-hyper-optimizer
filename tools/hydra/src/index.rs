@@ -174,8 +174,13 @@ pub(crate) const METHOD_CALL: u32 = 1 << 31;
 /// `Q::name` use stands at the same place.
 pub(crate) const QUALIFIED: u32 = 1 << 30;
 
-/// Both marks: what to clear to read a line or a column as a number.
-pub(crate) const MARKS: u32 = METHOD_CALL | QUALIFIED;
+/// The bit that marks a use a macro supplies: a test function's parameter, which only its
+/// attribute macro can fill (`#[rstest] fn t(text: &str)` takes the fixture `text`). No
+/// compiler front end sees it as a use, so it is walked by name.
+pub(crate) const SUPPLIED: u32 = 1 << 29;
+
+/// Every mark: what to clear to read a line or a column as a number.
+pub(crate) const MARKS: u32 = METHOD_CALL | QUALIFIED | SUPPLIED;
 
 impl Ref {
     /// The column, without the method-call mark.
@@ -1093,6 +1098,95 @@ fn line_of(span: Span) -> u32 {
     u32::try_from(span.start().line).unwrap_or(u32::MAX)
 }
 
+/// An attribute the language itself defines (the Reference's index of built-in attributes, an
+/// `unsafe(…)` wrapper of one, or a tool's: `rustfmt::`, `clippy::`, `rustdoc::`,
+/// `diagnostic::`): it names no macro that could feed a function.
+fn is_builtin_attr(attr: &syn::Attribute) -> bool {
+    const BUILTIN: [&str; 54] = [
+        "cfg",
+        "cfg_attr",
+        "test",
+        "ignore",
+        "should_panic",
+        "derive",
+        "automatically_derived",
+        "macro_export",
+        "macro_use",
+        "proc_macro",
+        "proc_macro_derive",
+        "proc_macro_attribute",
+        "allow",
+        "expect",
+        "warn",
+        "deny",
+        "forbid",
+        "deprecated",
+        "must_use",
+        "link",
+        "link_name",
+        "link_ordinal",
+        "no_link",
+        "repr",
+        "crate_type",
+        "no_main",
+        "export_name",
+        "link_section",
+        "no_mangle",
+        "used",
+        "crate_name",
+        "inline",
+        "cold",
+        "no_builtins",
+        "target_feature",
+        "track_caller",
+        "instruction_set",
+        "doc",
+        "no_std",
+        "no_implicit_prelude",
+        "path",
+        "recursion_limit",
+        "type_length_limit",
+        "panic_handler",
+        "global_allocator",
+        "windows_subsystem",
+        "feature",
+        "non_exhaustive",
+        "debugger_visualizer",
+        "collapse_debuginfo",
+        "naked",
+        "coverage",
+        "optimize",
+        "unsafe",
+    ];
+    const TOOLS: [&str; 4] = ["rustfmt", "clippy", "rustdoc", "diagnostic"];
+    let mut segments = attr.path().segments.iter();
+    match (segments.next(), segments.next()) {
+        (Some(only), None) => BUILTIN.iter().any(|builtin| only.ident == builtin),
+        (Some(tool), Some(_)) => TOOLS.iter().any(|name| tool.ident == name),
+        (None, _) => false,
+    }
+}
+
+/// The name a macro fills a test parameter by: `#[from(other)] x: T` is `other`, `text: &str`
+/// is `text`.
+fn supplied_name(input: &syn::FnArg) -> Option<proc_macro2::Ident> {
+    let syn::FnArg::Typed(typed) = input else {
+        return None;
+    };
+    let renamed = typed.attrs.iter().find_map(|attr| {
+        attr.path().is_ident("from").then_some(())?;
+        attr.parse_args::<syn::Path>()
+            .ok()?
+            .segments
+            .last()
+            .map(|segment| segment.ident.clone())
+    });
+    renamed.or_else(|| match typed.pat.as_ref() {
+        syn::Pat::Ident(pattern) => Some(pattern.ident.clone()),
+        _ => None,
+    })
+}
+
 /// `#[test]` and every `#[<runner>::test]`: the function is a test entry point.
 fn is_test_fn_attr(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
@@ -1475,7 +1569,13 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             node.sig.fn_token.span,
             whole(node),
         );
-        if is_test_fn_attr(&node.attrs)
+        // `#[test]` takes no parameters: a test-code function with parameters and an attribute
+        // macro is a test that macro feeds (`#[rstest]`, `#[test_case]`), each parameter filled
+        // by the macro, a fixture by its name (`#[from(other)]` names another).
+        let supplied = (test || self.test)
+            && !node.sig.inputs.is_empty()
+            && node.attrs.iter().any(|attr| !is_builtin_attr(attr));
+        if (is_test_fn_attr(&node.attrs) || supplied)
             && let Some(item) = self.items.last_mut()
         {
             item.test_fn = true;
@@ -1485,7 +1585,16 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         {
             item.alias = name;
         }
-        self.within(at, test, |this| syn::visit::visit_item_fn(this, node));
+        self.within(at, test, |this| {
+            if supplied {
+                for input in &node.sig.inputs {
+                    if let Some(ident) = supplied_name(input) {
+                        this.reference_as(&ident, SUPPLIED);
+                    }
+                }
+            }
+            syn::visit::visit_item_fn(this, node);
+        });
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
@@ -2047,7 +2156,7 @@ impl MacroEnd for syn::Macro {
 //
 // A string is `len u32, bytes`; an item of `u32::MAX` means "outside every item".
 
-const MAGIC: &[u8; 8] = b"HYDRAIX7";
+const MAGIC: &[u8; 8] = b"HYDRAIX8";
 
 /// What the stored index was built by: a hash of this file's own source. Any change to what
 /// is parsed or how it is stored makes every stored index stale, without a version to bump.

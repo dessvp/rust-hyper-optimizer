@@ -810,7 +810,22 @@ impl<'a> Graph<'a> {
         };
         let owner = query::owner_to_name(index, item);
         let with_owner = owner.map(|owner| query::naming_owner(index, &item.owner, owner));
-        uses_of(index, item, id)
+        // The tests a macro hands the item to by parameter name: no front end sees those uses.
+        let supplied: Vec<(usize, usize)> = index
+            .postings()
+            .of(id)
+            .filter(|[_, holder_at, line]| {
+                line & crate::index::SUPPLIED != 0 && *holder_at != crate::index::NO_HOLDER
+            })
+            .filter_map(|[file_at, holder_at, _]| {
+                Some((
+                    usize::try_from(file_at).ok()?,
+                    usize::try_from(holder_at).ok()?,
+                ))
+            })
+            .filter(|at| query::supplied_from(index, item, *at))
+            .collect();
+        query::uses_of(index, item, id)
             .filter(|[_, holder_at, _]| *holder_at != crate::index::NO_HOLDER)
             .filter_map(|[file_at, holder_at, _]| {
                 let file_at = usize::try_from(file_at).ok()?;
@@ -827,6 +842,7 @@ impl<'a> Graph<'a> {
                 elsewhere.then_some((file_at, holder_at))
             })
             .filter(|at| with_owner.as_ref().is_none_or(|set| set.contains(at)))
+            .chain(supplied)
             .collect()
     }
 
@@ -1587,47 +1603,6 @@ fn definitions_of<'a>(
     }
 }
 
-/// The postings that are uses of `item`: its name's (and a proc macro's derive name's), less
-/// the method calls when it is a free function; each line without the method-call mark.
-fn uses_of<'a>(index: &'a Index, item: &'a Item, id: u32) -> impl Iterator<Item = [u32; 3]> + 'a {
-    let postings = index.postings();
-    let alias = (!item.alias.is_empty())
-        .then(|| index.id(&item.alias))
-        .flatten();
-    let by_alias = alias.into_iter().flat_map(|alias| postings.of(alias));
-    let free = item.kind == Kind::Fn;
-    // A file that defines a free function of the same name calls its own: `run(…)` there is
-    // that file's `run`, not this one.
-    let shadowing: std::collections::HashSet<u32> = if free {
-        index
-            .definitions(id)
-            .filter(|(file_at, item_at)| {
-                query::item_at_of(index, *file_at, *item_at)
-                    .is_some_and(|other| other.kind == Kind::Fn && !std::ptr::eq(other, item))
-            })
-            .filter_map(|(file_at, _)| u32::try_from(file_at).ok())
-            .collect()
-    } else {
-        std::collections::HashSet::new()
-    };
-    let own = query::qualified_by_owner(index, item);
-    let scope = query::MacroScope::of(index, item);
-    postings
-        .of(id)
-        .chain(by_alias)
-        .filter(move |[file, _, line]| scope.sees(*file, *line))
-        // `StreamMap::new()` is no use of `Db::new`: a qualified use counts where its own type
-        // qualifies it.
-        .filter(move |[file, _, line]| {
-            line & crate::index::QUALIFIED == 0
-                || own.as_ref().is_none_or(|own| own.contains(&(*file, line & !crate::index::MARKS)))
-        })
-        .filter(move |[file, _, line]| {
-            !free || (line & crate::index::METHOD_CALL == 0 && !shadowing.contains(file))
-        })
-        .map(|[file, holder, line]| [file, holder, line & !crate::index::MARKS])
-}
-
 /// Where the item's name is used, outside the item itself: code before tests, because the
 /// callers a change can break come first. A `use` line names the item without using it; it is
 /// counted, not listed.
@@ -1648,7 +1623,7 @@ fn used_by(out: &mut String, index: &Index, item: &Item) {
     // The items that name the owner: one slice, read once, instead of a scan per use.
     let with_owner: Option<std::collections::HashSet<(usize, usize)>> =
         owner.map(|owner| query::naming_owner(index, &item.owner, owner));
-    for [file_at, holder_at, line] in uses_of(index, item, id) {
+    for [file_at, holder_at, line] in query::uses_of(index, item, id) {
         let Some(file) = usize::try_from(file_at)
             .ok()
             .and_then(|at| index.files.get(at))
@@ -1973,5 +1948,22 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("used by: nothing in the workspace"), "{text}");
+    }
+
+    /// A test's parameters only its attribute macro fills: a fixture of the name in its own
+    /// module, never another module's fixture of that name.
+    #[test]
+    fn a_fixture_reaches_the_tests_its_macro_hands_it_to() {
+        let dir = crate::testutil::temp_dir("ctx-fixture");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "#[cfg(test)]\nmod a {\n    #[fixture]\n    fn text() -> u8 {\n        1\n    }\n\n    #[rstest]\n    fn takes(text: u8) {\n        assert_eq!(text, 1);\n    }\n}\n\n#[cfg(test)]\nmod b {\n    #[fixture]\n    fn text() -> u8 {\n        2\n    }\n\n    #[rstest]\n    fn other(text: u8) {\n        assert_eq!(text, 2);\n    }\n}\n",
+        )
+        .unwrap();
+        let text = run(&dir, "src/lib.rs:4", &options(), Instant::now()).unwrap();
+        assert!(text.contains("fn takes"), "{text}");
+        assert!(!text.contains("fn other"), "{text}");
+        assert!(text.contains("tests that reach it (by name, 1)"), "{text}");
     }
 }

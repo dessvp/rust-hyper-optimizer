@@ -1560,7 +1560,7 @@ pub(crate) fn lints_capped(repo: &Path) -> Result<std::process::Command> {
 }
 
 /// `test <name> ... FAILED`, or under `-q` the `---- <name> stdout ----` block of a failure.
-fn failed_tests(stdout: &str) -> Vec<String> {
+pub(crate) fn failed_tests(stdout: &str) -> Vec<String> {
     let mut failed: Vec<String> = stdout
         .lines()
         .filter_map(|line| {

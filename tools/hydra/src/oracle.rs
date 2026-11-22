@@ -1,11 +1,18 @@
 //! `hydra oracle`: hydra's answer to "which tests reach this?" checked against the tests.
 //!
 //! For each function sampled, the body is replaced by a panic in a copy of the repository (the
-//! working tree is never touched), the test binaries are built and run, and every test that
-//! fails is looked for in hydra's answer. A test that fails but is not in the answer is a miss;
-//! an answer of "none" with a failing test is a wrong negative, the one answer hydra must never
-//! give. The sample is spread evenly over the workspace's functions, the same every run, so two
-//! builds of hydra can be compared on it.
+//! working tree is never touched) and the whole suite runs: the tests that fail are the ones
+//! that truly reach it. Then the commands hydra's answer prints (`run: cargo test …`) run on
+//! the same broken copy, and hydra's answer is judged twice:
+//!
+//! - what Claude acts on: every failing test must fail under hydra's commands too. A test
+//!   they miss is a change that would ship untested; an answer of "none" with failing tests is
+//!   the worst of these.
+//! - what it says: every failing test should be among the tests it names; when one is not,
+//!   the count it gives is short.
+//!
+//! The sample is spread evenly over the workspace's functions with a body, the same every run,
+//! so two builds of hydra can be compared on it.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -20,12 +27,20 @@ pub(crate) const DEFAULT_SAMPLE: usize = 12;
 
 /// What one sampled function's check found.
 enum Verdict {
-    /// Every failing test is in hydra's answer (or none failed).
+    /// hydra's commands catch every failing test and its answer names them all.
     Held { failing: usize },
-    /// Tests fail that hydra's answer leaves out.
-    Missed { missed: Vec<String>, failing: usize },
-    /// The body cannot be replaced by a panic and still compile (`-> impl Trait`), or was
-    /// not found.
+    /// hydra's commands catch every failing test, but the answer names fewer.
+    Short {
+        unnamed: Vec<String>,
+        failing: usize,
+    },
+    /// Tests fail that hydra's commands do not run: `none` when it gave no command at all.
+    Missed {
+        missed: Vec<String>,
+        failing: usize,
+        none: bool,
+    },
+    /// The body cannot be replaced by a panic and still compile (`-> impl Trait`).
     Skipped(String),
 }
 
@@ -43,11 +58,11 @@ pub(crate) fn run(
     }
     let index = crate::query::open(repo)?;
     let exact = crate::exact::load(repo);
-    let chosen = choose(&index, sample, target);
+    let chosen = choose(repo, &index, sample, target);
     if chosen.is_empty() {
         return Err(Error::usage(&match target {
-            Some(name) => format!("oracle: no function named {name} outside tests"),
-            None => "oracle: no function outside tests to check".to_owned(),
+            Some(name) => format!("oracle: no function named {name} with a body outside tests"),
+            None => "oracle: no function with a body outside tests to check".to_owned(),
         }));
     }
     let tree = copy_of(repo)?;
@@ -63,64 +78,80 @@ pub(crate) fn run(
         )));
     }
     let already: BTreeSet<&str> = baseline.failed.iter().map(String::as_str).collect();
+    let options = crate::query::Options {
+        path: None,
+        kind: None,
+        budget: crate::query::Options::DEFAULT_BUDGET,
+        depth: crate::query::Options::DEFAULT_DEPTH,
+    };
     let mut out = String::new();
     let mut tally = Tally::default();
     for at in &chosen {
         let Some((file, item)) = item_at(&index, *at) else {
             continue;
         };
-        let answer = crate::ctx::neighbours(repo, &index, exact.as_deref(), *at);
-        let named: Vec<&str> = answer
+        let neighbours = crate::ctx::neighbours(repo, &index, exact.as_deref(), *at);
+        let named: Vec<&str> = neighbours
             .tests
             .iter()
             .filter_map(|test| item_at(&index, *test))
             .map(|(_, test)| test.name.as_str())
             .collect();
-        let verdict = check(&tree, file, item, &named, &already)?;
-        tally.add(&verdict, named.is_empty());
+        // The answer Claude reads, and the commands in it.
+        let place = format!("{}:{}", file.path, item.start);
+        let answer = crate::ctx::run(repo, &place, &options, started)?;
+        let commands = crate::test::commands(&answer);
+        let judged = Judged {
+            named: &named,
+            commands: &commands,
+            already: &already,
+        };
+        let verdict = check(&tree, file, item, &judged)?;
+        tally.add(&verdict);
         let label = format!(
-            "{}:{} {} · hydra: {} tests ({})",
-            file.path,
-            item.start,
+            "{place} {} · hydra: {} tests named ({}), {} commands",
             item.qualified(),
             named.len(),
-            answer.how
+            neighbours.how,
+            commands.len()
         );
-        match verdict {
-            Verdict::Held { failing } => {
-                writeln!(out, "  held   {label} · {failing} fail").ok();
-            }
-            Verdict::Missed { missed, failing } => {
-                let wrong = if named.is_empty() {
-                    "WRONG NONE"
-                } else {
-                    "MISSED"
-                };
-                let shown: Vec<&str> = missed.iter().take(5).map(String::as_str).collect();
-                writeln!(
-                    out,
-                    "  {wrong} {label} · {failing} fail, {} not in the answer: {}{}",
-                    missed.len(),
-                    shown.join(" "),
-                    if missed.len() > shown.len() {
-                        " …"
-                    } else {
-                        ""
-                    }
-                )
-                .ok();
-            }
-            Verdict::Skipped(why) => {
-                writeln!(out, "  skip   {label} · {why}").ok();
-            }
-        }
+        let list = |names: &[String]| {
+            let shown: Vec<&str> = names.iter().take(4).map(String::as_str).collect();
+            let more = if names.len() > shown.len() {
+                " …"
+            } else {
+                ""
+            };
+            format!("{}{more}", shown.join(" "))
+        };
+        let line = match verdict {
+            Verdict::Held { failing } => format!("  held    {label} · {failing} fail"),
+            Verdict::Short { unnamed, failing } => format!(
+                "  short   {label} · {failing} fail, all run by its commands; {} not named: {}",
+                unnamed.len(),
+                list(&unnamed)
+            ),
+            Verdict::Missed {
+                missed,
+                failing,
+                none,
+            } => format!(
+                "  {} {label} · {failing} fail, {} not run by its commands: {}",
+                if none { "NONE!!" } else { "MISSED" },
+                missed.len(),
+                list(&missed)
+            ),
+            Verdict::Skipped(why) => format!("  skip    {label} · {why}"),
+        };
+        writeln!(out, "{line}").ok();
     }
     let summary = format!(
-        "oracle: {} functions checked, {} held, {} wrong \"none\", {} with tests missing, {} skipped",
+        "oracle: {} functions checked · {} missed by hydra's commands ({} of them answered none) · {} named short · {} held · {} skipped",
         tally.checked(),
+        tally.missed.saturating_add(tally.none),
+        tally.none,
+        tally.short,
         tally.held,
-        tally.wrong_none,
-        tally.missed,
         tally.skipped
     );
     let mut text = format!("{summary}\n{out}");
@@ -131,20 +162,32 @@ pub(crate) fn run(
     Ok(text)
 }
 
+/// What a sampled function's tests are judged against: hydra's answer.
+struct Judged<'a> {
+    /// The test functions it names.
+    named: &'a [&'a str],
+    /// The `cargo test` argument lists it prints.
+    commands: &'a [Vec<String>],
+    /// Tests that fail with nothing changed: not the function's.
+    already: &'a BTreeSet<&'a str>,
+}
+
 #[derive(Default)]
 struct Tally {
     held: usize,
-    wrong_none: usize,
+    short: usize,
     missed: usize,
+    none: usize,
     skipped: usize,
 }
 
 impl Tally {
-    fn add(&mut self, verdict: &Verdict, said_none: bool) {
+    fn add(&mut self, verdict: &Verdict) {
         let slot = match verdict {
             Verdict::Held { .. } => &mut self.held,
-            Verdict::Missed { .. } if said_none => &mut self.wrong_none,
-            Verdict::Missed { .. } => &mut self.missed,
+            Verdict::Short { .. } => &mut self.short,
+            Verdict::Missed { none: true, .. } => &mut self.none,
+            Verdict::Missed { none: false, .. } => &mut self.missed,
             Verdict::Skipped(_) => &mut self.skipped,
         };
         *slot = slot.saturating_add(1);
@@ -152,8 +195,9 @@ impl Tally {
 
     fn checked(&self) -> usize {
         self.held
-            .saturating_add(self.wrong_none)
+            .saturating_add(self.short)
             .saturating_add(self.missed)
+            .saturating_add(self.none)
     }
 }
 
@@ -162,9 +206,10 @@ fn item_at(index: &Index, (file_at, item_at): (usize, usize)) -> Option<(&File, 
     Some((file, file.items.get(item_at)?))
 }
 
-/// The functions to check: production functions with a body of their own, spread evenly over
-/// the workspace in path order, or the ones named `target`.
-fn choose(index: &Index, sample: usize, target: Option<&str>) -> Vec<(usize, usize)> {
+/// The functions to check: production functions with a body of their own (not a trait's
+/// declaration, not one a macro writes), spread evenly over the workspace in path order, or
+/// the ones named `target`.
+fn choose(repo: &Path, index: &Index, sample: usize, target: Option<&str>) -> Vec<(usize, usize)> {
     let mut candidates: Vec<(usize, usize)> = Vec::new();
     for (file_at, file) in index.files.iter().enumerate() {
         let production = !file.path.split('/').any(|part| {
@@ -173,12 +218,15 @@ fn choose(index: &Index, sample: usize, target: Option<&str>) -> Vec<(usize, usi
         if !production {
             continue;
         }
+        let Ok(text) = std::fs::read_to_string(repo.join(&file.path)) else {
+            continue;
+        };
         for (item_at, item) in file.items.iter().enumerate() {
             let function = matches!(item.kind, Kind::Fn | Kind::Method)
                 && !item.test
                 && item.written_by.is_empty();
             let named = target.is_none_or(|name| item.name == name || item.qualified() == name);
-            if function && named {
+            if function && named && body_of(&text, item).is_some() {
                 candidates.push((file_at, item_at));
             }
         }
@@ -227,14 +275,9 @@ fn copy_of(repo: &Path) -> Result<PathBuf> {
     Ok(tree)
 }
 
-/// Replaces the function's body by a panic in the copy, runs the tests, puts the body back.
-fn check(
-    tree: &Path,
-    file: &File,
-    item: &Item,
-    named: &[&str],
-    already: &BTreeSet<&str>,
-) -> Result<Verdict> {
+/// Replaces the function's body by a panic in the copy, runs the whole suite and then hydra's
+/// commands on it, puts the body back.
+fn check(tree: &Path, file: &File, item: &Item, judged: &Judged<'_>) -> Result<Verdict> {
     let path = tree.join(&file.path);
     let original = std::fs::read_to_string(&path)?;
     let Some((open, close)) = body_of(&original, item) else {
@@ -243,42 +286,69 @@ fn check(
     let mut changed = original.clone();
     changed.replace_range(open..close, "{ ::core::panic!(\"hydra oracle\") }");
     std::fs::write(&path, &changed)?;
-    let tested = crate::rewrite::test_binaries(tree);
+    let outcome = run_broken(tree, judged.commands);
     std::fs::write(&path, &original)?;
-    let tested = tested?;
-    if tested
-        .failed
-        .iter()
-        .any(|name| name.starts_with("(no test named)"))
-    {
+    let (suite, caught) = outcome?;
+    if suite.iter().any(|name| name.starts_with("(no test named)")) {
         return Ok(Verdict::Skipped(
             "it does not compile with its body replaced by a panic".to_owned(),
         ));
     }
-    let failing: Vec<&String> = tested
-        .failed
+    let failing: Vec<&String> = suite
         .iter()
-        .filter(|name| !already.contains(name.as_str()))
+        .filter(|name| !judged.already.contains(name.as_str()))
         .collect();
     let missed: Vec<String> = failing
         .iter()
+        .filter(|name| !caught.contains(name.as_str()))
+        .map(|name| (*name).clone())
+        .collect();
+    if !missed.is_empty() {
+        return Ok(Verdict::Missed {
+            missed,
+            failing: failing.len(),
+            none: judged.commands.is_empty(),
+        });
+    }
+    let unnamed: Vec<String> = failing
+        .iter()
         .filter(|name| {
-            !named
+            !judged
+                .named
                 .iter()
                 .any(|test| name.split("::").any(|part| part == *test))
         })
         .map(|name| (*name).clone())
         .collect();
-    Ok(if missed.is_empty() {
+    Ok(if unnamed.is_empty() {
         Verdict::Held {
             failing: failing.len(),
         }
     } else {
-        Verdict::Missed {
-            missed,
+        Verdict::Short {
+            unnamed,
             failing: failing.len(),
         }
     })
+}
+
+/// On the broken copy: the tests of the whole suite that fail, and those that fail under
+/// hydra's commands.
+fn run_broken(tree: &Path, commands: &[Vec<String>]) -> Result<(Vec<String>, BTreeSet<String>)> {
+    let suite = crate::rewrite::test_binaries(tree)?.failed;
+    let mut caught = BTreeSet::new();
+    let failing_any = suite
+        .iter()
+        .any(|name| !name.starts_with("(no test named)"));
+    if failing_any {
+        for args in commands {
+            let output = crate::test::cargo_test(tree, args)?;
+            caught.extend(crate::rewrite::failed_tests(&String::from_utf8_lossy(
+                &output.stdout,
+            )));
+        }
+    }
+    Ok((suite, caught))
 }
 
 /// The byte range of the function's body block, braces included: the function of the item's
