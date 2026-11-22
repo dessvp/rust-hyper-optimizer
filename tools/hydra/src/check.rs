@@ -1458,6 +1458,10 @@ fn places(problems: &[&Problem]) -> String {
 /// The innermost item of `file` that holds `line`.
 fn holder(file: &File, line: u64) -> Option<&crate::index::Item> {
     let line = u32::try_from(line).ok()?;
+    // An error on an attribute (`#[builder(…)]` a derive rejects) is its item's.
+    if let Some(at) = crate::ctx::attributed(file, line) {
+        return file.items.get(at);
+    }
     file.items
         .iter()
         .filter(|item| item.kind != Kind::Variant && item.start <= line && line <= item.end)

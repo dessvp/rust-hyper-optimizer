@@ -677,6 +677,7 @@ pub(crate) fn impact(
     }
     let mut out = String::new();
     several(&mut out, &index, &start, query);
+    let first = start.first().copied();
     let (levels, how) = impact_levels(repo, &index, start, options.depth);
     let mut budget = Budget::new(options.budget);
     let mut tests: BTreeSet<String> = BTreeSet::new();
@@ -694,7 +695,7 @@ pub(crate) fn impact(
                 .any(|part| matches!(part, "benches" | "fuzz"));
             if item.test_fn {
                 tests.insert(item.name.clone());
-            } else if target && item.owner.is_empty() {
+            } else if target && item.owner.is_empty() && !item.name.ends_with('!') {
                 targets.insert(format!("{}:{}", file.path, item.name));
             }
         }
@@ -724,6 +725,11 @@ pub(crate) fn impact(
         )
         .ok();
     }
+    if tests.is_empty()
+        && let Some(at) = first
+    {
+        tests_further(&mut out, repo, &index, at, levels.len());
+    }
     if !targets.is_empty() && budget.take() {
         let names: Vec<&str> = targets.iter().map(String::as_str).collect();
         writeln!(
@@ -749,6 +755,27 @@ pub(crate) fn impact(
         started,
     );
     Ok(out)
+}
+
+/// No test within an impact's steps is not no test: the test walk goes further, as `hydra_ctx`
+/// counts it (by name).
+fn tests_further(out: &mut String, repo: &Path, index: &Index, at: (usize, usize), steps: usize) {
+    let exact = crate::exact::load(repo);
+    let reach = crate::ctx::neighbours(repo, index, exact.as_deref(), at);
+    let names: BTreeSet<&str> = reach
+        .tests
+        .iter()
+        .filter_map(|(f, i)| item_at_of(index, *f, *i))
+        .map(|item| item.name.as_str())
+        .collect();
+    if !names.is_empty() {
+        writeln!(
+            out,
+            "no test within {steps} steps; {} tests reach it further: hydra_ctx lists them and the line that runs them",
+            names.len()
+        )
+        .ok();
+    }
 }
 
 /// Where a `macro_rules!` can be invoked: one defined inside a function is that function's

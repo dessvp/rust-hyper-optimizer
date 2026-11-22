@@ -528,6 +528,18 @@ fn report_doc_tests(
     crates: &[query::Crate],
     item: &Item,
 ) {
+    // A doc test is code outside the crate: it names no test code and no function's own items.
+    let local = index.files.iter().any(|file| {
+        file.items.iter().any(|outer| {
+            matches!(outer.kind, Kind::Fn | Kind::Method)
+                && outer.start < item.start
+                && item.end <= outer.end
+                && file.items.iter().any(|i| std::ptr::eq(i, item))
+        })
+    });
+    if item.test || local {
+        return;
+    }
     let found = doc_tests(repo, index, item);
     if found.is_empty() {
         return;
@@ -614,6 +626,17 @@ fn documented(file: &File, line: u32) -> Option<usize> {
         item.start > first && item.end >= line && item.end < next.start && item.start < line
     });
     (!gap_holds_code && next.start.saturating_sub(line) <= 60).then_some(next_at)
+}
+
+/// The item whose doc comments or attributes hold `line` (between its `head` and its first
+/// line).
+pub(crate) fn attributed(file: &File, line: u32) -> Option<usize> {
+    file.items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.kind != Kind::Variant && item.head <= line && line < item.start)
+        .min_by_key(|(_, item)| item.start.saturating_sub(item.head))
+        .map(|(at, _)| at)
 }
 
 pub(crate) fn innermost(file: &File, line: u32) -> Option<usize> {
@@ -796,7 +819,9 @@ impl<'a> Graph<'a> {
                 .iter()
                 .filter(|o| o.symbol == symbol && !o.definition)
             {
-                match innermost(file, occurrence.line) {
+                // `#[derive(TypedBuilder)]` sits on the struct's attribute lines: the struct's.
+                match attributed(file, occurrence.line).or_else(|| innermost(file, occurrence.line))
+                {
                     Some(item_at) => {
                         holders.insert((file_at, item_at));
                     }
@@ -862,9 +887,13 @@ impl<'a> Graph<'a> {
         let Some(seen) = self.exact.file(&file.path) else {
             return;
         };
-        // Where each symbol is defined, in a workspace file the code index knows.
+        // Where each symbol is defined, in a workspace file the code index knows, and how
+        // often: rust-analyzer gives every function-local `struct Foo` of a module one symbol.
         let mut defined: std::collections::HashMap<u32, (usize, u32)> =
             std::collections::HashMap::new();
+        let mut definitions: std::collections::HashMap<u32, usize> =
+            std::collections::HashMap::new();
+        let mut own: BTreeSet<u32> = BTreeSet::new();
         for other in &self.exact.files {
             let Some(&file_at) = self.files.get(other.path.as_str()) else {
                 continue;
@@ -873,6 +902,14 @@ impl<'a> Graph<'a> {
                 defined
                     .entry(occurrence.symbol)
                     .or_insert((file_at, occurrence.line));
+                let count = definitions.entry(occurrence.symbol).or_default();
+                *count = count.saturating_add(1);
+                if other.path == file.path
+                    && item.start <= occurrence.line
+                    && occurrence.line <= item.end
+                {
+                    own.insert(occurrence.symbol);
+                }
             }
         }
         let mut seen_symbols = BTreeSet::new();
@@ -887,6 +924,13 @@ impl<'a> Graph<'a> {
             {
                 continue;
             }
+            // The item's own (a local struct it declares), or defined at several places that
+            // one symbol cannot tell apart: no use to name.
+            if own.contains(&occurrence.symbol)
+                || definitions.get(&occurrence.symbol).is_some_and(|n| *n > 1)
+            {
+                continue;
+            }
             let Some(&(def_file_at, def_line)) = defined.get(&occurrence.symbol) else {
                 continue; // std or a dependency
             };
@@ -897,6 +941,10 @@ impl<'a> Graph<'a> {
             else {
                 continue;
             };
+            // An import is no definition of what it names.
+            if def.kind == Kind::Use {
+                continue;
+            }
             if (std::ptr::eq(def_file, file) && def.start == item.start)
                 || !seen_items.insert((def_file_at, def.start))
             {
@@ -1031,8 +1079,55 @@ impl<'a> Graph<'a> {
         stale
     }
 
+    /// For an item declared inside a function (a test's own `struct Foo`), that function:
+    /// nothing outside it can name the item, whatever symbol rust-analyzer shares among them.
+    fn local_scope(&self, item: &Item) -> Option<(usize, u32, u32)> {
+        let (file_at, file) = self
+            .view
+            .index
+            .files
+            .iter()
+            .enumerate()
+            .find(|(_, file)| file.items.iter().any(|i| std::ptr::eq(i, item)))?;
+        file.items
+            .iter()
+            .filter(|outer| {
+                matches!(outer.kind, Kind::Fn | Kind::Method)
+                    && outer.start < item.start
+                    && item.end <= outer.end
+            })
+            .min_by_key(|outer| outer.end.saturating_sub(outer.start))
+            .map(|outer| (file_at, outer.start, outer.end))
+    }
+
+    /// Keeps the holders inside `scope` (a function-local item's function), all when none.
+    fn within(&self, holders: &mut BTreeSet<(usize, usize)>, scope: Option<(usize, u32, u32)>) {
+        if let Some((file_at, start, end)) = scope {
+            holders.retain(|at| {
+                at.0 == file_at
+                    && self
+                        .item(*at)
+                        .is_some_and(|(_, holder)| start <= holder.start && holder.end <= end)
+            });
+        }
+    }
+
+    /// Keeps the holders a start item can be used from: its macro's scope, its function.
+    fn scoped(
+        &self,
+        holders: &mut BTreeSet<(usize, usize)>,
+        scope: Option<&query::MacroScope>,
+        local: Option<(usize, u32, u32)>,
+    ) {
+        if let Some(scope) = scope {
+            holders.retain(|at| self.in_scope(scope, *at));
+        }
+        self.within(holders, local);
+    }
+
     fn used_by(&self, out: &mut String, symbol: u32, item: &Item) {
         let (mut holders, imports) = self.holders_of_method(symbol);
+        self.within(&mut holders, self.local_scope(item));
         let through = self.through_trait(symbol);
         // rust-analyzer gives two functions' own `check!` macros one symbol: each is its own.
         let scope = query::MacroScope::of(self.view.index, item);
@@ -1194,14 +1289,13 @@ impl<'a> Graph<'a> {
         let scope = self
             .item(at)
             .map(|(_, item)| query::MacroScope::of(self.view.index, item));
+        let local = self.item(at).and_then(|(_, item)| self.local_scope(item));
         for _ in 0..TEST_DEPTH {
             let mut next = Vec::new();
             for current in &frontier {
                 let (mut holders, _) = self.holders(*current);
-                if *current == symbol
-                    && let Some(scope) = &scope
-                {
-                    holders.retain(|at| self.in_scope(scope, *at));
+                if *current == symbol {
+                    self.scoped(&mut holders, scope.as_ref(), local);
                 }
                 for at in holders {
                     let Some((_, holder)) = self.item(at) else {
@@ -1211,11 +1305,15 @@ impl<'a> Graph<'a> {
                     // is walked through to the tests that call it.
                     if holder.test_fn {
                         found.insert(at);
-                    } else if let Some(up) = self.symbol_at(at)
-                        && seen_symbols.insert(up)
-                    {
-                        hand_over(at, &mut by_name);
-                        next.push(up);
+                    } else if let Some(up) = self.symbol_at(at) {
+                        if seen_symbols.insert(up) {
+                            hand_over(at, &mut by_name);
+                            next.push(up);
+                        }
+                    } else {
+                        // rust-analyzer has no symbol for it (a `#[proc_macro_derive]` entry,
+                        // an impl block): the walk goes on from it by name, not nowhere.
+                        by_name.insert(at);
                     }
                     // `parse` resolves to the standard library, not to `from_str`: the trait
                     // entry is followed by its call-site name.

@@ -209,15 +209,15 @@ owner's exemption).
 | 168 | tower-sessions (async) | `test --target SessionStore::load` ran 4 tests, missing ones ctx says reach it | fixed: the trait-aware walk: 27 tests run |
 | 169 | tower-sessions (async) | brief: "Session::is_modified ← load" under can-break (a name collision) and "MemoryStore::load · 0 users outside" although every dyn and generic call reaches it | fixed: brief's exact users are trait-aware, and the by-name collision is gone with them; "0 users outside" was right (the change edited every caller) |
 | 170 | typed-builder (proc) | `refs build_method` (a field) said "0 uses in 0 items, 0 files; 0 definitions"; grep found 6 | fixed: exact refs finds fields by their symbols: 0 → 8 uses |
-| 171 | typed-builder (proc) | ctx says "(by name, 57)" tests for every macro item while impact says "0 in tests" | open |
+| 171 | typed-builder (proc) | ctx says "(by name, 57)" tests for every macro item while impact says "0 in tests" | fixed: the exact walk goes on by name from a holder rust-analyzer has no symbol for (the `#[proc_macro_derive]` entry): `BuildMethodSettings` none → 59 tests; impact says the same count when none are within its steps |
 | 172 | typed-builder, arrayvec | map leads with the kit's example crates (docs/rust-kit/example) before the project's own | fixed: `map` leaves the kit's `docs/rust-kit` and `.claude` out unless `--path` asks for them |
 | 173 | typed-builder (proc) | outline on a directory drops files | open |
-| 174 | typed-builder (proc) | The exact walk does not follow `#[derive(TypedBuilder)]` to the macro's code: ctx BuildMethodSettings "none within 10 steps — it owes one" | open |
-| 175 | typed-builder (proc) | ctx BuildMethodSettings lists "uses: proc_macro2::TokenStream" | open |
-| 176 | typed-builder (proc) | ctx on a test lists `Foo tests.rs:9-12` and `Bar tests.rs:672-677`: name collisions | open |
+| 174 | typed-builder (proc) | The exact walk does not follow `#[derive(TypedBuilder)]` to the macro's code: ctx BuildMethodSettings "none within 10 steps — it owes one" | fixed: a use on an item's attribute lines (`#[derive(TypedBuilder)]`) is that item's, and the walk continues by name past symbol-less holders: none → 59 tests |
+| 175 | typed-builder (proc) | ctx BuildMethodSettings lists "uses: proc_macro2::TokenStream" | fixed: an import is no definition of what it names |
+| 176 | typed-builder (proc) | ctx on a test lists `Foo tests.rs:9-12` and `Bar tests.rs:672-677`: name collisions | fixed: rust-analyzer gives every function-local `Foo` of a module one symbol; a symbol the item defines is its own, one defined at several places is not guessed, and a local item's users stay in its function (78 → 1); doc tests skip test code and local items |
 | 177 | typed-builder (proc) | find misses derive-generated types and tags examples `[test]` | open |
 | 178 | typed-builder (proc) | check attached "def FieldBuilderAttr::with" to an error the change made elsewhere | open |
-| 179 | typed-builder (proc) | A derive attribute's errors are placed "outside any item" | open |
+| 179 | typed-builder (proc) | A derive attribute's errors are placed "outside any item" | fixed: an error on an attribute line is placed in its item |
 | 180 | typed-builder (proc) | A `quote!` move error is placed at quote-1.0.47/src/lib.rs:723, not at the call | open |
 | 181 | typed-builder (proc) | rewrite refuses an unbalanced fragment (a statement inside a body) | open |
 | 182 | typed-builder (proc) | brief's counts disagree (68 and 59; "11 tests" for 2) | open |
@@ -227,7 +227,7 @@ owner's exemption).
 | 186 | arrayvec (unsafe) | bench does not cap lints as test does: "cargo bench failed: error: declaration of an unsafe method" | fixed: bench builds with lints capped as test does; libtest/bencher results (`test x ... bench: 24 ns/iter (+/- 1)`) are read too, with hydra keeping their `save=`/`against=` baselines (`+0.00% · within its spread`) |
 | 187 | arrayvec (unsafe) | test with no target ran `-- char::` (2 tests) yet said "all targets, as the gate counts them" | fixed: the line says what ran: `the selected tests in every target, built with lints capped; doc tests are not run here`, never "all targets, as the gate counts them" |
 | 188 | arrayvec (unsafe) | "check: 0 compile errors … 251 elsewhere" on a crate the gate cannot compile (`unsafe_code = "forbid"`) | fixed: a rustc lint the manifest sets to `deny` or `forbid` is a compile error in check, with why (`unsafe_code = "forbid" in the manifest: cargo build and the gate's test step stop on it`): arrayvec 0 → 49 compile errors, the gate's 202 in all |
-| 189 | arrayvec (unsafe) | impact on `ArrayString::new` lists no benchmarks, yet every arraystring benchmark calls it | open |
+| 189 | arrayvec (unsafe) | impact on `ArrayString::new` lists no benchmarks, yet every arraystring benchmark calls it | fixed: impact lists 6 benches (the trait-aware walk); a `benchmark_group!` call is not one of them |
 
 ## Round five: an error migration, performance work, and a re-run (2026-11-22)
 
