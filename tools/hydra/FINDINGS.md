@@ -186,22 +186,22 @@ rename); the macro-written ones are found but not yet named by their types.
 
 | # | Project | Finding | Status |
 |---|---|---|---|
-| 122 | num-integer (re-run) | `rename Average::average_floor` misses the blanket impl's method (`impl<I: Integer> Average for I`, average.rs:56): applied, it breaks the build | open |
-| 123 | num-integer (re-run) | A macro-written method is `$T::div_floor`; `ctx i8::div_floor` says "nothing matches" | open |
-| 124 | num-integer (re-run) | `rename` says "0 items match" for test fns and refuses `path:line`, despite its own hint | open |
-| 125 | num-integer (re-run) | `check` counts one place per macro expansion (210) where rewrite counts source places (39); the shape `$a()` ×42 is too vague for a rule | open |
-| 126 | num-integer (re-run) | A rewrite said "compiling, tests pass" while it added 8 `incompatible_msrv` problems (`Self::MIN` on a 1.31 crate) | open |
-| 127 | num-integer (re-run) | Places in bench files that never compile on stable were counted as kept | open |
-| 128 | num-integer (re-run) | A multi-line replacement kept the rule's own indentation | open |
-| 129 | num-integer (re-run) | The command line has no `wish` | open |
+| 122 | num-integer (re-run) | `rename Average::average_floor` misses the blanket impl's method (`impl<I: Integer> Average for I`, average.rs:56): applied, it breaks the build | fixed: renaming a trait's method takes every impl's method of that trait and the calls resolved to them (`1 impls of the trait method included`); applied on a copy, 262 tests pass |
+| 123 | num-integer (re-run) | A macro-written method is `$T::div_floor`; `ctx i8::div_floor` says "nothing matches" | fixed: `Type::name` finds the method a macro writes for `$T` when an invocation of that macro names the type; its users are not filtered by a `$T` owner no code spells (6 users, lib.rs:663 and the benches included) |
+| 124 | num-integer (re-run) | `rename` says "0 items match" for test fns and refuses `path:line`, despite its own hint | fixed: rename finds its item as ctx does (`path:line`, `module::name`); a test is renamed when no code matches; an item a macro writes is refused with the way to do it (a rule on the macro's text) |
+| 125 | num-integer (re-run) | `check` counts one place per macro expansion (210) where rewrite counts source places (39); the shape `$a()` ×42 is too vague for a rule | fixed: shapes count each source span once (41 places, rewrite's 39 plus two in a doc test), and a shape with no name (`$a()`) takes the operand's names (`<$$T>::min_value()`) |
+| 126 | num-integer (re-run) | A rewrite said "compiling, tests pass" while it added 8 `incompatible_msrv` problems (`Self::MIN` on a 1.31 crate) | fixed: after an applied rewrite, clippy's problems at the rewritten places are said in one line (`1 clippy::incompatible_msrv (src/lib.rs:512)`), or that they are lint-clean |
+| 127 | num-integer (re-run) | Places in bench files that never compile on stable were counted as kept | fixed: `4 of the kept places are in files that did not compile before (benches/average.rs): the compiler could not check them` |
+| 128 | num-integer (re-run) | A multi-line replacement kept the rule's own indentation | fixed: a multi-line replacement is indented for its place, its lines kept relative to each other; tested |
+| 129 | num-integer (re-run) | The command line has no `wish` | fixed: `hydra wish <what you wanted> [--instead <what you did>]` |
 | 130 | num-integer (re-run) | The test line for `test_roots!(i8, u8)` is `-- i8`, where `--test roots -- i8:: u8::` selects exactly its tests; `ctx test_roots` counts 14 for 13 | open |
 | 131 | num-integer (re-run) | By-name users inside a test's local macro show as `macro check_binomial`, not the test that holds it | open |
-| 132 | tinyjson (perf) | By name, `ctx parse_string` listed `JsonParser::new` and `JsonValue::format` as uses, `impact` listed `parse_number` as a caller | open |
+| 132 | tinyjson (perf) | By name, `ctx parse_string` listed `JsonParser::new` and `JsonValue::format` as uses, `impact` listed `parse_number` as a caller | won't: by name a method is a guess unless its type is named, and the answer says so; `hydra_exact` is the exact answer (the trial confirmed it) |
 | 133 | tinyjson (perf) | Exact `ctx from_str`: "none … owes one" where tests reach it through `str::parse` | open |
-| 134 | tinyjson (perf) | `hydra edit <item> -` (standard input, as the usage says): "unknown option: -" | open |
-| 135 | tinyjson (perf) | `edit JsonParser` with text that had no docs dropped the struct's doc block (21 lines → 10) without a word | open |
-| 136 | tinyjson (perf) | `grep 'parse()'` read the text as a regular expression and matched `fn parse_true(` | open |
+| 134 | tinyjson (perf) | `hydra edit <item> -` (standard input, as the usage says): "unknown option: -" | fixed: `-` is the standard input, not an option |
+| 135 | tinyjson (perf) | `edit JsonParser` with text that had no docs dropped the struct's doc block (21 lines → 10) without a word | fixed: new text with no doc comment or attribute keeps the item's own, and the answer says so |
+| 136 | tinyjson (perf) | `grep 'parse()'` read the text as a regular expression and matched `fn parse_true(` | fixed: `literal=true` (`-F`) searches plain text, and a pattern with `()` is read as plain text |
 | 137 | tinyjson (perf) | `brief --base main` in a repository whose branch is `master`: "no merge base with main", nothing more | open |
 | 138 | tinyjson (perf) | `mutants none(no domain crate)` reads like a pass and tested nothing; a hand-made mutation survived all 48 tests | open |
-| 139 | tinyjson (perf) | Performance work had nothing from hydra: the call path from a bench to the hot function, allocation sites, a bench run that compares with a baseline and warns of noise | open |
+| 139 | tinyjson (perf) | Performance work had nothing from hydra: the call path from a bench to the hot function, allocation sites, a bench run that compares with a baseline and warns of noise | fixed: `hydra_path from= to=` (the chain of calls, by name: bench `parse` → `JsonParser::parse` → `parse_any` → `parse_string`), `hydra_allocs target= depth=` (the lines that allocate or copy, item by item, with a count by kind), `hydra_bench` (criterion's results one line each, their change and verdict, `NOISY` over a 5% spread, `save=`/`against=` baselines); a profile stays outside hydra |
 | 140 | tinyjson (perf) | `check --new` totals jumped (82, 68, 67, 81) after a revert | open |
