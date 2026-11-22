@@ -32,6 +32,8 @@ const EXACT_FILE: &str = "exact.index";
 const SCIP_FILE: &str = "index.scip";
 /// Held by the process that is rebuilding the index: its pid.
 const BUILDING_FILE: &str = "exact.building";
+/// Why the last build failed, and the tree it failed on.
+const FAILED_FILE: &str = "exact.failed";
 /// rust-analyzer's configuration for the run: every feature on.
 const CONFIG_FILE: &str = "rust-analyzer.json";
 /// A rebuild older than this has died without saying so; another may start.
@@ -149,7 +151,7 @@ fn refresh(repo: &Path) {
         return;
     };
     let building = dir.join(BUILDING_FILE);
-    if alive(&building) {
+    if alive(&building) || failure(repo).is_some() {
         return;
     }
     let (Ok(exe), Ok(log)) = (
@@ -222,18 +224,78 @@ pub(crate) fn build(repo: &Path, started: Instant) -> Result<String> {
     std::fs::write(&building, std::process::id().to_string())?;
     let result = build_with(repo, &dir, &scip, &config, run_started, started);
     drop(std::fs::remove_file(&building));
+    record(repo, &dir, result.as_ref().err().map(ToString::to_string));
     result
 }
 
-fn build_with(
+/// Keeps a failed build's reason with the tree it failed on, or clears it after a success:
+/// answers say why they are by name, and no rebuild is tried until the code changes.
+fn record(repo: &Path, dir: &Path, failed: Option<String>) {
+    let path = dir.join(FAILED_FILE);
+    match failed {
+        None => drop(std::fs::remove_file(&path)),
+        Some(reason) => {
+            let tree = crate::fingerprint::compute(repo, dir).digest;
+            let reason = reason.replace('\n', " ");
+            drop(std::fs::write(&path, format!("{tree}\n{reason}")));
+        }
+    }
+}
+
+/// Where the exact index of `repo` stands, for an answer that is by name because of it: being
+/// built, failed for the code as it is (and why), or to be rebuilt by the next question.
+pub(crate) fn condition(repo: &Path) -> String {
+    if rebuilding(repo) {
+        "the exact index is being built in the background: ask again in seconds".to_owned()
+    } else if let Some(reason) = failure(repo) {
+        format!(
+            "the exact index could not be built for this code, so these answers are by name; it is tried again when the code changes ({reason})"
+        )
+    } else {
+        "the exact index rebuilds itself on the next question".to_owned()
+    }
+}
+
+/// Why the exact index could not be built for the code as it is now, if it could not.
+pub(crate) fn failure(repo: &Path) -> Option<String> {
+    let dir = state::dir_for(repo).ok()?;
+    let text = std::fs::read_to_string(dir.join(FAILED_FILE)).ok()?;
+    let (tree, reason) = text.split_once('\n')?;
+    (tree == crate::fingerprint::compute(repo, &dir).digest).then(|| reason.trim().to_owned())
+}
+
+/// The toolchain hydra itself is pinned to (its `rust-toolchain.toml`), which carries a
+/// rust-analyzer wherever hydra was built.
+fn own_toolchain() -> &'static str {
+    include_str!("../rust-toolchain.toml")
+        .lines()
+        .find_map(|line| {
+            let value = line
+                .trim()
+                .strip_prefix("channel")?
+                .trim()
+                .strip_prefix('=')?;
+            Some(value.trim().trim_matches('"'))
+        })
+        .unwrap_or("stable")
+}
+
+/// `rust-analyzer scip` on the repository, through the project's toolchain or a named one.
+fn analyzer(
     repo: &Path,
-    dir: &Path,
-    scip: &Path,
     config: &Path,
-    run_started: u128,
-    started: Instant,
-) -> Result<String> {
-    let output = Command::new("rust-analyzer")
+    scip: &Path,
+    toolchain: Option<&str>,
+) -> Result<std::process::Output> {
+    let mut command = match toolchain {
+        Some(name) => {
+            let mut command = Command::new("rustup");
+            command.args(["run", name, "rust-analyzer"]);
+            command
+        }
+        None => Command::new("rust-analyzer"),
+    };
+    command
         .args(["scip", ".", "--exclude-vendored-libraries", "--config-path"])
         .arg(config)
         .arg("--output")
@@ -245,7 +307,25 @@ fn build_with(
             Error::external(&format!(
                 "rust-analyzer could not be started ({error}): rustup component add rust-analyzer"
             ))
-        })?;
+        })
+}
+
+fn build_with(
+    repo: &Path,
+    dir: &Path,
+    scip: &Path,
+    config: &Path,
+    run_started: u128,
+    started: Instant,
+) -> Result<String> {
+    let mut output = analyzer(repo, config, scip, None)?;
+    // The project's own toolchain may have no rust-analyzer (a pin without the component):
+    // the one of the toolchain hydra is built with indexes it as well.
+    if !output.status.success()
+        && String::from_utf8_lossy(&output.stderr).contains("Unknown binary 'rust-analyzer'")
+    {
+        output = analyzer(repo, config, scip, Some(own_toolchain()))?;
+    }
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr);
         // Its progress lines come first ("Generating SCIP start..."): the cause is what says
@@ -678,6 +758,26 @@ pub(crate) fn names(symbol: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Exact, ExactFile, Occurrence, decode, names, store, with_paths};
+
+    #[test]
+    fn a_failed_build_is_reported_until_the_code_changes() -> crate::error::Result<()> {
+        let repo = std::env::temp_dir().join(format!("hydra-exact-failed-{}", std::process::id()));
+        std::fs::create_dir_all(repo.join("src"))?;
+        std::fs::write(repo.join("src/lib.rs"), "pub fn a() {}\n")?;
+        let dir = crate::state::dir_for(&repo)?;
+        super::record(&repo, &dir, Some("no analyzer\nfor this".to_owned()));
+        assert_eq!(
+            super::failure(&repo).as_deref(),
+            Some("no analyzer for this")
+        );
+        assert!(super::condition(&repo).contains("could not be built"));
+        std::fs::write(repo.join("src/lib.rs"), "pub fn b() {}\n")?;
+        assert_eq!(super::failure(&repo), None);
+        super::record(&repo, &dir, None);
+        assert!(!dir.join(super::FAILED_FILE).exists());
+        drop(std::fs::remove_dir_all(&repo));
+        Ok(())
+    }
 
     #[test]
     fn an_owner_is_a_whole_descriptor_never_a_suffix() {

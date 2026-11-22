@@ -682,9 +682,10 @@ fn describe(
         return;
     }
     let written = format!("written by macro_rules! {}", item.written_by);
+    let missing = format!("no exact index: {}", exact::condition(view.repo));
     let why = match view.exact {
         _ if in_a_macro(item) => written.as_str(),
-        None => "no exact index yet: it is being built in the background, ask again in seconds",
+        None => missing.as_str(),
         Some(exact) if !exact.fresh(view.repo, &file.path) => "file changed since hydra exact",
         Some(_) if !gate.is_empty() => {
             "rust-analyzer has no symbol for it: it indexes the default features, and this is built only with them off or others on"
@@ -1010,11 +1011,7 @@ impl<'a> Graph<'a> {
                 stale,
                 ", {} files changed since the exact index answer by name ({})",
                 self.stale.len(),
-                if exact::rebuilding(self.view.repo) {
-                    "it is being rebuilt in the background: ask again in seconds"
-                } else {
-                    "it rebuilds itself on the next question"
-                }
+                exact::condition(self.view.repo)
             )
             .ok();
         }

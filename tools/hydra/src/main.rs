@@ -598,6 +598,12 @@ fn repo_arg(arg: Option<&str>) -> Result<PathBuf> {
         Some(path) => PathBuf::from(path),
         None => std::env::current_dir()?,
     };
+    if !path.is_dir() {
+        return Err(Error::usage(&format!(
+            "repo: no directory at {} (the repository comes after the item: hydra <command> <item> [repo])",
+            path.display()
+        )));
+    }
     Ok(path.canonicalize()?)
 }
 
