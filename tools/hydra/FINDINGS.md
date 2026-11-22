@@ -138,7 +138,7 @@ call, and an 8-rule rewrite changed a macro and its 6 invocations.
 | 90 | measurements | `find kind=impl Measurement`: 0 items for a trait with 25 impls | fixed: `find` matches an `impl Trait for Type` by its trait (`find Measurement --kind impl`: 0 → 26) |
 | 91 | measurements | `refs Measurement::get_appropriate_units`: "1 definitions" where 15 impls override it | fixed: `refs Trait::method` counts the impls that define it: `16 (1 + 15 in impls) definitions` |
 | 92 | measurements | `ctx … all=true` still ended "· 16 more" | fixed: `all=true` lifts every list limit in `ctx` |
-| 93 | measurements | `hydra_test` failed to build the tests on lints the project had before ("37 errors", "0 passed") right after a rewrite whose tests passed with lints capped | fixed: `hydra_test` builds with lints capped, as rewrite's test run does, and says so; the gate judges the lints |
+| 93 | measurements | `hydra_test` failed to build the tests on lints the project had before ("37 errors", "0 passed") right after a rewrite whose tests passed with lints capped | fixed: `hydra_test` builds with lints capped, as rewrite's test run does, and says so; the gate judges the lints. Replayed at the adoption commit: 0 passed → 6 passed |
 | 94 | measurements | A rule `pub fn $a() $b` matched 0 places and said no more | fixed: a rule that starts with a statement or item keyword (`fn`, `pub`, `for`, `let`, `impl`, …) binds runs of tokens, the last hole running through the body; and a `{…}` block is an operand of its own |
 | 95 | measurements | After an edit, "your changed items: 0 problems" was followed by ~2,000 tokens of problems that were there before | fixed: outside the changed items, the changed files' problems are one line of counts per lint, with the `path=` that lists them |
 | 96 | measurements | A `hydra_edit` of a documented item duplicated its first doc lines: the replaced span started below them | fixed in the guard: the span was right on replay (head at the first `///`), and an edit whose text restates doc, comment or attribute lines just above the replaced span now takes them in, so they are never left twice |
@@ -161,3 +161,18 @@ call, and an 8-rule rewrite changed a macro and its 6 invocations.
 | 113 | num-integer | The gate said "lint FAIL" with 60 lint lines where the cause was E0554 (`#![feature]` on stable) | fixed: the gate's answer starts with the compile errors, placed, when there are any (`the code does not compile (n errors): the lint step stops here`) |
 | 114 | num-integer | `check` kept answering a stale `--locked` error after `Cargo.lock` changed | fixed: the clippy cache key also holds `Cargo.lock`, the toolchain file and `.cargo/config.toml`, which the tree may not track |
 | 115 | measurements | `gate fix=true`: clippy's own fix raised `neg_cmp_op_on_partial_ord` from 2 to 36 (the total fell 733 to 212) | won't: clippy's own `--fix` (bool_assert_comparison) wrote the new `neg_cmp_op_on_partial_ord` places; the gate's auto-fix is the owner's policy, and the count still fell 733 → 212 |
+
+### Round four, replayed against the recorded answers
+
+`tools/hydra/replay.sh <build> [baseline]` asks every recorded question again (the trials'
+repositories, plan-only) and prints the counts beside what was measured. Its first run caught
+regressions the unit tests did not.
+
+| # | Project | Finding | Status |
+|---|---|---|---|
+| 116 | *self* (xmlparser, measurements) | Indexing `macro_rules!` bodies made a written `#[test] fn $name` an entry point that ended the walk: xmlparser `parse_next_impl` 179 tests → 3, measurements 8 → 3 | fixed: an item a macro writes under a placeholder name stands for its macro, whose invocations are the tests (179 and 8 again) |
+| 117 | *self* (num-integer) | The rename's new skip of `fn name` in macro bodies dropped the impl methods (25 places → 23) | fixed: only a free fn written there is another item (25 again) |
+| 118 | *self* | Statement rules bound across a match arm (`return Ok(x, _ => return b)`) and lost precedence (`a + b.len()`) | fixed: a loose hole ends at a top-level `,` or `=>`, and a text with its own operator next to a postfix or an operator is parenthesised; tested |
+| 119 | *self* | `ctx all=true` could leave the next answer of the resident server unlimited | fixed: the limit is set back when each answer ends |
+| 120 | *self* | Tests reached partly by name were labelled exact; `impact` listed fixtures and bench groups as tests | fixed: `exact + by name`; benches and fuzz targets listed apart |
+| 121 | *self* (num-integer) | Replay of 113: the E0554 lines were shown, the headline still "lint: 463 problem(s)" | fixed: the headline says the code does not compile and the counts are partial |

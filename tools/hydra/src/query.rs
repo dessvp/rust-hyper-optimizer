@@ -444,6 +444,33 @@ pub(crate) fn outline(
 
 // ── impact ───────────────────────────────────────────────────────────────────
 
+/// When several items match an impact target: which, since they are taken together.
+fn several(out: &mut String, index: &Index, start: &[(usize, usize)], query: &str) {
+    if start.len() > 1 {
+        let named: Vec<String> = start
+            .iter()
+            .take(4)
+            .filter_map(|(f, i)| {
+                let file = index.files.get(*f)?;
+                let item = item_at_of(index, *f, *i)?;
+                Some(format!("{} {}:{}", item.qualified(), file.path, item.start))
+            })
+            .collect();
+        writeln!(
+            out,
+            "{} items match {query}, taken together: {}{} · narrow with path:line or module::name",
+            start.len(),
+            named.join(", "),
+            if start.len() > named.len() {
+                " …"
+            } else {
+                ""
+            }
+        )
+        .ok();
+    }
+}
+
 /// Everything that uses `query`, and what uses that, up to `depth` steps: the code a change
 /// can break, and the tests that exercise it.
 pub(crate) fn impact(
@@ -461,39 +488,27 @@ pub(crate) fn impact(
         )));
     }
     let mut out = String::new();
-    if start.len() > 1 {
-        let named: Vec<String> = start
-            .iter()
-            .take(4)
-            .filter_map(|(f, i)| {
-                let file = index.files.get(*f)?;
-                let item = item_at_of(&index, *f, *i)?;
-                Some(format!("{} {}:{}", item.qualified(), file.path, item.start))
-            })
-            .collect();
-        writeln!(
-            out,
-            "{} items match {query}, taken together: {}{} · narrow with path:line or module::name",
-            start.len(),
-            named.join(", "),
-            if start.len() > named.len() {
-                " …"
-            } else {
-                ""
-            }
-        )
-        .ok();
-    }
+    several(&mut out, &index, &start, query);
     let levels = reach(&index, start, options.depth);
     let mut budget = Budget::new(options.budget);
     let mut tests: BTreeSet<String> = BTreeSet::new();
+    let mut targets: BTreeSet<String> = BTreeSet::new();
     for (depth, level) in levels.iter().enumerate() {
         let (in_tests, in_code): (Vec<_>, Vec<_>) = level
             .iter()
             .filter_map(|(f, i)| Some((index.files.get(*f)?, item_at_of(&index, *f, *i)?)))
             .partition(|(_, item)| item.test);
-        for (_, item) in &in_tests {
-            tests.insert(item.name.clone());
+        for (file, item) in &in_tests {
+            // Test entry points run with `cargo test`; a bench or fuzz target is named apart.
+            let target = file
+                .path
+                .split('/')
+                .any(|part| matches!(part, "benches" | "fuzz"));
+            if item.test_fn {
+                tests.insert(item.name.clone());
+            } else if target && item.owner.is_empty() {
+                targets.insert(format!("{}:{}", file.path, item.name));
+            }
         }
         if budget.take() {
             writeln!(
@@ -516,6 +531,16 @@ pub(crate) fn impact(
         writeln!(
             out,
             "tests that reach it ({}): {}",
+            names.len(),
+            names.join(" ")
+        )
+        .ok();
+    }
+    if !targets.is_empty() && budget.take() {
+        let names: Vec<&str> = targets.iter().map(String::as_str).collect();
+        writeln!(
+            out,
+            "benches and fuzz targets that reach it ({}): {}",
             names.len(),
             names.join(" ")
         )
@@ -636,8 +661,9 @@ pub(crate) fn reach(
             // `FromStr::from_str`): reached from every item that spells that name and names the
             // type.
             for user in trait_callers(index, (*file_at, *item_at)) {
-                if seen.insert(user) {
-                    next.insert(user);
+                let lifted = lift(index, user);
+                if seen.insert(lifted) {
+                    next.insert(lifted);
                 }
             }
             // A proc macro is used where its derive name is: `#[derive(EnumTryAs)]`.
@@ -645,6 +671,7 @@ pub(crate) fn reach(
                 && let Some(alias) = index.id(&item.alias)
             {
                 for user in holders(postings.of(alias)) {
+                    let user = lift(index, user);
                     if seen.insert(user) {
                         next.insert(user);
                     }
@@ -693,8 +720,9 @@ pub(crate) fn reach(
                 if with_owner.as_ref().is_some_and(|set| !set.contains(&user)) {
                     continue;
                 }
-                if seen.insert(user) {
-                    next.insert(user);
+                let lifted = lift(index, user);
+                if seen.insert(lifted) {
+                    next.insert(lifted);
                 }
             }
         }
@@ -943,6 +971,33 @@ pub(crate) fn located(index: &Index, keep: impl Fn(&Item) -> bool) -> Vec<(usize
         }
     }
     found
+}
+
+/// What a use inside an item a macro writes under a placeholder name (`fn $name` in a
+/// `test!` macro's body) reaches: the macro, whose invocations are the real items (the
+/// tests `test!(parses_cdata, …)` writes). Any other item is itself.
+pub(crate) fn lift(index: &Index, at: (usize, usize)) -> (usize, usize) {
+    let Some(file) = index.files.get(at.0) else {
+        return at;
+    };
+    let Some(item) = file.items.get(at.1) else {
+        return at;
+    };
+    if item.written_by.is_empty() || !item.name.contains('$') {
+        return at;
+    }
+    file.items
+        .iter()
+        .enumerate()
+        .filter(|(_, outer)| {
+            outer.kind == Kind::Macro
+                && outer.name == item.written_by
+                && outer.start <= item.start
+                && item.end <= outer.end
+        })
+        .map(|(macro_at, _)| (at.0, macro_at))
+        .next()
+        .unwrap_or(at)
 }
 
 pub(crate) fn item_at_of(index: &Index, file: usize, item: usize) -> Option<&Item> {

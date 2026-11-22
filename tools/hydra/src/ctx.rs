@@ -38,6 +38,15 @@ std::thread_local! {
 fn list() -> usize {
     LIMIT.with(std::cell::Cell::get)
 }
+
+/// Sets the list length back to [`LIST`] when an answer is done, however it ends.
+struct Restore;
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        LIMIT.with(|cell| cell.set(LIST));
+    }
+}
 /// How far the search for tests goes.
 const TEST_DEPTH: usize = 10;
 
@@ -54,6 +63,8 @@ pub(crate) fn run(
         LIST
     };
     LIMIT.with(|cell| cell.set(limit));
+    // The resident server answers many questions: the next one gets the default again.
+    let _restore = Restore;
     let found = resolve(&index, target, options);
     let mut out = String::new();
     match found.as_slice() {
@@ -693,7 +704,7 @@ impl<'a> Graph<'a> {
 
     /// Tests reached through exact uses of uses, and the command that runs them.
     fn tests(&self, out: &mut String, crates: &[query::Crate], symbol: u32, at: (usize, usize)) {
-        let found = self.reach_tests(symbol, at);
+        let (found, by_name) = self.reach_tests(symbol, at);
         report_tests(
             out,
             &found
@@ -701,13 +712,18 @@ impl<'a> Graph<'a> {
                 .filter_map(|at| self.item(*at))
                 .collect::<Vec<_>>(),
             crates,
-            "exact",
+            // Some reached through macro bodies or changed files, which only names can walk.
+            if by_name > 0 {
+                "exact + by name"
+            } else {
+                "exact"
+            },
         );
     }
 
     /// The test entry points that reach `symbol` (the item at `at`) through exact uses of uses;
     /// uses the exact layer cannot see (in macro bodies, in changed files) are walked by name.
-    fn reach_tests(&self, symbol: u32, at: (usize, usize)) -> BTreeSet<(usize, usize)> {
+    fn reach_tests(&self, symbol: u32, at: (usize, usize)) -> (BTreeSet<(usize, usize)>, usize) {
         let mut seen_symbols: BTreeSet<u32> = BTreeSet::from([symbol]);
         let mut frontier: Vec<u32> = vec![symbol];
         let mut found: BTreeSet<(usize, usize)> = BTreeSet::new();
@@ -777,8 +793,10 @@ impl<'a> Graph<'a> {
         }
         let start: Vec<(usize, usize)> = by_name
             .into_iter()
+            .map(|at| query::lift(self.view.index, at))
             .filter(|at| !found.contains(at))
             .collect();
+        let exact = found.len();
         for at in &start {
             if self.item(*at).is_some_and(|(_, item)| item.test_fn) {
                 found.insert(*at);
@@ -791,7 +809,8 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-        found
+        let by_name = found.len().saturating_sub(exact);
+        (found, by_name)
     }
 }
 
@@ -846,7 +865,7 @@ pub(crate) fn neighbours(
         callers.remove(&at);
         return Neighbours {
             callers,
-            tests: graph.reach_tests(symbol, at),
+            tests: graph.reach_tests(symbol, at).0,
             how: EXACT,
         };
     }

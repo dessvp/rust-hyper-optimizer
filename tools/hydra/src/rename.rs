@@ -285,9 +285,16 @@ fn add_macro_places(
                 let boundary = before.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
                 // `fn nth_root()` in a macro body defines another function of that name (a
                 // test the macro writes), not a use of this one.
+                // An impl's method of that name (`impl Integer for $T { fn div_floor … }`) is
+                // this trait method's, and renamed.
                 let defines = line
                     .get(..byte)
-                    .is_some_and(|head| head.trim_end().ends_with("fn"));
+                    .is_some_and(|head| head.trim_end().ends_with("fn"))
+                    && file.items.iter().any(|written| {
+                        written.start == number
+                            && written.name == name
+                            && written.kind == crate::index::Kind::Fn
+                    });
                 if boundary && !defines && line.get(byte..).is_some_and(|rest| reads(rest, name)) {
                     let column = line.get(..byte).map_or(0, |head| head.chars().count());
                     let place = (

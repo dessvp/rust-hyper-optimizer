@@ -2799,9 +2799,23 @@ fn matches(
                 // A statement or item rule: a hole takes a run of tokens short of a `;` and of
                 // the first `{…}` (a body), the longest that lets the rest match; the last one
                 // runs to the `;` or through that body.
+                // A `;`, a `,` or a `=>` at this level ends a statement, an argument, an arm.
                 let to_semi = tokens
                     .iter()
-                    .position(|tok| matches!(&tok.tree, TokenTree::Punct(p) if p.as_char() == ';'))
+                    .enumerate()
+                    .position(|(at, tok)| match &tok.tree {
+                        TokenTree::Punct(p) if matches!(p.as_char(), ';' | ',') => true,
+                        TokenTree::Punct(p) if p.as_char() == '=' => {
+                            matches!(
+                                tokens.get(at.saturating_add(1)).map(|next| &next.tree),
+                                Some(TokenTree::Punct(next)) if next.as_char() == '>'
+                            ) && p.spacing() == proc_macro2::Spacing::Joint
+                        }
+                        TokenTree::Punct(_)
+                        | TokenTree::Group(_)
+                        | TokenTree::Ident(_)
+                        | TokenTree::Literal(_) => false,
+                    })
                     .unwrap_or(tokens.len());
                 let body = tokens.iter().take(to_semi).position(|tok| {
                     matches!(&tok.tree, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace)
@@ -2998,7 +3012,22 @@ fn fill(replacement: &str, bound: &BTreeMap<String, (usize, usize)>, source: &st
                 // `usize::from($a)` with `$a` = `(x >> 3)`: one pair of parentheses is enough.
                 let rest_after = after.get(len..).unwrap_or("");
                 let inside_call = out.ends_with('(') && rest_after.starts_with(')');
-                out.push_str(if inside_call { unwrapped(text) } else { text });
+                // A text with an operator of its own (`a + b`, bound by a statement rule) next to
+                // a method, `?`, an index or an operator keeps its meaning only in parentheses.
+                let tight_after = rest_after.starts_with(['.', '?', '[']);
+                let tight_before = out
+                    .trim_end()
+                    .ends_with(['&', '*', '-', '!', '+', '/', '%', '^', '|']);
+                let loose = binding_of_text(text) < POSTFIX;
+                if inside_call {
+                    out.push_str(unwrapped(text));
+                } else if loose && (tight_after || tight_before) {
+                    out.push('(');
+                    out.push_str(text);
+                    out.push(')');
+                } else {
+                    out.push_str(text);
+                }
             }
             Some(_) | None => {
                 out.push('$');
@@ -3058,6 +3087,19 @@ mod tests {
         assert_eq!(
             apply("for $x in $r $b ==>> for $x in ($r).rev() $b", source),
             "mod m {\n    pub fn a() -> u8 { 1 }\n    pub fn b() {}\n}\nfn f() { for x in (0..3).rev() { g(x); } }\n"
+        );
+    }
+
+    #[test]
+    fn a_statement_rule_stops_at_an_arm_and_keeps_precedence() {
+        let source = "fn f(a: u8, b: u8) -> u8 { let x = a + b; match a { 1 => return x, _ => return b } }\n";
+        assert_eq!(
+            apply("let $a = $b; ==>> let $a = $b.min(1);", source),
+            "fn f(a: u8, b: u8) -> u8 { let x = (a + b).min(1); match a { 1 => return x, _ => return b } }\n"
+        );
+        assert_eq!(
+            apply("return $x ==>> return Ok($x)", source),
+            "fn f(a: u8, b: u8) -> u8 { let x = a + b; match a { 1 => return Ok(x), _ => return Ok(b) } }\n"
         );
     }
 

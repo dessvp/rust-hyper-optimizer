@@ -345,6 +345,7 @@ fn summarise(output: &str) -> Summary {
             summary.lines.push(line.to_owned());
         }
     }
+    let count = errors.len();
     let shown: Vec<String> = errors
         .into_iter()
         .filter(|error| {
@@ -354,10 +355,9 @@ fn summarise(output: &str) -> Summary {
                 .any(|line| error.starts_with(line.as_str()))
         })
         .collect();
-    if !shown.is_empty() {
+    if count > 0 {
         let mut first = vec![format!(
-            "── the code does not compile ({} errors): the lint step stops here ──",
-            shown.len()
+            "── the code does not compile ({count} errors): the lint step stops here, the lint counts below are partial ──"
         )];
         first.extend(shown);
         first.append(&mut summary.lines);
@@ -409,6 +409,29 @@ mod tests {
 
     fn runs(count: &Path) -> usize {
         std::fs::read_to_string(count).map_or(0, |text| text.lines().count())
+    }
+
+    #[test]
+    fn compile_errors_lead_the_summary() {
+        let output = "── lint: 3 problem(s) ──\n    2  deprecated\nnoise\nerror[E0554]: `#![feature]` may not be used\n --> benches/gcd.rs:3:1\nGATE FAIL · lint FAIL\n";
+        let summary = summarise(output);
+        assert_eq!(
+            summary.lines.first().map(String::as_str),
+            Some(
+                "── the code does not compile (1 errors): the lint step stops here, the lint counts below are partial ──"
+            )
+        );
+        // Inside the lint section it is shown there, once.
+        assert_eq!(
+            summary
+                .lines
+                .iter()
+                .filter(|line| line.starts_with("error[E0554]"))
+                .count(),
+            1,
+            "{:?}",
+            summary.lines
+        );
     }
 
     #[test]
