@@ -504,7 +504,8 @@ fn refs_exact(
     }
     let stale_note = if by_name > 0 || stale > 0 {
         format!(
-            " · {by_name} of the uses by name, in {stale} files changed since the exact index (it rebuilds in the background) or never in it"
+            " · {by_name} of the uses by name, in {stale} files changed since the exact index or never in it ({})",
+            crate::exact::condition(repo)
         )
     } else {
         String::new()
@@ -514,7 +515,8 @@ fn refs_exact(
         (
             format!("at least {total} uses"),
             format!(
-                " · {unsearched} files neither index can search for {name} (changed since the exact index, which rebuilds in seconds, or outside rust-analyzer's workspace): hydra_grep searches their text"
+                " · {unsearched} files neither index can search for {name} (changed since the exact index or outside rust-analyzer's workspace; {}): hydra_grep searches their text",
+                crate::exact::condition(repo)
             ),
         )
     } else {
