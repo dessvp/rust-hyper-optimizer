@@ -51,6 +51,7 @@ mod map;
 mod mapped;
 mod mcp;
 mod meta;
+mod oracle;
 mod perf;
 mod query;
 mod rename;
@@ -118,7 +119,7 @@ fn main() -> ExitCode {
 const USAGE: &str = "usage: hydra fp [repo] | map [repo] [--path P] [--grep T] [--budget N] | audit [repo] | count <target> [repo] | \
 check [repo] [--target ITEM] [--path P] [--lint L [--shapes]] [--new] [--budget N] [--base <branch>] | split <target> [repo] [--files] | gate [repo] [--fast] [--no-fix] | \
 brief [repo] [--base B] | ctx <name|path:line> [repo] | index [repo] | find <name> [repo] | refs <name> [repo] | outline <file|dir> [repo] | impact <name> [repo] [--depth N] | \
-graph [repo] | grep <pattern> [repo] [-i] [--rs] [-F] | exact [repo] | edit <item|file.rs> <file|-> [repo] [--insert after|before|end] | edit <item> --delete [repo] | mcp | rename <item> <new> [repo] [--apply] [--all] | rewrite '<pattern> ==>> <replacement>' [repo] [--path P] [--at 'F:L,L …'] [--expect 'places=N … tests'] [--accept 'E0689 …'|all] [--repeat] [--apply] | rewrite --suggested <lint> [repo] [--path P] [--expect …] [--apply] | rewrite --restore [repo] | mutants [repo] | path <from> <to> [repo] | allocs <item> [repo] [--depth N] | bench [repo] [--bench B] [--filter F] [--save NAME] [--against NAME] | test [repo] [--target ITEM] [--base B] | features [repo] [--test] | wish <what you wanted> [--instead <what you did>] | wishes  (query options: --path P --kind K --budget N)";
+graph [repo] | grep <pattern> [repo] [-i] [--rs] [-F] | exact [repo] | edit <item|file.rs> <file|-> [repo] [--insert after|before|end] | edit <item> --delete [repo] | mcp | rename <item> <new> [repo] [--apply] [--all] | rewrite '<pattern> ==>> <replacement>' [repo] [--path P] [--at 'F:L,L …'] [--expect 'places=N … tests'] [--accept 'E0689 …'|all] [--repeat] [--apply] | rewrite --suggested <lint> [repo] [--path P] [--expect …] [--apply] | rewrite --restore [repo] | mutants [repo] | path <from> <to> [repo] | allocs <item> [repo] [--depth N] | bench [repo] [--bench B] [--filter F] [--save NAME] [--against NAME] | test [repo] [--target ITEM] [--base B] | features [repo] [--test] | oracle [repo] [--sample N] [--target ITEM] | wish <what you wanted> [--instead <what you did>] | wishes  (query options: --path P --kind K --budget N)";
 
 /// `hydra <command> --help`: that command's usage, from the one list of them.
 fn help(command: &str) -> Result<Report> {
@@ -142,9 +143,9 @@ const ENGINE: [&str; 10] = [
     "ctx", "find", "refs", "outline", "impact", "graph", "index", "grep", "path", "allocs",
 ];
 /// The commands `act` runs: tools, the gate, edits.
-const ACT: [&str; 12] = [
+const ACT: [&str; 13] = [
     "check", "split", "gate", "mutants", "brief", "edit", "rename", "rewrite", "exact", "test",
-    "bench", "features",
+    "bench", "features", "oracle",
 ];
 
 fn run(args: &[String], started: Instant) -> Result<Report> {
@@ -381,6 +382,12 @@ fn act<'a>(
         "exact" => {
             let repo = repo_arg(it.next())?;
             exact::build(&repo, started).map(Report::ok)
+        }
+        "oracle" => {
+            let parsed = Parsed::read(it, &["--sample", "--target"], &[])?;
+            let repo = repo_arg(parsed.positional.first().copied())?;
+            let sample = parsed.number("--sample", oracle::DEFAULT_SAMPLE)?;
+            oracle::run(&repo, sample, parsed.value("--target"), started).map(Report::ok)
         }
         "rewrite" => rewrite_command(it, started),
         "test" => {

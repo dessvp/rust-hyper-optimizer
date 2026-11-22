@@ -912,7 +912,12 @@ fn load_with(repo: &Path, dir: &Path, with_refs: bool) -> Index {
 
 /// Parses one file into its items and references. A file that does not parse is kept, with
 /// no items, so a query can say so instead of silently missing it.
-fn parse_with_names(path: &str, source: &str, size: u64, modified_ns: u128) -> (File, Vec<String>) {
+pub(crate) fn parse_with_names(
+    path: &str,
+    source: &str,
+    size: u64,
+    modified_ns: u128,
+) -> (File, Vec<String>) {
     let lines: Vec<&str> = source.lines().collect();
     let line_count = u32::try_from(lines.len()).unwrap_or(u32::MAX);
     let in_test_tree = path
