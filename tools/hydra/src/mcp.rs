@@ -132,7 +132,7 @@ struct Tool {
     args: &'static [(&'static str, &'static str, bool, &'static str)],
 }
 
-const TOOLS: [Tool; 26] = [
+const TOOLS: [Tool; 13] = [
     Tool {
         name: "hydra_ctx",
         about: "Everything before changing one Rust item: exact span and read window, what it uses, who uses it, tests that reach it and the cargo test line; body=true adds the item's source, so no read is needed.",
@@ -163,16 +163,6 @@ const TOOLS: [Tool; 26] = [
                 "name, Owner::name, ~text, or path:line from compiler output",
             ),
         ],
-    },
-    Tool {
-        name: "hydra_brief",
-        about: "The change in progress: items the git diff touches, what outside it can break, one cargo test line for every test reaching it.",
-        args: &[(
-            "base",
-            "string",
-            false,
-            "branch to compare against (default: main or master, else uncommitted work)",
-        )],
     },
     Tool {
         name: "hydra_check",
@@ -247,26 +237,6 @@ const TOOLS: [Tool; 26] = [
         ],
     },
     Tool {
-        name: "hydra_find",
-        about: "Where items are defined: exact line spans and signatures.",
-        args: &[
-            ("all", "boolean", false, "no limit on how much is listed"),
-            ("path", "string", false, "only files under this path"),
-            (
-                "query",
-                "string",
-                true,
-                "name, Owner::name, or ~text (contains)",
-            ),
-            (
-                "kind",
-                "string",
-                false,
-                "fn, method, struct, enum, trait, impl, mod, const, static, type, macro, variant",
-            ),
-        ],
-    },
-    Tool {
         name: "hydra_refs",
         about: "Every use of a name, by line and column, with the item each use sits in.",
         args: &[
@@ -279,35 +249,6 @@ const TOOLS: [Tool; 26] = [
             ),
             ("kind", "string", false, "only items of this kind"),
             ("name", "string", true, "name or Owner::name"),
-        ],
-    },
-    Tool {
-        name: "hydra_outline",
-        about: "Every item of a file or directory with its line span, nested.",
-        args: &[
-            ("all", "boolean", false, "no limit on how much is listed"),
-            ("kind", "string", false, "only items of this kind"),
-            (
-                "path",
-                "string",
-                true,
-                "file or directory, relative to the repository",
-            ),
-        ],
-    },
-    Tool {
-        name: "hydra_grep",
-        about: "Regex search with ripgrep's engine; every hit labelled with the item it sits in.",
-        args: &[
-            ("all", "boolean", false, "no limit on how much is listed"),
-            (
-                "pattern",
-                "string",
-                true,
-                "regular expression (one with `()` is read as plain text)",
-            ),
-            ("literal", "boolean", false, "the pattern is plain text"),
-            ("path", "string", false, "only under this path"),
         ],
     },
     Tool {
@@ -404,34 +345,6 @@ const TOOLS: [Tool; 26] = [
         ],
     },
     Tool {
-        name: "hydra_impact",
-        about: "What a change to one item reaches: its users, their users, level by level, and the tests at the end of it; the blast radius of a signature change before making it.",
-        args: &[
-            ("target", "string", true, "the item, as hydra_ctx names it"),
-            (
-                "path",
-                "string",
-                false,
-                "only items in files under this path",
-            ),
-            ("kind", "string", false, "only items of this kind"),
-            ("all", "boolean", false, "no limit on how much is listed"),
-        ],
-    },
-    Tool {
-        name: "hydra_path",
-        about: "The shortest chain of calls from one item to another, by name: from a benchmark or a test to the function it reaches, each step with its span.",
-        args: &[
-            (
-                "from",
-                "string",
-                true,
-                "where the chain starts (a bench fn, a test, an entry point)",
-            ),
-            ("to", "string", true, "the item it should reach"),
-        ],
-    },
-    Tool {
         name: "hydra_features",
         about: "Builds every Cargo feature combination of each crate that has features — none, the default, each feature alone, all — one line each with the first errors placed. hydra_check and hydra_test build with every feature on; a path only one feature turns on is checked here.",
         args: &[(
@@ -440,19 +353,6 @@ const TOOLS: [Tool; 26] = [
             false,
             "run the tests of each combination too, not only build it",
         )],
-    },
-    Tool {
-        name: "hydra_allocs",
-        about: "The lines that allocate or copy (Vec::new, format!, clone, collect, to_string, Box::new, push …) in an item and in what it calls, by name, depth by depth: where to look on a hot path. A guide to read, not a profile.",
-        args: &[
-            ("target", "string", true, "the item, as hydra_ctx names it"),
-            (
-                "depth",
-                "integer",
-                false,
-                "calls down to follow (default 2)",
-            ),
-        ],
     },
     Tool {
         name: "hydra_bench",
@@ -480,11 +380,6 @@ const TOOLS: [Tool; 26] = [
         ],
     },
     Tool {
-        name: "hydra_graph",
-        about: "The crates of the workspace: their roles, their dependency edges and their sizes.",
-        args: &[],
-    },
-    Tool {
         name: "hydra_map",
         about: "The public surface, one line per item: what a crate or directory offers, without reading it.",
         args: &[
@@ -496,16 +391,6 @@ const TOOLS: [Tool; 26] = [
                 "only items whose line contains this text",
             ),
         ],
-    },
-    Tool {
-        name: "hydra_audit",
-        about: "The gate's design rules (the Machine line, owned data in adapters and app), checked in milliseconds.",
-        args: &[],
-    },
-    Tool {
-        name: "hydra_mutants",
-        about: "The gate's mutation step alone: changed code no test notices, each mutant placed in its item.",
-        args: &[],
     },
     Tool {
         name: "hydra_count",
@@ -529,29 +414,6 @@ const TOOLS: [Tool; 26] = [
             ),
             ("files", "boolean", false, "list the files of each part"),
         ],
-    },
-    Tool {
-        name: "hydra_wishes",
-        about: "What Claude needed and hydra could not give, ranked by how often it came up: the list of tools to build next.",
-        args: &[],
-    },
-    Tool {
-        name: "hydra_wish",
-        about: "Say what you needed from hydra and could not get (a question it cannot answer, an edit it cannot make, an answer that was too long or missed the point), and what you did instead. Wishes are ranked by how often they come up and become hydra's next tools; refused and empty answers are noted on their own.",
-        args: &[
-            (
-                "wanted",
-                "string",
-                true,
-                "what you wanted hydra to do, in one sentence",
-            ),
-            ("instead", "string", false, "what you did instead"),
-        ],
-    },
-    Tool {
-        name: "hydra_exact",
-        about: "Resolve every reference with rust-analyzer (seconds), so later answers are type-exact.",
-        args: &[],
     },
     Tool {
         name: "hydra_gate",
