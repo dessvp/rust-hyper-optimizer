@@ -63,6 +63,48 @@ pub(crate) fn of(text: &str) -> Option<String> {
     Some(out.trim().to_owned())
 }
 
+/// The finer pattern of a place that is one operand whole (`i8::max_value()`, `x.len()`),
+/// where [`of`] says only `$a`: its path and method names kept, a leading local name and
+/// every argument list made placeholders. `self.values.get(i + 1)` is `$a.values.get($b)`.
+pub(crate) fn of_operand(text: &str) -> Option<String> {
+    let trees: Vec<TokenTree> = TokenStream::from_str(text).ok()?.into_iter().collect();
+    let mut holes = 0_usize;
+    let mut out = String::new();
+    for (at, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Ident(ident) if at == 0 => {
+                let word = ident.to_string();
+                let path = matches!(trees.get(1), Some(TokenTree::Punct(p)) if p.as_char() == ':');
+                let local = word.chars().next().is_some_and(char::is_lowercase) && !path;
+                if local && word != "self" {
+                    out.push_str(&hole(&mut holes));
+                } else {
+                    out.push_str(&word);
+                }
+            }
+            TokenTree::Ident(ident) => out.push_str(&ident.to_string()),
+            // A macro's own `$T` is text to a rule: `$$T`.
+            TokenTree::Punct(punct) if punct.as_char() == '$' => out.push_str("$$"),
+            TokenTree::Punct(punct) => out.push(punct.as_char()),
+            TokenTree::Literal(_) => out.push_str(&hole(&mut holes)),
+            TokenTree::Group(group) => {
+                let (open, close) = match group.delimiter() {
+                    Delimiter::Parenthesis => ("(", ")"),
+                    Delimiter::Bracket => ("[", "]"),
+                    Delimiter::Brace => ("{", "}"),
+                    Delimiter::None => ("", ""),
+                };
+                out.push_str(open);
+                if !group.stream().is_empty() {
+                    out.push_str(&hole(&mut holes));
+                }
+                out.push_str(close);
+            }
+        }
+    }
+    Some(out)
+}
+
 fn hole(holes: &mut usize) -> String {
     let at = *holes;
     *holes = holes.saturating_add(1);
@@ -252,9 +294,72 @@ fn push_word(out: &mut String, word: &str) {
     out.push_str(word);
 }
 
+/// The operand around a one-name span (`max_value` in `$T::max_value() - 1`): the path before
+/// it and one argument list after it, as byte offsets into `source`.
+pub(crate) fn widen(source: &str, start: usize, end: usize) -> (usize, usize) {
+    let bytes = source.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut from = start;
+    // `seg::` before, as often as it repeats; `$` of a macro placeholder too.
+    while let Some(colons) = from.checked_sub(2) {
+        if bytes.get(colons..from) != Some(b"::".as_slice()) {
+            break;
+        }
+        let mut seg = colons;
+        while seg > 0 && bytes.get(seg.saturating_sub(1)).copied().is_some_and(word) {
+            seg = seg.saturating_sub(1);
+        }
+        if seg == colons {
+            break;
+        }
+        if seg > 0 && bytes.get(seg.saturating_sub(1)) == Some(&b'$') {
+            seg = seg.saturating_sub(1);
+        }
+        from = seg;
+    }
+    let mut to = end;
+    if bytes.get(to) == Some(&b'(') {
+        let mut depth = 0_usize;
+        for (at, byte) in bytes.iter().enumerate().skip(to) {
+            match byte {
+                b'(' => depth = depth.saturating_add(1),
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        to = at.saturating_add(1);
+                        break;
+                    }
+                }
+                b'\n' => break,
+                _ => {}
+            }
+        }
+    }
+    (from, to)
+}
+
 #[cfg(test)]
 mod tests {
     use super::of;
+
+    #[test]
+    fn a_whole_operand_keeps_its_names_and_a_one_name_span_its_path() {
+        assert_eq!(
+            super::of_operand("self.values.get(i + 1)").unwrap(),
+            "self.values.get($a)"
+        );
+        assert_eq!(super::of_operand("x.len()").unwrap(), "$a.len()");
+        let source = "let m = ($T::max_value() - 1) + core::u64::MAX;";
+        let at = source.find("max_value").unwrap();
+        let (from, to) = super::widen(source, at, at + "max_value".len());
+        assert_eq!(
+            super::of_operand(source.get(from..to).unwrap()).unwrap(),
+            "$$T::max_value()"
+        );
+        let at = source.find("MAX").unwrap();
+        let (from, to) = super::widen(source, at, at + 3);
+        assert_eq!(source.get(from..to), Some("core::u64::MAX"));
+    }
 
     #[test]
     fn operands_become_placeholders_and_structure_stays() {

@@ -453,14 +453,38 @@ pub(crate) fn impact(
     started: Instant,
 ) -> Result<String> {
     let index = open(repo)?;
-    let start: Vec<(usize, usize)> = located(&index, |item| matches(item, query));
+    // The same lookup as ctx: `path:line`, `module::name`, `Owner::name`, `file.rs:name`.
+    let start: Vec<(usize, usize)> = crate::ctx::resolve(&index, query, options);
     if start.is_empty() {
         return Err(Error::usage(&format!(
             "no item matches {query} (try hydra find ~{query})"
         )));
     }
-    let levels = reach(&index, start, options.depth);
     let mut out = String::new();
+    if start.len() > 1 {
+        let named: Vec<String> = start
+            .iter()
+            .take(4)
+            .filter_map(|(f, i)| {
+                let file = index.files.get(*f)?;
+                let item = item_at_of(&index, *f, *i)?;
+                Some(format!("{} {}:{}", item.qualified(), file.path, item.start))
+            })
+            .collect();
+        writeln!(
+            out,
+            "{} items match {query}, taken together: {}{} · narrow with path:line or module::name",
+            start.len(),
+            named.join(", "),
+            if start.len() > named.len() {
+                " …"
+            } else {
+                ""
+            }
+        )
+        .ok();
+    }
+    let levels = reach(&index, start, options.depth);
     let mut budget = Budget::new(options.budget);
     let mut tests: BTreeSet<String> = BTreeSet::new();
     for (depth, level) in levels.iter().enumerate() {
@@ -874,6 +898,27 @@ pub(crate) fn naming_owner(index: &Index, owner_name: &str, owner: u32) -> HashS
     set.extend(located(index, |item| {
         item.kind == Kind::Method && item.owner == owner_name
     }));
+    // An item that calls a function of its own file returning the type (a bench's `queue()`
+    // fixture) holds a value of it without spelling its name.
+    for (file_at, file) in index.files.iter().enumerate() {
+        for maker in file.items.iter().filter(|item| {
+            item.kind == Kind::Fn
+                && item.signature.split_once("->").is_some_and(|(_, out)| {
+                    out.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .any(|word| word == owner_name)
+                })
+        }) {
+            let Some(id) = index.id(&maker.name) else {
+                continue;
+            };
+            let Ok(file_id) = u32::try_from(file_at) else {
+                continue;
+            };
+            set.extend(holders(
+                postings.of(id).filter(|[file, _, _]| *file == file_id),
+            ));
+        }
+    }
     set
 }
 

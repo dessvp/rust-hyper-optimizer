@@ -101,37 +101,39 @@ fn span(source: &str, item: &Item) -> (u32, u32) {
     (head, item.end)
 }
 
-/// The first line to replace when the new text starts by restating the `//` comment lines just
-/// above the item: those lines are taken in, so they are not left twice.
+/// The first line to replace when the new text starts by restating comment, doc or attribute
+/// lines just above the replaced span: those lines are taken in, so they are not left twice.
+/// The longest such restatement wins.
 fn restated_above(source: &str, head: u32, with: &str) -> u32 {
     let lines: Vec<&str> = source.lines().collect();
     let leading: Vec<&str> = with
         .lines()
         .take_while(|line| {
-            line.trim_start().starts_with("//") && !line.trim_start().starts_with("///")
+            let text = line.trim_start();
+            text.starts_with("//") || text.starts_with("#[")
         })
         .map(str::trim)
         .collect();
-    if leading.is_empty() {
-        return head;
+    for take in (1..=leading.len()).rev() {
+        let Some(first) = head.checked_sub(u32::try_from(take).unwrap_or(u32::MAX)) else {
+            continue;
+        };
+        if first < 1 {
+            continue;
+        }
+        let above: Vec<&str> = (first..head)
+            .filter_map(|line| {
+                lines
+                    .get(usize::try_from(line.saturating_sub(1)).ok()?)
+                    .copied()
+            })
+            .map(str::trim)
+            .collect();
+        if leading.get(..take) == Some(above.as_slice()) {
+            return first;
+        }
     }
-    let count = u32::try_from(leading.len()).unwrap_or(u32::MAX);
-    let Some(first) = head.checked_sub(count) else {
-        return head;
-    };
-    let above: Vec<&str> = (first..head)
-        .filter_map(|line| {
-            lines
-                .get(usize::try_from(line.saturating_sub(1)).ok()?)
-                .copied()
-        })
-        .map(str::trim)
-        .collect();
-    if first >= 1 && above == leading {
-        first
-    } else {
-        head
-    }
+    head
 }
 
 /// `source` with lines `head..=tail` (1-based) replaced by `with`, line endings kept.
@@ -200,6 +202,7 @@ pub(crate) fn insert(
             "this repository is not under the gate: adopt it first (scripts/adopt.sh), then edit",
         ));
     }
+    let mut tight = false;
     let (relative, original, line, near) = if at == Insert::End {
         let relative = target.trim_start_matches("./").to_owned();
         if std::path::Path::new(&relative)
@@ -240,6 +243,9 @@ pub(crate) fn insert(
         };
         let original = std::fs::read_to_string(repo.join(&file.path))?;
         let (head, tail) = span(&original, item);
+        // One-line items (`mod a;`, `use …;`) stand in a block of their own: a one-line
+        // neighbour joins it without a blank line.
+        tight = head == tail && source.trim_matches('\n').lines().count() == 1;
         let (line, near) = if at == Insert::After {
             (
                 tail,
@@ -253,7 +259,7 @@ pub(crate) fn insert(
         };
         (file.path.clone(), original, line, near)
     };
-    let rewritten = insert_after_line(&original, line, source, at == Insert::Before);
+    let rewritten = insert_after_line(&original, line, source, at == Insert::Before, tight);
     if let Err(error) = syn::parse_file(&rewritten) {
         let pos = error.span().start();
         return Err(Error::usage(&format!(
@@ -274,13 +280,14 @@ pub(crate) fn insert(
 
 /// `source` with `with` placed after line `line` (0: at the top), a blank line between it and
 /// the item it goes next to: below it when it goes before that item, above it otherwise.
-fn insert_after_line(source: &str, line: u32, with: &str, before: bool) -> String {
+fn insert_after_line(source: &str, line: u32, with: &str, before: bool, tight: bool) -> String {
     let mut out = String::with_capacity(source.len().saturating_add(with.len()).saturating_add(2));
     let body = with.trim_matches('\n');
+    let gap = if tight { "" } else { "\n" };
     let block = if before {
-        format!("{body}\n\n")
+        format!("{body}\n{gap}")
     } else {
-        format!("\n{body}\n")
+        format!("{gap}{body}\n")
     };
     let mut placed = line == 0;
     if placed {

@@ -26,7 +26,7 @@
 //! hydra edit <item> <file|-> [repo]   replace one item by name with new text, parse-checked
 //! hydra rewrite '<pat> ==>> <rep>' [repo] [--path P] [--apply]   one rule, every place it matches
 //! hydra mcp                      serve every command as an MCP tool over stdio, index kept in memory
-//! hydra rename <item> <new> [repo] [--apply]   a type-exact rename everywhere, planned or applied
+//! hydra rename <item> <new> [repo] [--apply] [--all]   a type-exact rename everywhere, planned or applied
 //! hydra mutants [repo]          only the mutation step: changed code no test notices, placed
 //! hydra test [repo] [--target ITEM]   the tests that reach an item (or the change), failures placed
 //! hydra wishes                  what Claude needed and hydra could not give, most asked first
@@ -104,7 +104,7 @@ fn main() -> ExitCode {
 const USAGE: &str = "usage: hydra fp [repo] | map [repo] [--path P] [--grep T] [--budget N] | audit [repo] | count <target> [repo] | \
 check [repo] [--target ITEM] [--path P] [--lint L [--shapes]] [--new] [--budget N] [--base <branch>] | split <target> [repo] [--files] | gate [repo] [--fast] [--no-fix] | \
 brief [repo] [--base B] | ctx <name|path:line> [repo] | index [repo] | find <name> [repo] | refs <name> [repo] | outline <file|dir> [repo] | impact <name> [repo] [--depth N] | \
-graph [repo] | grep <pattern> [repo] [-i] [--rs] | exact [repo] | edit <item|file.rs> <file|-> [repo] [--insert after|before|end] | edit <item> --delete [repo] | mcp | rename <item> <new> [repo] [--apply] | rewrite '<pattern> ==>> <replacement>' [repo] [--path P] [--at 'F:L,L …'] [--expect 'places=N … tests'] [--accept 'E0689 …'|all] [--repeat] [--apply] | rewrite --suggested <lint> [repo] [--path P] [--expect …] [--apply] | rewrite --restore [repo] | mutants [repo] | test [repo] [--target ITEM] [--base B] | wishes  (query options: --path P --kind K --budget N)";
+graph [repo] | grep <pattern> [repo] [-i] [--rs] | exact [repo] | edit <item|file.rs> <file|-> [repo] [--insert after|before|end] | edit <item> --delete [repo] | mcp | rename <item> <new> [repo] [--apply] [--all] | rewrite '<pattern> ==>> <replacement>' [repo] [--path P] [--at 'F:L,L …'] [--expect 'places=N … tests'] [--accept 'E0689 …'|all] [--repeat] [--apply] | rewrite --suggested <lint> [repo] [--path P] [--expect …] [--apply] | rewrite --restore [repo] | mutants [repo] | test [repo] [--target ITEM] [--base B] | wishes  (query options: --path P --kind K --budget N)";
 
 /// `hydra <command> --help`: that command's usage, from the one list of them.
 fn help(command: &str) -> Result<Report> {
@@ -294,13 +294,19 @@ fn act<'a>(
         }
         "edit" => edit_command(it, started),
         "rename" => {
-            let parsed = Parsed::read(it, &[], &["--apply"])?;
+            let parsed = Parsed::read(it, &[], &["--apply", "--all"])?;
             let (Some(target), Some(new)) = (parsed.positional.first(), parsed.positional.get(1))
             else {
-                return Err(Error::usage("rename <item> <new-name> [repo] [--apply]"));
+                return Err(Error::usage(
+                    "rename <item> <new-name> [repo] [--apply] [--all]",
+                ));
             };
             let repo = repo_arg(parsed.positional.get(2).copied())?;
-            rename::run(&repo, target, new, parsed.flag("--apply"), started).map(Report::ok)
+            let how = rename::How {
+                apply: parsed.flag("--apply"),
+                all: parsed.flag("--all"),
+            };
+            rename::run(&repo, target, new, how, started).map(Report::ok)
         }
         "exact" => {
             let repo = repo_arg(it.next())?;

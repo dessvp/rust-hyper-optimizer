@@ -273,7 +273,7 @@ pub(crate) fn run(
     if known > 0 {
         write!(
             done.text,
-            " · {known} lint problems were already there and are not shown"
+            " · {known} lint problems the last check already listed are not shown again (hydra_check lists all)"
         )
         .ok();
     }
@@ -460,6 +460,16 @@ fn shapes(
         let Some(shape) = crate::shape::of(text) else {
             continue;
         };
+        // A place that is one operand whole says only `$a`: its names are the shape.
+        let shape = if shape == "$a" {
+            let (from, to) = crate::shape::widen(source, problem.bytes.0, problem.bytes.1);
+            source
+                .get(from..to)
+                .and_then(crate::shape::of_operand)
+                .unwrap_or(shape)
+        } else {
+            shape
+        };
         places = places.saturating_add(1);
         // A lint that marks one name (a catch-all arm's binding) says nothing by that name: the
         // whole line is the example.
@@ -534,7 +544,8 @@ fn shapes(
 
 /// The edits clippy suggests for one lint, by its exact name, at every place it fires: only
 /// confident ones (machine-applicable or maybe-incorrect) the kit allows.
-pub(crate) fn suggested_edits(repo: &Path, lint: &str) -> Result<Vec<Suggested>> {
+/// Clippy's usable suggestions for one lint, and at how many places the lint fires.
+pub(crate) fn suggested_edits(repo: &Path, lint: &str) -> Result<(Vec<Suggested>, usize)> {
     let state = crate::state::dir_for(repo)?;
     let tree = crate::fingerprint::compute(repo, &state).digest;
     let mut parsed = Parsed::default();
@@ -546,12 +557,18 @@ pub(crate) fn suggested_edits(repo: &Path, lint: &str) -> Result<Vec<Suggested>>
         lint: Some(lint.to_owned()),
         ..Focus::default()
     };
-    Ok(parsed
+    let firing: Vec<&Problem> = parsed
         .problems
         .iter()
         .filter(|problem| !problem.error && focus.lint_holds(problem))
-        .flat_map(|problem| problem.suggested.iter().cloned())
-        .collect())
+        .collect();
+    Ok((
+        firing
+            .iter()
+            .flat_map(|problem| problem.suggested.iter().cloned())
+            .collect(),
+        firing.len(),
+    ))
 }
 
 /// One clippy pass, from the state directory when the same tree was checked with the same
@@ -904,7 +921,10 @@ fn fix_text(fix: Option<&str>) -> String {
     match fix {
         None => String::new(),
         Some(fix) if defeats_the_rules(fix) => String::new(),
-        Some(fix) if fix.contains('\n') || fix.chars().count() > 80 => String::new(),
+        Some(fix) if fix.contains('\n') || fix.chars().count() > 80 => {
+            let head: String = fix.lines().next().unwrap_or("").chars().take(60).collect();
+            format!("  → `{}…`", head.trim_end())
+        }
         Some("") => String::from("  → remove"),
         Some(fix) => format!("  → `{fix}`"),
     }
@@ -957,10 +977,18 @@ fn report(
         Scope::Path(prefix) => format!("under {prefix}"),
         Scope::Changed(_) => String::from("in changed files"),
     };
+    // Outside the changed items, the changed files' problems are counted, not listed: the
+    // change did not write them, and listing them costs more than it tells.
+    let mut around: Vec<&Problem> = Vec::new();
     if let Scope::Changed(spans) = scope
         && !spans.is_empty()
     {
         lines.push(changed_items_first(spans, &mut mine, &errors));
+        let at = mine
+            .iter()
+            .position(|problem| !spans.iter().any(|span| span.holds(problem)))
+            .unwrap_or(mine.len());
+        around = mine.split_off(at);
     }
     if let Scope::Item(span) = scope
         && mine.is_empty()
@@ -974,6 +1002,16 @@ fn report(
         .chain(mine.iter().copied().take(limit))
         .collect();
     lines.extend(grouped(&shown, index));
+    if !around.is_empty() {
+        let files: BTreeSet<&str> = around.iter().map(|problem| problem.file.as_str()).collect();
+        let named: Vec<&str> = files.iter().take(3).copied().collect();
+        lines.push(format!(
+            "outside your changed items, in the same files: {} lint problems ({}) · hydra_check path={} lists them",
+            around.len(),
+            per_lint(&around),
+            named.join(" or path=")
+        ));
+    }
     let hidden: Vec<&Problem> = mine.iter().copied().skip(limit).collect();
     let more = if hidden.is_empty() {
         String::new()
@@ -992,12 +1030,14 @@ fn report(
     lines.push(format!(
         "check: {} compile errors, {} {}problems {where_}{more}, {} elsewhere (not listed), {} ~{tokens} tokens",
         errors.len().saturating_add(parsed.errors.len()),
-        mine.len(),
+        mine.len().saturating_add(around.len()),
         focus.lint.as_deref().map_or_else(|| "lint ".to_owned(), |lint| format!("{lint} ")),
         others.len(),
         elapsed(started)
     ));
-    let code = u8::from(!mine.is_empty() || !errors.is_empty() || !parsed.errors.is_empty());
+    let code = u8::from(
+        !mine.is_empty() || !around.is_empty() || !errors.is_empty() || !parsed.errors.is_empty(),
+    );
     Report {
         text: lines.join("\n"),
         code,
@@ -1380,9 +1420,12 @@ mod tests {
     }
 
     #[test]
-    fn long_or_multiline_fixes_are_left_out_and_empty_means_remove() {
-        assert_eq!(fix_text(Some("a\nb")), "");
-        assert_eq!(fix_text(Some(&"x".repeat(81))), "");
+    fn long_or_multiline_fixes_are_cut_short_and_empty_means_remove() {
+        assert_eq!(fix_text(Some("a\nb")), "  → `a…`");
+        assert_eq!(
+            fix_text(Some(&"x".repeat(81))),
+            format!("  → `{}…`", "x".repeat(60))
+        );
         assert_eq!(fix_text(Some("")), "  → remove");
         assert_eq!(fix_text(None), "");
     }
@@ -1500,7 +1543,7 @@ mod tests {
         assert!(
             again
                 .text
-                .ends_with("· 2 lint problems were already there and are not shown"),
+                .ends_with("· 2 lint problems the last check already listed are not shown again (hydra_check lists all)"),
             "{}",
             again.text
         );
@@ -1516,7 +1559,7 @@ mod tests {
         assert!(
             edited
                 .text
-                .ends_with("· 2 lint problems were already there and are not shown"),
+                .ends_with("· 2 lint problems the last check already listed are not shown again (hydra_check lists all)"),
             "{}",
             edited.text
         );
@@ -1537,7 +1580,7 @@ mod tests {
         assert!(
             fixed
                 .text
-                .ends_with("· 3 lint problems were already there and are not shown"),
+                .ends_with("· 3 lint problems the last check already listed are not shown again (hydra_check lists all)"),
             "{}",
             fixed.text
         );

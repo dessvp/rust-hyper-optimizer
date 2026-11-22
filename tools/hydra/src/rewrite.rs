@@ -137,17 +137,22 @@ pub(crate) fn run_suggested(
         ));
     }
     let mut edits = Edits::new();
-    for edit in crate::check::suggested_edits(repo, lint)? {
+    let (suggested, firing) = crate::check::suggested_edits(repo, lint)?;
+    for edit in suggested {
         edits
             .entry(edit.file)
             .or_default()
             .push((edit.start, edit.end, edit.text));
     }
     if edits.is_empty() {
-        return Ok(format!(
-            "clippy suggests nothing for {lint} that the kit allows (no suggestion, or one with a placeholder, an unwrap or a cast) {}",
-            elapsed(started)
-        ));
+        let why = if firing == 0 {
+            format!("{lint} fires nowhere (hydra_check lint={lint} shows where the gate sees it)")
+        } else {
+            format!(
+                "{lint} fires at {firing} places, and clippy's suggestion at none is one to apply: there is none, it is not marked applicable, it holds a placeholder, or it writes what the gate forbids (an unwrap, a cast, a `let _`). Write a rule from hydra_check lint={lint} shapes=true"
+            )
+        };
+        return Ok(format!("{why} {}", elapsed(started)));
     }
     let rule = Rule {
         rules: Vec::new(),

@@ -309,11 +309,17 @@ const TOOLS: [Tool; 22] = [
                 false,
                 "write the edits (default: only show the plan)",
             ),
+            (
+                "all",
+                "boolean",
+                false,
+                "list every place, not the first six per file",
+            ),
         ],
     },
     Tool {
         name: "hydra_rewrite",
-        about: "One rule applied at every place it matches: `$v.get($i).unwrap() ==>> $v.get($i)?`. Placeholders match whole token trees and keep their text; nothing is written unless every file still parses. Plans, or applies with apply=true: the compiler then checks the workspace, places it rejects are handed back grouped by its diagnosis (each kind with an at= for a follow-up rule), and the rest stay.",
+        about: "One rule applied at every place it matches: `$v.get($i).unwrap() ==>> $v.get($i)?`. Placeholders match whole token trees and keep their text; in a rule that starts with a keyword (`fn`, `pub`, `for`, `let`, `impl`, …) they take token runs, the last one through the body (`pub fn $a() $b ==>> fn $a() $b`). `$$T` is a macro's own `$T`. Nothing is written unless every file still parses. Plans, or applies with apply=true: the compiler then checks the workspace, places it rejects are handed back grouped by its diagnosis (each kind with an at= for a follow-up rule), and the rest stay.",
         args: &[
             (
                 "suggested",
@@ -799,7 +805,10 @@ fn run(name: &str, args: &Value, root: &Path, started: Instant) -> Result<String
             &repo,
             needed(args, "item")?,
             needed(args, "new_name")?,
-            flag(args, "apply"),
+            crate::rename::How {
+                apply: flag(args, "apply"),
+                all: flag(args, "all"),
+            },
             started,
         ),
         "hydra_rewrite" if flag(args, "restore") => crate::rewrite::restore(&repo),

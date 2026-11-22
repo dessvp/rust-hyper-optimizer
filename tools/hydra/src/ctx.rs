@@ -211,7 +211,7 @@ pub(crate) fn resolve(index: &Index, target: &str, options: &Options) -> Vec<(us
     };
     let keep = |item: &Item, file: &File| {
         in_file.as_deref().is_none_or(|path| file.path == path)
-            && query::matches(item, target)
+            && (query::matches(item, target) || in_module(item, file, target))
             && options.kind.is_none_or(|kind| kind == item.kind)
             && options
                 .path
@@ -265,6 +265,29 @@ fn place(target: &str) -> Option<(&str, u32)> {
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
         .then_some((path, line))
+}
+
+/// `order::transition`, `domain::order::transition`: an item with no owner named by the
+/// module its file is (`…/order.rs`, `…/order/mod.rs`), the modules before it the directories
+/// above.
+fn in_module(item: &Item, file: &File, target: &str) -> bool {
+    let Some((module, name)) = target.rsplit_once("::") else {
+        return false;
+    };
+    if item.name != name || !item.owner.is_empty() {
+        return false;
+    }
+    let path = file.path.trim_end_matches(".rs");
+    let path = path
+        .strip_suffix("/mod")
+        .or_else(|| path.strip_suffix("/lib"))
+        .unwrap_or(path);
+    let parts: Vec<&str> = path.split('/').filter(|part| *part != "src").collect();
+    let wanted: Vec<&str> = module
+        .split("::")
+        .filter(|part| !matches!(*part, "crate" | "self" | "super"))
+        .collect();
+    !wanted.is_empty() && parts.ends_with(&wanted)
 }
 
 /// An item a `macro_rules!` body writes, or the macro itself: rust-analyzer sees no uses

@@ -715,10 +715,15 @@ pub(crate) fn modified_ns(path: &Path) -> Option<(u64, u128)> {
 /// are whole checkouts of their own: indexing either would answer with code that is not this
 /// project's.
 fn is_workspace_source(path: &Path) -> bool {
-    let text = path.to_string_lossy();
+    let parts: Vec<&std::ffi::OsStr> = path.iter().collect();
     path.extension().is_some_and(|e| e == "rs")
-        && !text.contains("/docs/rust-kit/")
-        && !text.contains("/.claude/")
+        && !parts.windows(2).any(|pair| {
+            pair == [
+                std::ffi::OsStr::new("docs"),
+                std::ffi::OsStr::new("rust-kit"),
+            ]
+        })
+        && !parts.iter().any(|part| *part == ".claude")
 }
 
 /// Loads the stored index of `repo` from `dir`, parses what changed, stores it again.
@@ -1617,6 +1622,31 @@ impl<'ast> Visit<'ast> for Collector<'_> {
                     this.visit_path(&node.mac.path);
                     this.tokens(&node.mac.tokens);
                 });
+            } else if self.current.is_none()
+                && let Some(name) = node.mac.path.segments.last().map(|s| s.ident.to_string())
+            {
+                // A macro invoked outside every item (`fuzz_target!(|data| …)`,
+                // `criterion_group!`): the invocation holds what it names, as an item would.
+                let end = node
+                    .semi_token
+                    .as_ref()
+                    .map_or_else(|| node.mac.delimiter_span_close(), |semi| semi.span);
+                let start = node
+                    .mac
+                    .path
+                    .segments
+                    .first()
+                    .map_or_else(proc_macro2::Span::call_site, |segment| segment.ident.span());
+                let at = self.record(
+                    Kind::Fn,
+                    format!("{name}!"),
+                    String::new(),
+                    false,
+                    false,
+                    start,
+                    end,
+                );
+                self.within(at, false, |this| this.macro_items(&node.mac.tokens));
             } else {
                 self.macro_items(&node.mac.tokens);
             }

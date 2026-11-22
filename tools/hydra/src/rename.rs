@@ -26,13 +26,21 @@ const KEYWORDS: [&str; 39] = [
     "unsafe", "use", "where", "while",
 ];
 
+/// Whether to write the rename, and whether to list every place of the plan.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct How {
+    pub(crate) apply: bool,
+    pub(crate) all: bool,
+}
+
 pub(crate) fn run(
     repo: &Path,
     target: &str,
     new: &str,
-    apply: bool,
+    how: How,
     started: Instant,
 ) -> Result<String> {
+    let How { apply, all } = how;
     if !is_identifier(new) {
         return Err(Error::usage(&format!("{new} is not a Rust identifier")));
     }
@@ -94,11 +102,11 @@ pub(crate) fn run(
         })?;
         let lines: Vec<String> = places
             .iter()
-            .take(6)
+            .take(if all { usize::MAX } else { 6 })
             .map(|(line, column)| format!("{line}:{column}"))
             .collect();
         let more = if places.len() > lines.len() {
-            " …"
+            " … all=true lists every place"
         } else {
             ""
         };
@@ -275,7 +283,12 @@ fn add_macro_places(
             for (byte, _) in line.match_indices(name) {
                 let before = line.get(..byte).and_then(|head| head.chars().next_back());
                 let boundary = before.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-                if boundary && line.get(byte..).is_some_and(|rest| reads(rest, name)) {
+                // `fn nth_root()` in a macro body defines another function of that name (a
+                // test the macro writes), not a use of this one.
+                let defines = line
+                    .get(..byte)
+                    .is_some_and(|head| head.trim_end().ends_with("fn"));
+                if boundary && !defines && line.get(byte..).is_some_and(|rest| reads(rest, name)) {
                     let column = line.get(..byte).map_or(0, |head| head.chars().count());
                     let place = (
                         number,
@@ -295,19 +308,41 @@ fn add_macro_places(
     added
 }
 
-/// Whole-word mentions of `name` on `///` and `//!` lines, as 1-based `(line, character)`.
+/// Whole-word mentions of `name` on `///` and `//!` lines that are code: in a doc test's
+/// fenced block, between backticks, or an intra-doc link (`[name]`). Prose ("binomial
+/// coefficients") keeps its words. As 1-based `(line, character)`.
 fn doc_places(source: &str, name: &str) -> Vec<(u32, u32)> {
     let mut places = Vec::new();
+    let mut fenced = false;
     for (at, line) in source.lines().enumerate() {
         let trimmed = line.trim_start();
-        if !(trimmed.starts_with("///") || trimmed.starts_with("//!")) {
+        let Some(doc) = trimmed
+            .strip_prefix("///")
+            .or_else(|| trimmed.strip_prefix("//!"))
+        else {
+            fenced = false;
+            continue;
+        };
+        if doc.trim_start().starts_with("```") {
+            fenced = !fenced;
             continue;
         }
         let number = u32::try_from(at).unwrap_or(u32::MAX).saturating_add(1);
         for (byte, _) in line.match_indices(name) {
             let before = line.get(..byte).and_then(|head| head.chars().next_back());
             let boundary = before.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-            if boundary && line.get(byte..).is_some_and(|rest| reads(rest, name)) {
+            let ticks = line.get(..byte).map_or(0, |head| head.matches('`').count());
+            let link = before == Some('[')
+                || line
+                    .get(byte.saturating_add(name.len())..)
+                    .is_some_and(|rest| rest.starts_with(']'));
+            let after = line.get(byte.saturating_add(name.len())..).unwrap_or("");
+            let call = after.starts_with('(')
+                || after.starts_with("::")
+                || after.starts_with('!')
+                || matches!(before, Some('.' | ':'));
+            let code = fenced || ticks % 2 == 1 || link || call;
+            if code && boundary && line.get(byte..).is_some_and(|rest| reads(rest, name)) {
                 let column = line.get(..byte).map_or(0, |head| head.chars().count());
                 places.push((
                     number,
@@ -361,9 +396,12 @@ mod tests {
 
     #[test]
     fn doc_mentions_are_found_by_whole_word() {
-        let source =
-            "//! Use [`price`] or price_list.\n/// let p = price(1);\nfn price() {} // price\n";
-        assert_eq!(super::doc_places(source, "price"), vec![(1, 11), (2, 13)]);
+        let source = "//! Use [`price`] or price_list.\n/// let p = price(1);\n/// The price of it.\n/// ```\n/// let q = price;\n/// ```\nfn price() {} // price\n";
+        assert_eq!(
+            super::doc_places(source, "price"),
+            vec![(1, 11), (2, 13), (5, 13)],
+            "prose (line 3) keeps its word"
+        );
     }
 
     #[test]
