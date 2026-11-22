@@ -167,7 +167,7 @@ pub(crate) fn condition(repo: &Path) -> String {
 
 /// The toolchain hydra itself is pinned to (its `rust-toolchain.toml`), which carries a
 /// rust-analyzer wherever hydra was built.
-fn own_toolchain() -> &'static str {
+pub(crate) fn own_toolchain() -> &'static str {
     include_str!("../rust-toolchain.toml")
         .lines()
         .find_map(|line| {

@@ -101,10 +101,10 @@ pub(crate) fn build(repo: &Path, started: Instant) -> Result<String> {
 /// Builds the map: instrumented test binaries, each test alone, each profile placed.
 fn build_now(repo: &Path, started: Instant) -> Result<String> {
     let dir = crate::state::dir_for(repo)?;
-    let tools = llvm_tools(repo)?;
+    let (tools, toolchain) = llvm_tools(repo)?;
     let target_dir = dir.join("reach-target");
     let digest = crate::fingerprint::compute(repo, &dir).digest;
-    let (binaries, features) = instrumented_binaries(repo, &target_dir)?;
+    let (binaries, features) = instrumented_binaries(repo, &target_dir, toolchain)?;
     let built = Instant::now();
     let profiles = dir.join("reach-profiles");
     drop(std::fs::remove_dir_all(&profiles));
@@ -213,26 +213,34 @@ struct Tools {
     cov: PathBuf,
 }
 
-fn llvm_tools(repo: &Path) -> Result<Tools> {
-    let output = Command::new("rustc")
-        .current_dir(repo)
-        .args(["--print", "target-libdir"])
-        .output()?;
-    let libdir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    let bin = libdir
-        .parent()
-        .map(|target| target.join("bin"))
-        .unwrap_or_default();
-    let tools = Tools {
-        profdata: bin.join("llvm-profdata"),
-        cov: bin.join("llvm-cov"),
-    };
-    if !tools.profdata.exists() || !tools.cov.exists() {
-        return Err(Error::external(
-            "reach: the toolchain has no llvm-tools; `rustup component add llvm-tools` in this repository installs them",
-        ));
+/// The coverage tools, and the toolchain to build with so they read its profiles: the
+/// project's own when it carries them, else the one hydra is pinned to, which does (the
+/// tools must be of the compiler that wrote the profiles).
+fn llvm_tools(repo: &Path) -> Result<(Tools, Option<&'static str>)> {
+    let own = crate::exact::own_toolchain();
+    for toolchain in [None, Some(own)] {
+        let mut rustc = Command::new("rustc");
+        rustc.current_dir(repo).args(["--print", "target-libdir"]);
+        if let Some(toolchain) = toolchain {
+            rustc.env("RUSTUP_TOOLCHAIN", toolchain);
+        }
+        let output = rustc.output()?;
+        let libdir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        let bin = libdir
+            .parent()
+            .map(|target| target.join("bin"))
+            .unwrap_or_default();
+        let tools = Tools {
+            profdata: bin.join("llvm-profdata"),
+            cov: bin.join("llvm-cov"),
+        };
+        if tools.profdata.exists() && tools.cov.exists() {
+            return Ok((tools, toolchain));
+        }
     }
-    Ok(tools)
+    Err(Error::external(&format!(
+        "reach: neither the project's toolchain nor hydra's ({own}) has llvm-tools: `rustup component add llvm-tools --toolchain {own}` installs them"
+    )))
 }
 
 /// A test binary cargo built: where it is, its package's directory, and its cargo target.
@@ -244,11 +252,16 @@ struct Binary {
 
 /// Builds every test binary with coverage instrumentation, every feature on, else the default
 /// ones.
-fn instrumented_binaries(repo: &Path, target_dir: &Path) -> Result<(Vec<Binary>, String)> {
+fn instrumented_binaries(
+    repo: &Path,
+    target_dir: &Path,
+    toolchain: Option<&str>,
+) -> Result<(Vec<Binary>, String)> {
     let meta = crate::meta::of(repo);
     let root = repo.canonicalize()?;
     for (features, args) in [("all", &["--all-features"][..]), ("default", &[][..])] {
-        let output = crate::rewrite::lints_capped(repo)?
+        let mut cargo = crate::rewrite::lints_capped(repo)?;
+        cargo
             .env("CARGO_TARGET_DIR", target_dir)
             .env("RUSTFLAGS", "-C instrument-coverage")
             .args([
@@ -258,8 +271,11 @@ fn instrumented_binaries(repo: &Path, target_dir: &Path) -> Result<(Vec<Binary>,
                 "--message-format=json",
                 "-q",
             ])
-            .args(args)
-            .output()?;
+            .args(args);
+        if let Some(toolchain) = toolchain {
+            cargo.env("RUSTUP_TOOLCHAIN", toolchain);
+        }
+        let output = cargo.output()?;
         if !output.status.success() {
             continue;
         }

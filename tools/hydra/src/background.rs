@@ -20,6 +20,9 @@ pub(crate) struct Job {
 
 pub(crate) const EXACT: Job = Job { command: "exact" };
 pub(crate) const REACH: Job = Job { command: "reach" };
+/// Not started in the background, only claimed: one oracle at a time per repository, since
+/// they share its copy.
+pub(crate) const ORACLE: Job = Job { command: "oracle" };
 
 /// A build older than this has died without saying so; another may start.
 const BUILD_MINUTES: u64 = 30;

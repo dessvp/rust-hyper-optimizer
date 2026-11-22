@@ -677,7 +677,7 @@ fn describe(
         graph.uses(out, file, item);
         graph.used_by(out, symbol, item);
         graph.implemented_by(out, symbol);
-        if !measured_tests(out, view.repo, file, item) {
+        if !measured_tests(out, view.repo, index, file, item) {
             graph.tests(out, crates, symbol, (file_at, item_at));
         }
         report_doc_tests(out, view.repo, index, crates, item);
@@ -697,7 +697,7 @@ fn describe(
     writeln!(out, "resolved by name ({why})").ok();
     uses(out, index, file, item);
     used_by(out, index, item);
-    if !measured_tests(out, view.repo, file, item) {
+    if !measured_tests(out, view.repo, index, file, item) {
         tests(out, view.repo, index, crates, file_at, item_at);
     }
     report_doc_tests(out, view.repo, index, crates, item);
@@ -706,7 +706,7 @@ fn describe(
 /// The tests that run a function, as `hydra reach` measured them, when its code was
 /// instrumented: answered, and true. Code that was not (a proc macro rewrote it, cfg left it
 /// out, a generic never instantiated) is the static walk's, which says so.
-fn measured_tests(out: &mut String, repo: &Path, file: &File, item: &Item) -> bool {
+fn measured_tests(out: &mut String, repo: &Path, index: &Index, file: &File, item: &Item) -> bool {
     if !matches!(item.kind, Kind::Fn | Kind::Method) || item.test_fn {
         return false;
     }
@@ -737,12 +737,34 @@ fn measured_tests(out: &mut String, repo: &Path, file: &File, item: &Item) -> bo
     } else {
         ""
     };
+    // Doc tests are not measured (each is its own program, built by rustdoc): where the crate
+    // has doc examples, they are run with the measured tests, never left out of a "none".
+    let doc = crate::meta::of(repo).and_then(|meta| {
+        let package = meta.owner_of(&file.path)?;
+        let examples = index.files.iter().any(|other| {
+            !other.examples.is_empty()
+                && (package.dir.is_empty() || other.path.starts_with(&format!("{}/", package.dir)))
+        });
+        (package.has_library() && examples).then(|| {
+            format!(
+                "  run: cargo test -p {}{features} --doc   (its doc tests: not measured, so all of them)",
+                package.name
+            )
+        })
+    });
     if ids.is_empty() {
-        writeln!(
-            out,
-            "tests that run it (measured{when}): none, with {} features — it owes one",
-            reach.features
-        )
+        match &doc {
+            Some(doc) => writeln!(
+                out,
+                "tests that run it (measured{when}): no unit or integration test, with {} features; its crate's doc tests are not measured:\n{doc}",
+                reach.features
+            ),
+            None => writeln!(
+                out,
+                "tests that run it (measured{when}): none, with {} features — it owes one",
+                reach.features
+            ),
+        }
         .ok();
         return true;
     }
@@ -771,6 +793,9 @@ fn measured_tests(out: &mut String, repo: &Path, file: &File, item: &Item) -> bo
             )
             .ok();
         }
+    }
+    if let Some(doc) = doc {
+        writeln!(out, "{doc}").ok();
     }
     true
 }

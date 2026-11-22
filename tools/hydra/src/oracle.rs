@@ -44,7 +44,23 @@ enum Verdict {
     Skipped(String),
 }
 
+/// One oracle at a time per repository: they share its copy.
 pub(crate) fn run(
+    repo: &Path,
+    sample: usize,
+    target: Option<&str>,
+    started: Instant,
+) -> Result<String> {
+    let job = crate::background::ORACLE;
+    if job.running(repo) {
+        return Err(Error::usage(
+            "oracle: another oracle is running on this repository (they share its copy); ask again when it is done",
+        ));
+    }
+    job.run(repo, || run_claimed(repo, sample, target, started))
+}
+
+fn run_claimed(
     repo: &Path,
     sample: usize,
     target: Option<&str>,
@@ -71,7 +87,7 @@ pub(crate) fn run(
         }));
     }
     let tree = copy_of(repo)?;
-    let baseline = crate::rewrite::test_binaries(&tree)?;
+    let baseline = suite(&tree)?;
     if baseline
         .failed
         .iter()
@@ -360,7 +376,7 @@ fn check(tree: &Path, file: &File, item: &Item, judged: &Judged<'_>) -> Result<V
 /// On the broken copy: the tests of the whole suite that fail, and those that fail under
 /// hydra's commands.
 fn run_broken(tree: &Path, commands: &[Vec<String>]) -> Result<(Vec<String>, BTreeSet<String>)> {
-    let suite = crate::rewrite::test_binaries(tree)?.failed;
+    let suite = suite(tree)?.failed;
     let mut caught = BTreeSet::new();
     let failing_any = suite
         .iter()
@@ -374,6 +390,28 @@ fn run_broken(tree: &Path, commands: &[Vec<String>]) -> Result<(Vec<String>, BTr
         }
     }
     Ok((suite, caught))
+}
+
+/// The whole suite's failing tests: every test binary, and the doc tests where there is a
+/// library (a doc test is a test too: `src/lib.rs - Error::position (line 45)`).
+struct Suite {
+    failed: Vec<String>,
+}
+
+fn suite(tree: &Path) -> Result<Suite> {
+    let mut failed = crate::rewrite::test_binaries(tree)?.failed;
+    let library = crate::meta::of(tree).is_some_and(|meta| meta.has_library());
+    let built = !failed
+        .iter()
+        .any(|name| name.starts_with("(no test named)"));
+    if library && built {
+        let args = ["--workspace", "--all-features", "--doc"].map(str::to_owned);
+        let output = crate::test::cargo_test(tree, &args)?;
+        failed.extend(crate::rewrite::failed_tests(&String::from_utf8_lossy(
+            &output.stdout,
+        )));
+    }
+    Ok(Suite { failed })
 }
 
 /// The byte range of the function's body block, braces included: the function of the item's
