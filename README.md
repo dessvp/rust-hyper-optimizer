@@ -7,6 +7,66 @@ short rule pages whose code samples are themselves compiled and tested.
 It is a valid Claude skill (this folder is the skill) and works with any other coding
 agent through `AGENTS.md`.
 
+## Install
+
+Tell Claude Code:
+
+> Install the Rust kit from https://github.com/dessvp/rust-hyper-optimizer: follow "Install" in its README.
+
+These are the steps it runs, in order. Each is safe to run again.
+
+1. **Prerequisites.** You need `git`, `jq` (`brew install jq`, `apt-get install jq`) and
+   rustup (https://rustup.rs). The `claude` command must be on PATH to register hydra's MCP
+   server. Docker is optional; only the gate's Postgres step uses it.
+2. **Clone** to a folder you keep. The install links to it, so do not delete or move it
+   (after a move, run step 3 again):
+   ```bash
+   git clone https://github.com/dessvp/rust-hyper-optimizer.git ~/rust-hyper-optimizer
+   ```
+3. **Register it with Claude Code**: the skill link, five hooks, one marked block in
+   `~/.claude/CLAUDE.md`, and hydra as a user-scope MCP server. Existing settings are kept,
+   with a backup:
+   ```bash
+   ~/rust-hyper-optimizer/scripts/install-claude.sh
+   ```
+4. **Install the gate's verification tools** at their pinned versions (cargo-deny,
+   sqlx-cli, cargo-fuzz, Kani). They go into `~/.cargo/gate-tools`, so nothing installed
+   globally is replaced. This takes some minutes:
+   ```bash
+   ~/rust-hyper-optimizer/template/gate.sh setup
+   ```
+5. **Build hydra once.** It is built from source on first use, and again after any change
+   to its source. rustup installs hydra's pinned toolchain with clippy, rustfmt and
+   llvm-tools (`hydra reach` measures tests with llvm-tools). The build takes about two
+   minutes:
+   ```bash
+   ~/rust-hyper-optimizer/scripts/hydra --help
+   ```
+6. **Verify.** Every line must read `ok`, and the guard must answer the probe:
+   ```bash
+   ~/rust-hyper-optimizer/scripts/install-claude.sh --status
+   ```
+7. **Start a new Claude Code session.** Hooks and MCP servers load when a session starts.
+
+**Update:** run `git -C ~/rust-hyper-optimizer pull`, then step 3 again. hydra rebuilds
+itself, and every project brings its policy files up to the kit's at its next session.
+
+**Uninstall:**
+
+1. Remove everything step 3 added (the skill link, the hooks with the settings restored,
+   the CLAUDE.md block, the MCP registration):
+   ```bash
+   ~/rust-hyper-optimizer/scripts/install-claude.sh --uninstall
+   ```
+2. Optionally delete what the kit keeps outside `~/.claude`. Each is a cache that is
+   rebuilt when needed:
+   - `~/.cargo/gate-tools`: the verification tools;
+   - `~/.cache/rust-hyper-optimizer`: hydra's builds;
+   - `~/.local/state/hydra`: indexes and test measurements;
+   - `~/rust-hyper-optimizer`: the clone.
+3. Projects keep their `gate.sh` and policy files and stay valid on their own: `./gate.sh`
+   needs only cargo.
+
 ## Use it
 
 **Once per machine: make Claude enforce it.** This registers the hooks that turn the
