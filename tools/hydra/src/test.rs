@@ -266,11 +266,23 @@ pub(crate) fn cargo_test(
 ) -> Result<crate::background::Bounded> {
     // `--doc` runs the doc tests alone; every other line runs every target but them.
     let doc = args.iter().any(|a| a == "--doc");
+    // A line that names its targets (`--lib`, `--test api`) runs those alone: building every
+    // bench and example as well is what made a selected run slower than the whole suite.
+    let named = args.iter().take_while(|a| *a != "--").any(|a| {
+        matches!(
+            a.as_str(),
+            "--lib" | "--test" | "--bin" | "--bench" | "--example"
+        )
+    });
     let mut command = crate::rewrite::lints_capped(repo)?;
     command
         .arg("test")
         .args(args.iter().take_while(|a| *a != "--"))
-        .args(if doc { &[][..] } else { &["--all-targets"][..] })
+        .args(if doc || named {
+            &[][..]
+        } else {
+            &["--all-targets"][..]
+        })
         .args(["--no-fail-fast", "--message-format=json", "-q"])
         .args(args.iter().skip_while(|a| *a != "--"));
     // A test that hangs is stopped at the limit, never waited on.
