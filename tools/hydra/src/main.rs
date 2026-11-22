@@ -61,6 +61,7 @@ mod select;
 mod shape;
 mod split;
 mod state;
+mod symbol;
 mod test;
 #[cfg(test)]
 mod testutil;
