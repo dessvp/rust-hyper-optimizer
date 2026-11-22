@@ -258,7 +258,7 @@ fn placed(lines: &[String], index: &crate::index::Index) -> Vec<String> {
         if let Some(item) = holder {
             out.push(format!(
                 "  ↳ {} {} {}-{} · {}",
-                item.kind.name(),
+                item.kind_name(),
                 item.qualified(),
                 item.start,
                 item.end,
@@ -344,6 +344,23 @@ fn summarise(output: &str) -> Summary {
             section_lines = section_lines.saturating_add(1);
             summary.lines.push(line.to_owned());
         }
+    }
+    // `deny` judges the dependencies (licences, advisories, sources) against deny.toml: no
+    // change to the code clears it, and deny.toml is the owner's.
+    if summary
+        .verdict
+        .as_deref()
+        .is_some_and(|verdict| verdict.contains("deny FAIL"))
+    {
+        summary.lines.push(String::from(
+            "note: deny FAIL is about the dependencies, not the code: a licence or an advisory deny.toml does not allow. Updating a crate (cargo update -p <crate>) can clear an advisory; allowing a licence or ignoring an advisory is the owner's change to deny.toml",
+        ));
+    }
+    // A mutation step that tested nothing is no pass of the tests' strength: said so.
+    if output.contains("mutants none(no domain crate)") {
+        summary.lines.push(String::from(
+            "note: mutation testing checked no crate: none has role = \"domain\" ([package.metadata.kit] in its Cargo.toml), so how well the tests catch a changed line is unmeasured",
+        ));
     }
     let count = errors.len();
     let shown: Vec<String> = errors

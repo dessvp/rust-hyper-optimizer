@@ -88,7 +88,7 @@ pub(crate) fn run(repo: &Path, target: &str, source: &str, started: Instant) -> 
     write!(
         out,
         "replaced {} {} at {}:{head}-{tail} ({} lines) with {new_lines} lines, now {head}-{new_tail}; the file parses{} {} · next: hydra_check",
-        item.kind.name(),
+        item.kind_name(),
         item.qualified(),
         file.path,
         tail.saturating_sub(head).saturating_add(1),
@@ -223,6 +223,7 @@ pub(crate) fn insert(
         ));
     }
     let mut tight = false;
+    let mut created = false;
     let (relative, original, line, near) = if at == Insert::End {
         let relative = target.trim_start_matches("./").to_owned();
         if std::path::Path::new(&relative)
@@ -233,8 +234,19 @@ pub(crate) fn insert(
                 "insert=end takes a Rust file as target (src/a.rs)",
             ));
         }
-        let original = std::fs::read_to_string(repo.join(&relative))
-            .map_err(|_| Error::usage(&format!("no Rust file at {relative}")))?;
+        let at_path = repo.join(&relative);
+        // A file that does not exist yet is made, in a directory that does: a new module.
+        let original = if at_path.exists() {
+            std::fs::read_to_string(&at_path)
+                .map_err(|_| Error::usage(&format!("no Rust file at {relative}")))?
+        } else if at_path.parent().is_some_and(Path::is_dir) {
+            created = true;
+            String::new()
+        } else {
+            return Err(Error::usage(&format!(
+                "no directory for {relative}: a new file goes where its module lives"
+            )));
+        };
         let lines = u32::try_from(original.lines().count()).unwrap_or(u32::MAX);
         (relative, original, lines, "the end".to_owned())
     } else {
@@ -269,12 +281,12 @@ pub(crate) fn insert(
         let (line, near) = if at == Insert::After {
             (
                 tail,
-                format!("after {} {}", item.kind.name(), item.qualified()),
+                format!("after {} {}", item.kind_name(), item.qualified()),
             )
         } else {
             (
                 head.saturating_sub(1),
-                format!("before {} {}", item.kind.name(), item.qualified()),
+                format!("before {} {}", item.kind_name(), item.qualified()),
             )
         };
         (file.path.clone(), original, line, near)
@@ -291,6 +303,15 @@ pub(crate) fn insert(
     write_aside(&repo.join(&relative), &rewritten)?;
     let first = line.saturating_add(2);
     let count = u32::try_from(source.trim_end_matches('\n').lines().count()).unwrap_or(u32::MAX);
+    if created {
+        let module = Path::new(&relative)
+            .file_stem()
+            .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
+        return Ok(format!(
+            "created {relative} with {count} lines; the file parses · next: declare it (`mod {module};` in its parent), then hydra_check {}",
+            elapsed(started)
+        ));
+    }
     Ok(format!(
         "inserted {count} lines {near} in {relative}, now lines {first}-{}; the file parses {} · next: hydra_check",
         first.saturating_add(count).saturating_sub(1),
@@ -412,7 +433,7 @@ pub(crate) fn delete(repo: &Path, target: &str, started: Instant) -> Result<Stri
     write_aside(&repo.join(&file.path), &rewritten)?;
     Ok(format!(
         "deleted {} {} at {}:{head}-{tail} ({} lines); the file parses {} · next: hydra_check (its users, if any, no longer compile)",
-        item.kind.name(),
+        item.kind_name(),
         item.qualified(),
         file.path,
         tail.saturating_sub(head).saturating_add(1),

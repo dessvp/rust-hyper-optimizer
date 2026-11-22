@@ -184,7 +184,7 @@ fn scope(repo: &Path, base: Option<&str>, focus: &Focus, index: Option<&Index>) 
             end: item.end,
             label: format!(
                 "{} {} {}-{}",
-                item.kind.name(),
+                item.kind_name(),
                 item.qualified(),
                 item.start,
                 item.end
@@ -223,7 +223,7 @@ fn scope(repo: &Path, base: Option<&str>, focus: &Focus, index: Option<&Index>) 
                             path: file.path.clone(),
                             start: item.start,
                             end: item.end,
-                            label: format!("{} {}", item.kind.name(), item.qualified()),
+                            label: format!("{} {}", item.kind_name(), item.qualified()),
                         })
                     })
                     .collect()
@@ -824,11 +824,14 @@ fn item(line: &str, repo: &Path) -> Option<Item> {
 
 /// A warning with a primary span, formatted the way the gate prints it.
 fn problem(message: &Value, repo: &Path) -> Option<Problem> {
-    let span = message
+    let primary = message
         .get("spans")?
         .as_array()?
         .iter()
         .find(|span| span.get("is_primary").and_then(Value::as_bool) == Some(true))?;
+    // A span inside a macro of std or of a dependency (`format!`): the place in this
+    // repository that expanded it is where the problem is.
+    let span = own_span(primary, repo).unwrap_or(primary);
     let file = span.get("file_name")?.as_str()?;
     let file = Path::new(file).strip_prefix(repo).map_or_else(
         |_| file.to_owned(),
@@ -895,6 +898,33 @@ fn problem(message: &Value, repo: &Path) -> Option<Problem> {
         suggested,
         bytes,
     })
+}
+
+/// Whether a span's file is this repository's (relative, or absolute under it).
+fn in_repo(span: &Value, repo: &Path) -> bool {
+    span.get("file_name")
+        .and_then(Value::as_str)
+        .is_some_and(|file| {
+            let path = Path::new(file);
+            if path.is_absolute() {
+                path.starts_with(repo)
+            } else {
+                !file.starts_with('<') && repo.join(path).exists()
+            }
+        })
+}
+
+/// The span itself when it is in this repository, else the first macro call site up its
+/// expansions that is.
+fn own_span<'a>(span: &'a Value, repo: &Path) -> Option<&'a Value> {
+    let mut at = span;
+    for _ in 0..16 {
+        if in_repo(at, repo) {
+            return Some(at);
+        }
+        at = at.get("expansion")?.get("span")?;
+    }
+    None
 }
 
 /// The compiler's first suggestion it marks machine-applicable or maybe-incorrect, every edit of
@@ -1241,7 +1271,7 @@ fn grouped(problems: &[&Problem], index: Option<&Index>) -> Vec<String> {
                 format!(
                     "{} · {} {} {}-{} · {}",
                     problem.file,
-                    item.kind.name(),
+                    item.kind_name(),
                     item.qualified(),
                     item.start,
                     item.end,
@@ -1401,7 +1431,8 @@ fn changed_files(repo: &Path, base: Option<&str>) -> Result<BTreeSet<String>> {
             repo,
             &[
                 "diff",
-                "--name-only",
+                "--name-status",
+                "-M",
                 "--relative",
                 "--diff-filter=d",
                 &range,
@@ -1421,7 +1452,8 @@ fn changed_files(repo: &Path, base: Option<&str>) -> Result<BTreeSet<String>> {
             repo,
             &[
                 "diff",
-                "--name-only",
+                "--name-status",
+                "-M",
                 "--relative",
                 "--diff-filter=d",
                 "HEAD",
@@ -1450,11 +1482,18 @@ fn add_lines(into: &mut BTreeSet<String>, repo: &Path, args: &[&str]) -> Result<
         return Err(Error::external(why.lines().next().unwrap_or("git failed")));
     }
     for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if Path::new(line)
+        // `--name-status`: `M\tpath`, `R087\told\tnew`; a file only moved (`R100`) holds no
+        // change of its own. Other listings are one path per line.
+        let mut fields = line.split('\t');
+        let path = match (fields.next(), fields.next_back()) {
+            (Some("R100") | None, _) => continue,
+            (Some(_), Some(path)) | (Some(path), None) => path,
+        };
+        if Path::new(path)
             .extension()
             .is_some_and(|extension| extension == "rs")
         {
-            into.insert(line.to_owned());
+            into.insert(path.to_owned());
         }
     }
     Ok(())

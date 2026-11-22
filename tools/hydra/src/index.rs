@@ -123,6 +123,16 @@ pub(crate) struct Item {
 }
 
 impl Item {
+    /// The kind as an answer names it: a macro invoked outside every item (`create_units!`)
+    /// is an invocation, though it is held as a function.
+    pub(crate) fn kind_name(&self) -> &'static str {
+        if self.kind == Kind::Fn && self.name.ends_with('!') {
+            "invocation"
+        } else {
+            self.kind.name()
+        }
+    }
+
     /// The lines to read for the whole item, docs to closing brace, in the terms Claude's
     /// `Read` takes: `offset` is the first line (1-based), `limit` the number of lines.
     pub(crate) fn window(&self) -> String {

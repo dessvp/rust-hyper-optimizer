@@ -392,7 +392,7 @@ fn describe(
             let label = if outer.kind == Kind::Impl && !outer.owner.is_empty() {
                 format!("impl {} for {}", outer.owner, outer.name)
             } else {
-                format!("{} {}", outer.kind.name(), outer.qualified())
+                format!("{} {}", outer.kind_name(), outer.qualified())
             };
             format!(" · in {label} {}-{}", outer.start, outer.end)
         });
@@ -626,7 +626,7 @@ impl<'a> Graph<'a> {
                     def.qualified(),
                     def.start,
                     def.end,
-                    def.kind.name()
+                    def.kind_name()
                 ));
             }
         }
@@ -668,12 +668,13 @@ impl<'a> Graph<'a> {
             if holder.start == item.start && holder.name == item.name {
                 continue;
             }
+            let holder = shown_holder(file, holder);
             let line = format!(
                 "{}:{}-{} {} {}{how}",
                 file.path,
                 holder.start,
                 holder.end,
-                holder.kind.name(),
+                holder.kind_name(),
                 holder.qualified()
             );
             if holder.test {
@@ -776,6 +777,23 @@ impl<'a> Graph<'a> {
             }
         };
         hand_over(at, &mut by_name);
+        // `"…".parse::<JsonValue>()` resolves to the standard library, not to `from_str`: the
+        // start's callers by that name and type are its users too.
+        for caller in query::trait_callers(self.view.index, at) {
+            match self.item(caller) {
+                Some((_, c)) if c.test_fn => {
+                    found.insert(caller);
+                }
+                Some(_) => {
+                    if let Some(up) = self.symbol_at(caller)
+                        && seen_symbols.insert(up)
+                    {
+                        frontier.push(up);
+                    }
+                }
+                None => {}
+            }
+        }
         let scope = self
             .item(at)
             .map(|(_, item)| query::MacroScope::of(self.view.index, item));
@@ -992,6 +1010,23 @@ pub(crate) fn report_tests(
     }
 }
 
+/// The item a use is shown in: a `macro_rules!` defined inside a function (a test's own
+/// `check!`) is that function's, so the function is the user.
+fn shown_holder<'a>(file: &'a File, holder: &'a Item) -> &'a Item {
+    if holder.kind != Kind::Macro {
+        return holder;
+    }
+    file.items
+        .iter()
+        .filter(|outer| {
+            matches!(outer.kind, Kind::Fn | Kind::Method)
+                && outer.start <= holder.start
+                && holder.end <= outer.end
+        })
+        .min_by_key(|outer| outer.end.saturating_sub(outer.start))
+        .unwrap_or(holder)
+}
+
 /// Whether every use of `name` inside `item` is a method call, `x.name(…)`.
 fn only_method_calls(file: &File, item: &Item, name: u32) -> bool {
     file.refs
@@ -1098,7 +1133,7 @@ fn uses(out: &mut String, index: &Index, file: &File, item: &Item) {
                 def.qualified(),
                 def.start,
                 def.end,
-                def.kind.name()
+                def.kind_name()
             ));
         }
     }
@@ -1232,12 +1267,13 @@ fn used_by(out: &mut String, index: &Index, item: &Item) {
                 maybe = maybe.saturating_add(1);
                 continue;
             }
+            let holder = shown_holder(file, holder);
             if holders.insert((file.path.clone(), holder.start)) {
                 let line = format!(
                     "{}:{} in {} {}",
                     file.path,
                     reference_line,
-                    holder.kind.name(),
+                    holder.kind_name(),
                     holder.qualified()
                 );
                 if holder.test {

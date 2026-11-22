@@ -199,7 +199,7 @@ fn holder(file: &File, line: u64) -> String {
         .map_or_else(String::new, |item| {
             format!(
                 " [{} {} {}-{}]",
-                item.kind.name(),
+                item.kind_name(),
                 item.qualified(),
                 item.start,
                 item.end

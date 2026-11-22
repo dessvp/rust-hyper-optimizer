@@ -112,7 +112,7 @@ fn label(index: &Index, at: At) -> String {
     item(index, at).map_or_else(String::new, |(file, it)| {
         format!(
             "{} {} {}:{}-{}",
-            it.kind.name(),
+            it.kind_name(),
             it.qualified(),
             file.path,
             it.start,

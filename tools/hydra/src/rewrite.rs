@@ -2468,7 +2468,7 @@ fn find_all(
             pattern,
             &mut bound,
             source,
-            is_statement(pattern),
+            hole_mode(pattern),
         )
         .filter(|used| *used > 0);
         if let Some(used) = found {
@@ -2562,6 +2562,49 @@ fn reindent(replacement: &str, base: &str) -> String {
     out
 }
 
+/// What a placeholder takes: one operand (an expression rule), a run of tokens (a statement
+/// or item rule), or one whole type (a type rule).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hole {
+    Operand,
+    Run,
+    Type,
+}
+
+fn hole_mode(pattern: &[Pat]) -> Hole {
+    if is_statement(pattern) {
+        Hole::Run
+    } else if is_type_like(pattern) {
+        Hole::Type
+    } else {
+        Hole::Operand
+    }
+}
+
+/// How many tokens from the start form one type: names, paths, references, lifetimes, tuples
+/// and arrays, and `<…>` generics matched; a `,`, `>` or `=` outside them ends it, as does a
+/// `;`, a block or `where`.
+fn type_run(tokens: &[Tok]) -> usize {
+    let mut depth = 0_usize;
+    let mut at = 0_usize;
+    while let Some(tok) = tokens.get(at) {
+        match &tok.tree {
+            TokenTree::Punct(p) => match p.as_char() {
+                '<' => depth = depth.saturating_add(1),
+                '>' if depth > 0 => depth = depth.saturating_sub(1),
+                '>' | ';' => break,
+                ',' | '=' | '-' if depth == 0 => break,
+                _ => {}
+            },
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => break,
+            TokenTree::Ident(ident) if depth == 0 && (ident == "where" || ident == "as") => break,
+            TokenTree::Group(_) | TokenTree::Ident(_) | TokenTree::Literal(_) => {}
+        }
+        at = at.saturating_add(1);
+    }
+    at
+}
+
 /// A rule that starts with a keyword of a statement or an item (`for $x in $r $b`, `pub fn
 /// $a() $b`): its holes stand for runs of tokens, not single operands.
 fn is_statement(pattern: &[Pat]) -> bool {
@@ -2592,8 +2635,11 @@ fn is_type_like(pattern: &[Pat]) -> bool {
         ] => true,
         _ => false,
     });
+    // `->` is a return type's arrow; a lone `-` is a subtraction.
+    let arrow = |at: usize| matches!(pattern.get(at.saturating_add(1)), Some(Pat::Punct('>')));
     !call
-        && pattern.iter().all(|part| match part {
+        && pattern.iter().enumerate().all(|(at, part)| match part {
+            Pat::Punct('-') => arrow(at),
             Pat::Punct(c) => matches!(c, '<' | '>' | ':' | ',' | '\'' | '&'),
             Pat::Group(_, inner) => is_type_like(inner),
             Pat::Hole(_) | Pat::Word(_) | Pat::Literal(_) => true,
@@ -2899,14 +2945,14 @@ fn matches(
     pattern: &[Pat],
     bound: &mut BTreeMap<String, (usize, usize)>,
     source: &str,
-    loose: bool,
+    mode: Hole,
 ) -> Option<usize> {
     let Some((first, rest)) = pattern.split_first() else {
         return Some(0);
     };
     match first {
         Pat::Hole(name) => {
-            let lengths: Vec<usize> = if loose {
+            let lengths: Vec<usize> = if mode == Hole::Run {
                 // A statement or item rule: a hole takes a run of tokens short of a `;` and of
                 // the first `{…}` (a body), the longest that lets the rest match; the last one
                 // runs to the `;` or through that body.
@@ -2943,6 +2989,8 @@ fn matches(
                 // contain; a `{…}` block is an operand of its own.
                 let longest = match tokens.first().map(|tok| &tok.tree) {
                     Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => 1,
+                    // In a type rule a hole is a whole type, generics and all (`Vec<Token>`).
+                    _ if mode == Hole::Type => type_run(tokens),
                     _ => operand_run(tokens),
                 };
                 // At the end of the pattern the whole operand; inside it the shortest run that
@@ -2971,7 +3019,7 @@ fn matches(
                     rest,
                     &mut tried,
                     source,
-                    loose,
+                    mode,
                 ) {
                     *bound = tried;
                     return Some(len.saturating_add(used));
@@ -2981,10 +3029,10 @@ fn matches(
         }
         Pat::Word(_) | Pat::Punct(_) | Pat::Literal(_) | Pat::Group(..) => {
             let (tok, after) = tokens.split_first()?;
-            if !same(tok, first, bound, source, loose) {
+            if !same(tok, first, bound, source, mode) {
                 return None;
             }
-            matches(after, rest, bound, source, loose).map(|used| used.saturating_add(1))
+            matches(after, rest, bound, source, mode).map(|used| used.saturating_add(1))
         }
     }
 }
@@ -3045,7 +3093,7 @@ fn same(
     pat: &Pat,
     bound: &mut BTreeMap<String, (usize, usize)>,
     source: &str,
-    loose: bool,
+    mode: Hole,
 ) -> bool {
     match (&tok.tree, pat) {
         (TokenTree::Ident(ident), Pat::Word(word)) => ident == word,
@@ -3068,7 +3116,7 @@ fn same(
                 bound.insert(name.clone(), (start, end));
                 return true;
             }
-            matches(&tok.inner, inner, bound, source, loose) == Some(tok.inner.len())
+            matches(&tok.inner, inner, bound, source, mode) == Some(tok.inner.len())
         }
         _ => false,
     }
@@ -3220,6 +3268,15 @@ mod tests {
         assert_eq!(
             apply("old($a) ==>> {\n    let y = $a;\n    y\n}", source),
             "fn f() {\n        let x = {\n            let y = 1;\n            y\n        };\n}\n"
+        );
+    }
+
+    #[test]
+    fn a_hole_in_a_type_rule_takes_a_whole_generic_type() {
+        let source = "fn lex(s: &str) -> Result<Vec<Token>, String> { todo() }\nfn one() -> Result<u8, String> { todo() }\n";
+        assert_eq!(
+            apply("-> Result<$t, String> ==>> -> Result<$t, Error>", source),
+            "fn lex(s: &str) -> Result<Vec<Token>, Error> { todo() }\nfn one() -> Result<u8, Error> { todo() }\n"
         );
     }
 

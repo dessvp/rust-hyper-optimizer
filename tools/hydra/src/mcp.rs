@@ -236,7 +236,7 @@ const TOOLS: [Tool; 25] = [
                 "insert",
                 "string",
                 false,
-                "after | before: add source as new items next to target, leaving it as it is; end: target is a file (src/a.rs) and source goes at its end",
+                "after | before: add source as new items next to target, leaving it as it is; end: target is a file (src/a.rs) and source goes at its end; a file that does not exist yet is created",
             ),
         ],
     },

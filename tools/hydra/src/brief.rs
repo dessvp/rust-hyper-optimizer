@@ -83,7 +83,7 @@ pub(crate) fn run(repo: &Path, base: Option<&str>, started: Instant) -> Result<S
                 file.path,
                 item.start,
                 item.end,
-                item.kind.name(),
+                item.kind_name(),
                 item.qualified(),
                 outside_users.len(),
                 reached.len()
@@ -146,7 +146,7 @@ fn can_break(out: &mut String, files: &[File], callers: BTreeMap<(usize, usize),
                     file.path,
                     item.start,
                     item.end,
-                    item.kind.name(),
+                    item.kind_name(),
                     item.qualified(),
                     uses.join(", ")
                 )
@@ -244,8 +244,21 @@ pub(crate) fn from_commit(repo: &Path, base: Option<&str>) -> Result<(Option<Str
             String::from("of the uncommitted work"),
         ));
     };
-    let from = git(repo, &["merge-base", "HEAD", &base])?
-        .ok_or_else(|| Error::external(&format!("no merge base with {base}")))?;
+    let Some(from) = git(repo, &["merge-base", "HEAD", &base])? else {
+        // Say what the base could be instead: the branches there are.
+        let branches = git(
+            repo,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        )?
+        .unwrap_or_default()
+        .lines()
+        .take(8)
+        .collect::<Vec<_>>()
+        .join(", ");
+        return Err(Error::usage(&format!(
+            "no merge base with {base}: is it a branch here? the branches are: {branches}"
+        )));
+    };
     let short: String = from.chars().take(8).collect();
     Ok((
         Some(from),

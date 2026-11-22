@@ -61,7 +61,7 @@ pub(crate) fn run(repo: &Path, started: Instant) -> Report {
     }
     write!(
         out,
-        "audit {} problem(s) in {} files {}",
+        "audit {} design-rule problem(s) in {} files (the rules clippy cannot check; lints are hydra_check's) {}",
         problems.len(),
         sources.len(),
         elapsed(started)

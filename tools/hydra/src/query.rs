@@ -184,7 +184,7 @@ pub(crate) fn item_line(file: &File, item: &Item) -> String {
         file.path,
         item.start,
         item.end,
-        item.kind.name(),
+        item.kind_name(),
         item.qualified(),
         item.signature
     )
@@ -322,7 +322,7 @@ pub(crate) fn refs(
                 .and_then(|h| file.items.get(usize::try_from(h).ok()?))
                 .map_or_else(String::new, |item| {
                     let test = if item.test { " [test]" } else { "" };
-                    format!(" in {} {}{test}", item.kind.name(), item.qualified())
+                    format!(" in {} {}{test}", item.kind_name(), item.qualified())
                 });
             writeln!(out, "  L{line}:{}{within}", columns.join(",")).ok();
         }
@@ -414,7 +414,7 @@ pub(crate) fn outline(
             let label = if item.kind == Kind::Impl && !item.owner.is_empty() {
                 format!("impl {} for {}", item.owner, item.name)
             } else {
-                format!("{visibility}{} {}", item.kind.name(), item.name)
+                format!("{visibility}{} {}", item.kind_name(), item.name)
             };
             let tail = if variants.is_empty() {
                 String::new()
@@ -443,6 +443,66 @@ pub(crate) fn outline(
 }
 
 // ── impact ───────────────────────────────────────────────────────────────────
+
+/// The users of the items at `start`, level by level: exact while rust-analyzer resolved every
+/// item on the way, else by name. The second value says which.
+fn impact_levels(
+    repo: &Path,
+    index: &Index,
+    start: Vec<(usize, usize)>,
+    depth: usize,
+) -> (Vec<Vec<(usize, usize)>>, &'static str) {
+    let exact = crate::exact::load(repo);
+    if let Some(exact) = exact.as_deref() {
+        let mut seen: BTreeSet<(usize, usize)> = start.iter().copied().collect();
+        let mut frontier = start.clone();
+        let mut levels: Vec<Vec<(usize, usize)>> = Vec::new();
+        // The start must resolve; on the way, an item with no symbol of its own (an `impl`
+        // block, a macro invocation) is a user, not walked further.
+        let start_exact = start.iter().all(|at| {
+            crate::ctx::neighbours(repo, index, Some(exact), *at).how == crate::ctx::EXACT
+        });
+        let mut leaves = 0_usize;
+        for _ in 0..depth {
+            if !start_exact {
+                break;
+            }
+            let mut next: BTreeSet<(usize, usize)> = BTreeSet::new();
+            for at in &frontier {
+                let found = crate::ctx::neighbours(repo, index, Some(exact), *at);
+                if found.how != crate::ctx::EXACT {
+                    leaves = leaves.saturating_add(1);
+                    continue;
+                }
+                next.extend(
+                    found
+                        .callers
+                        .into_iter()
+                        .filter(|caller| seen.insert(*caller)),
+                );
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next.iter().copied().collect();
+            levels.push(frontier.clone());
+        }
+        if start_exact {
+            return (
+                levels,
+                if leaves == 0 {
+                    "exact"
+                } else {
+                    "exact; users with no symbol of their own (impl blocks, macro calls) not followed further"
+                },
+            );
+        }
+    }
+    (
+        reach(index, start, depth),
+        "by name: common names over-count",
+    )
+}
 
 /// When several items match an impact target: which, since they are taken together.
 fn several(out: &mut String, index: &Index, start: &[(usize, usize)], query: &str) {
@@ -489,7 +549,7 @@ pub(crate) fn impact(
     }
     let mut out = String::new();
     several(&mut out, &index, &start, query);
-    let levels = reach(&index, start, options.depth);
+    let (levels, how) = impact_levels(repo, &index, start, options.depth);
     let mut budget = Budget::new(options.budget);
     let mut tests: BTreeSet<String> = BTreeSet::new();
     let mut targets: BTreeSet<String> = BTreeSet::new();
@@ -554,7 +614,7 @@ pub(crate) fn impact(
     footer(
         &mut out,
         &format!(
-            "impact {query}: {total} items within {} steps (by name: common names over-count)",
+            "impact {query}: {total} items within {} steps ({how})",
             levels.len()
         ),
         &index,
