@@ -143,7 +143,7 @@ check "cat of a long source file runs" "allow" "$(run pre "$(bash_call "cat crat
 check "listing Rust files with find runs" "allow" "$(run pre "$(bash_call "find crates -name '*.rs'" "$G")")"
 check "find with -exec is left alone" "allow" "$(run pre "$(bash_call "find . -name '*.rs' -exec grep -l unsafe {} +" "$G")")"
 check "find for other files is left alone" "allow" "$(run pre "$(bash_call "find . -name '*.toml'" "$G")")"
-check "the session context names the hydra commands" "context:hydra\" gate" "$(run session "$(start "$G" s2)")"
+check "the session context names the hydra commands" "context:hydra_gate (fast=true" "$(run session "$(start "$G" s2)")"
 check "cat of a short source file is allowed" "allow" "$(run pre "$(bash_call "cat crates/domain/src/lib.rs" "$G")")"
 check "overwriting the ratchet is denied" "deny:written only by gate.sh" "$(run pre "$(bash_call "echo 0 > .gate-baseline" "$G")")"
 check "deleting the pass stamp is denied" "deny:written only by gate.sh" "$(run pre "$(bash_call "rm -f .gate-pass" "$G")")"
