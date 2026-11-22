@@ -110,11 +110,6 @@ pub(crate) fn run(
     };
     let expect = options.expect.map(parse_expect).transpose()?;
     let at = options.at.map(parse_at).transpose()?;
-    if options.repeat && at.is_some() {
-        return Err(Error::usage(
-            "repeat and at do not mix: the lines of at name the files as they are before the first pass",
-        ));
-    }
     let prefix = options.path.map(|p| p.trim_start_matches("./"));
     if let Some(prefix) = prefix
         && !repo.join(prefix).exists()
@@ -164,6 +159,21 @@ pub(crate) fn run(
     Ok(out)
 }
 
+/// The lines `at` names, where they are after an applied plan moved lines above them.
+fn moved(at: &At, plan: &Plan) -> At {
+    at.iter()
+        .map(|(file, lines)| {
+            (
+                file.clone(),
+                lines
+                    .iter()
+                    .map(|line| plan.line_now(file, *line))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
 /// Passes after the first one, at most.
 const PASSES: usize = 6;
 
@@ -184,8 +194,15 @@ fn more_passes(
             .collect()
     };
     let mut handed = handed_text(first, first_back);
+    // The places `at` names, followed into the file as each pass leaves it.
+    let mut at: Option<At> = scope.at.map(|at| moved(at, first));
     for pass in 2..=PASSES.saturating_add(1) {
         let started = Instant::now();
+        let scope = Scope {
+            prefix: scope.prefix,
+            at: at.as_ref(),
+        };
+        let scope = &scope;
         let next = match plan(repo, rule, scope, &Adjust::default()) {
             Ok(next) => next,
             Err(error) => {
@@ -240,6 +257,7 @@ fn more_passes(
                     return;
                 }
                 handed = handed_text(&done, &back);
+                at = at.map(|lines| moved(&lines, &done));
             }
             Err(error) => {
                 write!(
@@ -3381,12 +3399,29 @@ mod tests {
             std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
             "pub fn f(i: usize, j: usize, k: usize) -> usize {\n    i.saturating_add(3).saturating_add(j).saturating_add(k)\n}\n"
         );
-        let mixed = Options {
+        // With at: the nested places of the named line only, pass by pass; the other line stays.
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn f(i: usize, j: usize, k: usize) -> usize {\n    i + 3 + j + k\n}\npub fn g(i: usize, j: usize) -> usize {\n    i + j + 1\n}\n",
+        )
+        .unwrap();
+        let scoped = Options {
             repeat: true,
             at: Some("src/lib.rs:2"),
+            apply: true,
             ..Options::default()
         };
-        assert!(run(&dir, "$a + $b ==>> $a", &mixed, Instant::now()).is_err());
+        run(
+            &dir,
+            "$a + $b ==>> $a.saturating_add($b)",
+            &scoped,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+            "pub fn f(i: usize, j: usize, k: usize) -> usize {\n    i.saturating_add(3).saturating_add(j).saturating_add(k)\n}\npub fn g(i: usize, j: usize) -> usize {\n    i + j + 1\n}\n"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

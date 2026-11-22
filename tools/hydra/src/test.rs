@@ -94,7 +94,9 @@ fn execute(repo: &Path, commands: &[Vec<String>], started: Instant) -> Result<St
             .current_dir(repo)
             .arg("test")
             .args(args.iter().take_while(|a| *a != "--"))
-            .args(["--no-fail-fast", "--message-format=json", "-q"])
+            // The targets the gate's test step runs, so the counts are the gate's; doc tests
+            // are the gate's own step.
+            .args(["--all-targets", "--no-fail-fast", "--message-format=json", "-q"])
             .args(args.iter().skip_while(|a| *a != "--"))
             .stdin(std::process::Stdio::null())
             .output()?;
@@ -133,7 +135,7 @@ fn execute(repo: &Path, commands: &[Vec<String>], started: Instant) -> Result<St
     }
     writeln!(
         out,
-        "tests: {} passed, {} failed, {} ignored · {} {}",
+        "tests: {} passed, {} failed, {} ignored (all targets, as the gate counts them; doc tests run in the gate) · {} {}",
         total.passed,
         total.failed,
         total.ignored,

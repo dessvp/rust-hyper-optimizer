@@ -805,7 +805,12 @@ fn used_by(out: &mut String, index: &Index, item: &Item) {
     // The items that name the owner: one slice, read once, instead of a scan per use.
     let with_owner: Option<std::collections::HashSet<(usize, usize)>> =
         owner.map(|owner| query::naming_owner(index, &item.owner, owner));
-    for [file_at, holder_at, line] in postings.of(id) {
+    // A proc macro is used where its derive name is, as well as where its own name is.
+    let alias = (!item.alias.is_empty())
+        .then(|| index.id(&item.alias))
+        .flatten();
+    let by_alias = alias.into_iter().flat_map(|alias| postings.of(alias));
+    for [file_at, holder_at, line] in postings.of(id).chain(by_alias) {
         let Some(file) = usize::try_from(file_at)
             .ok()
             .and_then(|at| index.files.get(at))

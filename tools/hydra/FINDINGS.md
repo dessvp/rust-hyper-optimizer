@@ -71,11 +71,11 @@ Projects: `Peternator7/strum` (4-crate workspace), `chyh1990/yaml-rust` (unwraps
 | 43 | strum | Item-level shapes were `$a` | fixed: keywords kept, whole items by their head |
 | 44 | yaml-rust | MCP answers hinted `--budget 0` | fixed: `all=true` |
 | 45 | strum | The gate's test step hid build errors behind warnings | fixed |
-| 46 | strum | Tests that reach proc-macro code through a `#[derive]` in another crate | open |
+| 46 | strum | Tests that reach proc-macro code through a `#[derive]` in another crate | fixed: `#[derive(X)]` is a use of `X`, a `#[proc_macro_derive(X)]` function is used where `X` is; `snakify` went from no test to 47 in two crates |
 | 47 | yaml-rust | By-name callers in a child module file attributed to the wrong file (iso8601) | won't: not reproducible on the current build, by name or exact (all 8 callers in `src/parsers.rs`); most likely the stale build of #29 |
 | 51 | yaml-rust | "4 files outside rust-analyzer's workspace", "changed files not counted" read as noise | fixed: each says what it leaves out of the answer and what to do |
-| 48 | glob | `repeat` and `at` do not combine | open |
-| 49 | yaml-rust | Gate `test ok(162)` against `hydra_test` 165 | open: counts differ (doc tests, ignored) |
+| 48 | glob | `repeat` and `at` do not combine | fixed: the `at` lines follow each pass into the file |
+| 49 | yaml-rust | Gate `test ok(162)` against `hydra_test` 165 | fixed: `hydra_test` runs the gate's targets (no doc tests) and says so |
 | 50 | *self* | `impact`, `graph`, `map`, `audit`, `mutants`, `count`, `split`, `wishes` were command-line only: a session on MCP could not reach them | fixed: 22 MCP tools, every one also on the command line |
 
 ## Round three: scale, async, structure (running)

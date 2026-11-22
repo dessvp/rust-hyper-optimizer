@@ -109,6 +109,9 @@ pub(crate) struct Item {
     /// when it has none): where reading it, or replacing it, begins.
     pub(crate) head: u32,
     pub(crate) signature: String,
+    /// The name a proc macro is invoked by when it is not the function's own:
+    /// `#[proc_macro_derive(EnumTryAs)] fn enum_try_as` is used wherever `EnumTryAs` is derived.
+    pub(crate) alias: String,
 }
 
 impl Item {
@@ -1022,6 +1025,7 @@ impl Collector<'_> {
             end,
             head,
             signature,
+            alias: String::new(),
         });
         at
     }
@@ -1190,6 +1194,11 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             && let Some(item) = self.items.last_mut()
         {
             item.test_fn = true;
+        }
+        if let Some(name) = derive_name(&node.attrs)
+            && let Some(item) = self.items.last_mut()
+        {
+            item.alias = name;
         }
         self.within(at, test, |this| syn::visit::visit_item_fn(this, node));
     }
@@ -1469,6 +1478,42 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         self.visit_path(&node.path);
         self.tokens(&node.tokens);
     }
+
+    /// `#[derive(EnumTryAs, Debug)]` uses each derive by name: the item it sits on reaches the
+    /// proc macro behind it.
+    fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
+        if node
+            .path()
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "derive")
+            && let syn::Meta::List(list) = &node.meta
+        {
+            self.tokens(&list.tokens);
+        }
+        syn::visit::visit_attribute(self, node);
+    }
+}
+
+/// The derive name of `#[proc_macro_derive(Name, attributes(...))]`.
+fn derive_name(attrs: &[syn::Attribute]) -> Option<String> {
+    attrs.iter().find_map(|attr| {
+        if attr
+            .path()
+            .segments
+            .last()
+            .is_none_or(|segment| segment.ident != "proc_macro_derive")
+        {
+            return None;
+        }
+        let syn::Meta::List(list) = &attr.meta else {
+            return None;
+        };
+        list.tokens.clone().into_iter().find_map(|tree| match tree {
+            TokenTree::Ident(ident) => Some(ident.to_string()),
+            TokenTree::Group(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => None,
+        })
+    })
 }
 
 /// The closing span of a macro call's delimiter.
@@ -1622,6 +1667,7 @@ fn store(
             out.text(&item.name);
             out.text(&item.owner);
             out.text(&item.signature);
+            out.text(&item.alias);
         }
         out.count(file.refs.len());
         for reference in file.refs.iter() {
@@ -1746,6 +1792,7 @@ fn decode_file(
             name: input.text()?,
             owner: input.text()?,
             signature: input.text()?,
+            alias: input.text()?,
         });
     }
     let count = input.count()?;

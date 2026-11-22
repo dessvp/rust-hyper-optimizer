@@ -482,6 +482,16 @@ pub(crate) fn reach(
                     next.insert(user);
                 }
             }
+            // A proc macro is used where its derive name is: `#[derive(EnumTryAs)]`.
+            if !item.alias.is_empty()
+                && let Some(alias) = index.id(&item.alias)
+            {
+                for user in holders(postings.of(alias)) {
+                    if seen.insert(user) {
+                        next.insert(user);
+                    }
+                }
+            }
             // A name nobody spells has no direct users (a trait entry often has none).
             let Some(id) = index.id(&item.name) else {
                 continue;
