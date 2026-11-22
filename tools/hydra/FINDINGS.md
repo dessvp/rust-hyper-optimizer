@@ -82,7 +82,8 @@ Projects: `Peternator7/strum` (4-crate workspace), `chyh1990/yaml-rust` (unwraps
 
 Projects chosen by the sessions: `RazrFalcon/xmlparser` (a rename, a signature change and a
 193-line function split into nine, ending in `GATE PASS (ratchet: 102 lint problems left) · … ·
-test ok(179)`), a large codebase and a tokio codebase (running).
+test ok(179)`), `apache/datafusion-sqlparser-rs` (78k lines, timing and precision at scale)
+and `tokio-rs/mini-redis` (tasks, channels, timeouts and locks to the kit's async rules).
 
 | # | Project | Finding | Status |
 |---|---|---|---|
@@ -115,3 +116,11 @@ test ok(179)`), a large codebase and a tokio codebase (running).
 | 78 | mini-redis | `use` declarations were not items: `ctx path:line` on a `pub use` failed, `edit` could not take one | fixed: `use` is an item kind (listed by `outline kind=use`, never a call target; its names stay imports) |
 | 79 | mini-redis | After edits, an exact answer left out every changed file: "used by (exact): nothing in the workspace, 13 changed files not counted" | fixed: changed and unloaded files answer by name, each such line marked `· by name` |
 | 80 | mini-redis | The exact test walk also stopped at any test helper: `Shutdown::recv` and `Db::new` "owed" a test that 13 reach | fixed: it stops at test entry points only (13 tests each) |
+| 81 | mini-redis | A rule on the last `use` before a documented item was refused: the doc comment's `#` read as an operator | fixed: `#` starts an attribute, a boundary |
+| 82 | mini-redis | `JoinHandle<()> ==>> JoinSet<()>` found no place in signatures: generics read as comparisons, types excluded | fixed: a rule with no expression operator is a type or path rule, applied in types too, without precedence checks |
+| 83 | mini-redis | `hydra_test` "0 passed, 0 failed" read like a result | fixed: "no test ran: the selection matched nothing" |
+| 84 | mini-redis | `hydra_test` without a target left out the tests the change itself edited | fixed: an edited test function is always run |
+| 85 | mini-redis | A long expression got an `item: … { … }` shape | fixed: only a span that starts like an item is shown as one |
+| 86 | mini-redis | A refusal blamed the rewrite for an error in a crate that depends on code broken before | fixed in the words: the answer says such errors could not be compared, and to fix the old ones first |
+| 87 | mini-redis | No view of a `select!`'s arms and their futures | open |
+| 88 | mini-redis | The trial's full gate: `GATE FAIL · … · test ok(20) · deny FAIL` on RUSTSEC-2026-0258 (h2 behind the optional `otel` feature) | won't: the owner's dependency decision; the fast gate passes |

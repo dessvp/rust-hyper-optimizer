@@ -24,7 +24,25 @@ const ITEM_LINES: usize = 3;
 
 /// The rewrite pattern of one piece of source; `None` when it is not Rust tokens.
 pub(crate) fn of(text: &str) -> Option<String> {
-    if text.lines().count() > ITEM_LINES {
+    let item_start = [
+        "pub ",
+        "pub(",
+        "fn ",
+        "async fn ",
+        "struct ",
+        "enum ",
+        "impl ",
+        "impl<",
+        "trait ",
+        "mod ",
+        "const ",
+        "static ",
+        "type ",
+        "#[",
+    ]
+    .iter()
+    .any(|start| text.trim_start().starts_with(start));
+    if item_start && text.lines().count() > ITEM_LINES {
         let head = text
             .split('{')
             .next()
@@ -284,6 +302,12 @@ mod tests {
     #[test]
     fn items_keep_their_keywords_and_whole_items_their_head() {
         assert_eq!(of("pub").as_deref(), Some("pub"));
+        // A long expression is no item: it gets an expression's shape.
+        assert_eq!(
+            of("self\n    .limit\n    .clone()\n    .acquire_owned()\n    .await\n    .unwrap()")
+                .as_deref(),
+            Some("$a.clone().acquire_owned().unwrap()")
+        );
         assert_eq!(of("pub struct Props").as_deref(), Some("pub struct $a"));
         assert_eq!(
             of("pub fn load(s: &str) -> Result<Vec<Yaml>, ScanError> {\n    a;\n    b;\n    c\n}")

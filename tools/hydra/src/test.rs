@@ -132,6 +132,13 @@ fn execute(repo: &Path, commands: &[Vec<String>], started: Instant) -> Result<St
             writeln!(out, "{line}").ok();
         }
     }
+    if total.passed == 0 && total.failed == 0 && broken.is_empty() {
+        writeln!(
+            out,
+            "no test ran: the selection matched nothing, so nothing was checked"
+        )
+        .ok();
+    }
     writeln!(
         out,
         "tests: {} passed, {} failed, {} ignored (all targets, as the gate counts them; doc tests run in the gate) · {} {}",

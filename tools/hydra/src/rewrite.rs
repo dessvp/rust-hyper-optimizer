@@ -877,7 +877,7 @@ fn verify_rounds(
         if !unexplained.is_empty() || learned == 0 {
             unexplained.truncate(6);
             return Err(Error::usage(&format!(
-                "nothing kept, every file is as it was: the rewrite broke the code where no rewritten place explains it (errors it had before are left out):\n{}",
+                "nothing kept, every file is as it was: the rewrite broke the code where no rewritten place explains it (errors it had before are left out; where the code did not compile before, a crate that depends on the broken one could not be compared: fix those errors first):\n{}",
                 unexplained.join("\n")
             )));
         }
@@ -1939,15 +1939,20 @@ fn rewrite_file(
     let stream = TokenStream::from_str(source).ok()?;
     let tokens = flatten(stream);
     // Edits given (a lint's own suggestions) are the places; else the rules find them.
-    let (found, rule_of, skipped) = match given {
-        Some(edits) => {
-            let mut found: Vec<(usize, usize, String)> = edits.to_vec();
-            found.sort_by_key(|(start, end, _)| (*start, *end));
-            found.dedup();
-            let rule_of = vec![0; found.len()];
-            (found, rule_of, Vec::new())
+    let (found, rule_of, skipped) = if let Some(edits) = given {
+        let mut found: Vec<(usize, usize, String)> = edits.to_vec();
+        found.sort_by_key(|(start, end, _)| (*start, *end));
+        found.dedup();
+        let rule_of = vec![0; found.len()];
+        (found, rule_of, Vec::new())
+    } else {
+        let (found, rule_of, skipped) = matches_of(&tokens, rules, source);
+        // Expression rules never apply inside types; a type rule does nothing else.
+        if rules.iter().all(|(pattern, _)| is_type_like(pattern)) {
+            (found, rule_of, skipped)
+        } else {
+            outside_types_for(found, rule_of, skipped, rules, source)
         }
-        None => outside_types(matches_of(&tokens, rules, source), source),
     };
     let line_of = |at: usize| line_at(source, at);
     let left = left_alone(source, skipped, only);
@@ -2064,18 +2069,25 @@ fn matches_of(tokens: &[Tok], rules: &[(Vec<Pat>, String)], source: &str) -> Mat
     (found, rule_of, skipped)
 }
 
-/// The matches that do not start inside a type, a generic list, a bound or a `where` clause:
-/// `Elem: Eq + Hash` is no addition, and a rule for expressions never applies there.
-fn outside_types((found, rule_of, skipped): Matches, source: &str) -> Matches {
+/// `outside_types`, applied only to the matches of expression rules.
+fn outside_types_for(
+    found: Vec<(usize, usize, String)>,
+    rule_of: Vec<usize>,
+    skipped: Vec<(usize, usize)>,
+    rules: &[(Vec<Pat>, String)],
+    source: &str,
+) -> Matches {
     let regions = type_regions(source);
-    if regions.is_empty() {
-        return (found, rule_of, skipped);
-    }
     let inside = |at: usize| regions.iter().any(|(from, to)| *from <= at && at < *to);
+    let typed = |rule: usize| {
+        rules
+            .get(rule)
+            .is_some_and(|(pattern, _)| is_type_like(pattern))
+    };
     let (found, rule_of): (Vec<_>, Vec<_>) = found
         .into_iter()
         .zip(rule_of)
-        .filter(|((start, _, _), _)| !inside(*start))
+        .filter(|((start, _, _), rule)| typed(*rule) || !inside(*start))
         .unzip();
     let skipped = skipped
         .into_iter()
@@ -2323,7 +2335,12 @@ fn find_all(
         )
         .filter(|used| *used > 0);
         if let Some(used) = found {
-            if stands_alone(tokens, at, used) {
+            let alone = if is_type_like(pattern) {
+                stands_alone_as_type(tokens, at, used)
+            } else {
+                stands_alone(tokens, at, used)
+            };
+            if alone {
                 let (Some(first), Some(last)) = (
                     tokens.get(at),
                     tokens.get(at.saturating_add(used).saturating_sub(1)),
@@ -2333,11 +2350,12 @@ fn find_all(
                 let with = fill(replacement, &bound, source);
                 // The replacement must fit where the match stood: one that binds more loosely
                 // (`y * 2` becoming `y + y` in `x - y * 2`) is put in parentheses.
-                let with = if fits(tokens, at, used, binding_of_text(&with)) {
-                    with
-                } else {
-                    format!("({with})")
-                };
+                let with =
+                    if is_type_like(pattern) || fits(tokens, at, used, binding_of_text(&with)) {
+                        with
+                    } else {
+                        format!("({with})")
+                    };
                 out.push((first.start, last.end, with));
                 at = at.saturating_add(used);
                 continue;
@@ -2357,6 +2375,36 @@ fn find_all(
         }
         at = at.saturating_add(1);
     }
+}
+
+/// A pattern with no operator of an expression (`JoinHandle<()>`, `Arc<Mutex<$t>>`,
+/// `std::sync::Mutex`): a type or a path. `<` and `>` there are brackets, not comparisons, so
+/// precedence does not apply, and such a rule applies inside types too.
+fn is_type_like(pattern: &[Pat]) -> bool {
+    pattern.iter().all(|part| match part {
+        Pat::Punct(c) => matches!(c, '<' | '>' | ':' | ',' | '\'' | '&'),
+        Pat::Group(_, inner) => is_type_like(inner),
+        Pat::Hole(_) | Pat::Word(_) | Pat::Literal(_) => true,
+    })
+}
+
+/// A type or path match stands alone when it does not continue a path or a field before it
+/// (`a::B<()>`, `x.B`) and is not continued as one after it (`B<()>::new`).
+fn stands_alone_as_type(tokens: &[Tok], at: usize, used: usize) -> bool {
+    let punct = |at: Option<usize>| match at.and_then(|at| tokens.get(at)).map(|tok| &tok.tree) {
+        Some(TokenTree::Punct(p)) => Some(p.as_char()),
+        _ => None,
+    };
+    let before = at.checked_sub(1);
+    let continues_before = matches!(punct(before), Some('.'))
+        || (matches!(punct(before), Some(':'))
+            && matches!(punct(before.and_then(|b| b.checked_sub(1))), Some(':')))
+        || matches!(before.and_then(|b| tokens.get(b)).map(|tok| &tok.tree), Some(TokenTree::Ident(ident)) if ident != "dyn" && ident != "impl" && ident != "mut" && ident != "as" && ident != "for" && ident != "in");
+    let end = at.saturating_add(used);
+    let continues_after = matches!(punct(Some(end)), Some('.'))
+        || (matches!(punct(Some(end)), Some(':'))
+            && matches!(punct(Some(end.saturating_add(1))), Some(':')));
+    !continues_before && !continues_after
 }
 
 /// Binding power of a binary operator, Rust's own order: the higher, the tighter.
@@ -2604,7 +2652,8 @@ fn fits(tokens: &[Tok], at: usize, used: usize, top: u8) -> bool {
         Some(TokenTree::Punct(_)) => {
             let (op, _) = op_from(tokens, end);
             match op.as_str() {
-                ";" | "," | "=>" => true,
+                // `#` starts an attribute (a doc comment is one): the next item begins.
+                ";" | "," | "=>" | "#" => true,
                 // `x.unwrap().len()`: a method or `?` on a match that is itself postfix binds to
                 // all of it, so `x?.len()` means the same.
                 "." | "?" if top >= POSTFIX => true,
@@ -3711,6 +3760,36 @@ mod tests {
         assert_eq!(
             apply(add, "let t = quote! { #a + #b };\nlet n = a + b;"),
             "let t = quote! { #a + #b };\nlet n = a.saturating_add(b);"
+        );
+    }
+
+    #[test]
+    fn type_rules_apply_in_types_and_a_use_before_a_documented_item_is_whole() {
+        let use_rule =
+            "pub use crate::clients::Message; ==>> pub(crate) use crate::clients::Message;";
+        assert_eq!(
+            apply(
+                use_rule,
+                "pub use crate::clients::Message;\n/// Doc.\npub struct S;\n"
+            ),
+            "pub(crate) use crate::clients::Message;\n/// Doc.\npub struct S;\n"
+        );
+        let ty = "JoinHandle<()> ==>> JoinSet<()>";
+        assert_eq!(
+            apply(
+                ty,
+                "fn f(h: JoinHandle<()>) -> JoinHandle<()> { let v: Vec<JoinHandle<()>> = vec![]; h }\n"
+            ),
+            "fn f(h: JoinSet<()>) -> JoinSet<()> { let v: Vec<JoinSet<()>> = vec![]; h }\n"
+        );
+        // A path that only continues another is left: `tokio::task::JoinHandle<()>` is the same
+        // type, but `x.JoinHandle` is not one.
+        assert_eq!(
+            apply(
+                "Mutex<$t> ==>> parking_lot::Mutex<$t>",
+                "use std::sync::Mutex;\nstruct S { m: Mutex<u8> }\n"
+            ),
+            "use std::sync::Mutex;\nstruct S { m: parking_lot::Mutex<u8> }\n"
         );
     }
 

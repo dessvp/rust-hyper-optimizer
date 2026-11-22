@@ -98,14 +98,7 @@ pub(crate) fn run(repo: &Path, base: Option<&str>, started: Instant) -> Result<S
     if code.len() > LIST {
         writeln!(out, "  · {} more", code.len().saturating_sub(LIST)).ok();
     }
-    if !in_tests.is_empty() {
-        writeln!(
-            out,
-            "  and {} tests, benches or examples changed",
-            in_tests.len()
-        )
-        .ok();
-    }
+    changed_tests(&mut out, &index.files, &in_tests, &mut tests);
 
     can_break(&mut out, &index.files, callers);
     let how = if exact_count == code.len() {
@@ -187,6 +180,29 @@ pub(crate) fn changed_items(
         }
     }
     (items, outside)
+}
+
+/// Says how many tests, benches or examples the change touched, and counts each edited test
+/// function among the tests to run, whatever it reaches.
+fn changed_tests(
+    out: &mut String,
+    files: &[File],
+    in_tests: &[At],
+    tests: &mut BTreeSet<(usize, usize)>,
+) {
+    if !in_tests.is_empty() {
+        writeln!(
+            out,
+            "  and {} tests, benches or examples changed",
+            in_tests.len()
+        )
+        .ok();
+    }
+    for at in in_tests {
+        if pair(files, *at).is_some_and(|(_, item)| item.test_fn) {
+            tests.insert(*at);
+        }
+    }
 }
 
 fn pair(files: &[File], (file_at, item_at): (usize, usize)) -> Option<(&File, &Item)> {
