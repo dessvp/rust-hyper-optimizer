@@ -773,7 +773,7 @@ index and records live under `~/.local/state/hydra`, its binary under
 | `find`, `refs`, `outline`, `impact`, `graph` | Where an item is, where a name is used, what a file holds, what a change reaches, how the crates hang together |
 | `grep <pattern>` | ripgrep's own engine (SIMD literal search), every hit labelled with its item |
 | `edit <item> <file> [--insert after\|before\|end]` | Replace one item by name (`name`, `Owner::name`, `path.rs:name`, `path:line`) with new text, its doc comments and attributes included; or, with `--insert`, add new items after or before it, or at the end of a file. The whole file is parse-checked before anything is written. Only Rust sources of a gated repository |
-| `mcp` | Every command as an MCP tool over stdio, 22 in all (`hydra_ctx`, `hydra_impact`, `hydra_check`, `hydra_rewrite`, `hydra_edit`, `hydra_test`, `hydra_gate`, `hydra_wish`, …), with the index kept in memory between calls; an argument a tool does not take is refused |
+| `mcp` | The 13 commands that pay for their context as MCP tools over stdio (`hydra_map`, `hydra_ctx`, `hydra_refs`, `hydra_edit`, `hydra_rewrite`, `hydra_rename`, `hydra_check`, `hydra_test`, `hydra_features`, `hydra_bench`, `hydra_count`, `hydra_split`, `hydra_gate`), with the index kept in memory between calls; an argument a tool does not take is refused. The other commands stay on the command line |
 | `gate [--fast]`, `audit`, `map`, `count`, `split`, `fp` | The gate reported short and cached; the design rules; the public surface; merge-request size and split |
 
 **Measured** (Apple M1 Max, 10 cores, warm unless it says cold):
@@ -1023,7 +1023,7 @@ bind statements and items; `$$T` is a macro's own placeholder. Its replay agains
 answers caught three regressions before they shipped (179 tests → 3, a rename 25 places → 23,
 statement rules across match arms), now part of `replay.sh`.
 
-**What Claude could not get is recorded.** `hydra_wish` takes what Claude wanted and what it
+**What Claude could not get is recorded.** `hydra wish` (command line) takes what Claude wanted and what it
 did instead; the server also notes every call it refused or answered with nothing (`0 items`,
 `no item matches`). Both go to one local log in hydra's state directory, and `hydra wishes`
 ranks them by how often they come up, each with its latest case: the list of tools to build

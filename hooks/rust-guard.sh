@@ -287,16 +287,11 @@ do_session() {
         status="$(cd "$root" && ./gate.sh verified 2>&1 | head -1)"
         [ -n "$updated" ] && status="$status · kit update: $updated"
         context SessionStart "Rust gate: this repository ($root) is under the rust-hyper-optimizer gate. AGENTS.md there is the contract: read it before changing code. Done means GATE PASS from hydra_gate, and a Stop hook holds you to it. Policy files ($POLICY) and the gate's relock and baseline commands are the owner's: fix the code instead. The gate's setup installs tools: only when the user says so.
-Use the hydra MCP tools for every step on Rust code. Without them, the command line is the same engine: hydra_<command> is \"$KIT_SHOWN/scripts/hydra\" <command> <repo>, so the gate is \"$KIT_SHOWN/scripts/hydra\" gate <repo> [--fast]. Never cat, grep, sed, wc, git diff --stat, cargo test or clippy by hand on Rust code:
-- see one item before changing it: hydra_ctx target= (span, read window, uses, users, tests); read only that window
-- what a change reaches: hydra_impact target=, or hydra_brief for the change in progress
-- where things are: hydra_find, hydra_refs, hydra_grep, hydra_outline, hydra_map, hydra_graph
-- change one item: hydra_edit (insert=after|before|end to add, delete=true to remove)
-- the same change at many places: hydra_check lint= shapes=true, then one hydra_rewrite of several rules with expect='places=N tests'
-- rename: hydra_exact once, then hydra_rename
-- check: hydra_check, hydra_test target=, hydra_features (every Cargo feature combination), hydra_mutants, then hydra_gate (fast=true while iterating)
-- size of the change: hydra_count, hydra_split
-- hydra cannot do it: hydra_wish
+The hydra MCP tools are the fast route in a large repository (the command line is the same engine: \"$KIT_SHOWN/scripts/hydra\" <command> <repo>):
+- find code: hydra_map (what exists, where), hydra_ctx target= (one item: span, read window, uses, users, tests), hydra_refs (every use)
+- change it: hydra_edit (one item by name), hydra_rewrite (one change at every place), hydra_rename
+- check it: hydra_check, hydra_test target= (runs the tests measured to reach it), hydra_features, hydra_bench, then hydra_gate (fast=true while iterating)
+- merge requests: about 1,500-2,000 changed lines each (hydra_count, hydra_split); larger only when the functionality cannot be split
 Current state: $status"
     fi
     scratch "$CWD" && exit 0

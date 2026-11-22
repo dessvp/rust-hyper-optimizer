@@ -78,8 +78,7 @@ every project is copied from, never a place to build or run the gate):
    compiler checks every place; what it rejects comes back grouped by its diagnosis, each kind
    with an `at:` you pass as `--at` to a follow-up rule, or `--accept <code>` to let the
    compiler's own suggestion fix that kind. Run the tests an item or the change needs with
-   `hydra_test` (failures come back placed); add a new item with `hydra_edit insert=after`. When
-   hydra cannot do what you need, say so with `hydra_wish`.
+   `hydra_test` (failures come back placed); add a new item with `hydra_edit insert=after`.
 5. Run the gate through hydra until it prints `GATE PASS`: `scripts/hydra gate <repo>` (and
    `--fast` in the inner loop); it prints only what matters and answers at once for a tree that
    already passed. In a large repository `scripts/hydra map <repo> --path <dir>` or `outline`
