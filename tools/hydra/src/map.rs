@@ -35,6 +35,8 @@ pub(crate) fn run(repo: &Path, options: &Options, started: Instant) -> String {
     let mut sections: Vec<(PathBuf, Vec<String>)> = files
         .par_iter()
         .filter(|relative| prefix.is_none_or(|p| relative.to_string_lossy().starts_with(p)))
+        // The kit's own example and hooks are not the project: shown only when asked for.
+        .filter(|relative| prefix.is_some() || !crate::count::is_kit(&relative.to_string_lossy()))
         .filter_map(|relative| {
             let source = std::fs::read_to_string(repo.join(relative)).ok()?;
             let mut lines = surface(&source);
@@ -82,8 +84,9 @@ pub(crate) fn run(repo: &Path, options: &Options, started: Instant) -> String {
     }
     write!(
         out,
-        "map {} files, {items} public items {}",
+        "map {} files, {items} public items · {} {}",
         sections.len(),
+        crate::count::size(repo),
         elapsed(started)
     )
     .ok();

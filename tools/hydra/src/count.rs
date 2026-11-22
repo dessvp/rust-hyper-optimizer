@@ -24,6 +24,39 @@ impl FileCount {
 }
 
 /// Per-file counts of what changed against `target`, by the kit's counting rule.
+/// A path of the kit's own (its example workspace, its hooks), not the project's.
+pub(crate) fn is_kit(path: &str) -> bool {
+    path.starts_with("docs/rust-kit") || path.starts_with(".claude")
+}
+
+/// The repository's Rust, in lines: in all, and how many are tests, benches, examples or
+/// fuzz targets; the kit's own files and `target/` left out.
+pub(crate) fn size(repo: &Path) -> String {
+    let files = crate::walk::files(repo, |path| path.extension().is_some_and(|e| e == "rs"));
+    let (mut all, mut tests, mut count) = (0_usize, 0_usize, 0_usize);
+    for relative in &files {
+        let path = relative.to_string_lossy();
+        if is_kit(&path) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(repo.join(relative)) else {
+            continue;
+        };
+        let lines = text.lines().count();
+        count = count.saturating_add(1);
+        all = all.saturating_add(lines);
+        if path
+            .split('/')
+            .any(|part| matches!(part, "tests" | "benches" | "examples" | "fuzz"))
+        {
+            tests = tests.saturating_add(lines);
+        }
+    }
+    format!(
+        "{all} lines of Rust in {count} files ({tests} in tests, benches, examples and fuzz targets; #[cfg(test)] modules count with their files)"
+    )
+}
+
 pub(crate) fn per_file(target: &str, repo: &Path) -> Result<Vec<FileCount>> {
     let output = Command::new("git")
         .arg("-C")
@@ -34,9 +67,10 @@ pub(crate) fn per_file(target: &str, repo: &Path) -> Result<Vec<FileCount>> {
         .output()?;
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::external(
-            why.lines().next().unwrap_or("git diff failed"),
-        ));
+        return Err(Error::external(&format!(
+            "{} (count takes a branch or commit to count a change against; count . gives the repository's size)",
+            why.lines().next().unwrap_or("git diff failed")
+        )));
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let mut files = Vec::new();
@@ -88,6 +122,14 @@ fn new_path(name: &str) -> String {
 }
 
 pub(crate) fn run(target: &str, repo: &Path, started: Instant) -> Result<String> {
+    // `count .`: the repository itself, not a change against a branch.
+    if matches!(target, "." | "./" | "size") {
+        return Ok(format!(
+            "count {} {}",
+            size(repo),
+            crate::fingerprint::elapsed(started)
+        ));
+    }
     let mut files = per_file(target, repo)?;
     let (added, removed) = totals(&files);
     files.sort_by_key(|file| std::cmp::Reverse(file.lines()));

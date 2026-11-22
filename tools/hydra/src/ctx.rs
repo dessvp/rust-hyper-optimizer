@@ -212,7 +212,11 @@ pub(crate) fn resolve(index: &Index, target: &str, options: &Options) -> Vec<(us
             .iter()
             .enumerate()
             .filter(|(_, file)| file.path == path)
-            .filter_map(|(file_at, file)| innermost(file, line).map(|item_at| (file_at, item_at)))
+            .filter_map(|(file_at, file)| {
+                documented(file, line)
+                    .or_else(|| innermost(file, line))
+                    .map(|item_at| (file_at, item_at))
+            })
             .collect();
     }
     // `path.rs:name`: a name inside one file (names repeat across modules).
@@ -342,6 +346,32 @@ fn in_module(item: &Item, file: &File, target: &str) -> bool {
 /// inside it.
 pub(crate) fn in_a_macro(item: &Item) -> bool {
     item.kind == Kind::Macro || !item.written_by.is_empty()
+}
+
+/// The item a line just above documents: a line in the gap before an item, inside a module, an
+/// impl or a trait (or the file), holds its doc comment or attributes, so it names that item
+/// rather than the impl around it.
+fn documented(file: &File, line: u32) -> Option<usize> {
+    let around = innermost(file, line).and_then(|at| file.items.get(at));
+    if around.is_some_and(|item| !matches!(item.kind, Kind::Impl | Kind::Trait | Kind::Mod)) {
+        return None;
+    }
+    let (first, last) = around.map_or((0, u32::MAX), |item| (item.start, item.end));
+    // The container's own first line is the container.
+    if around.is_some() && line <= first {
+        return None;
+    }
+    let (next_at, next) = file
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.kind != Kind::Variant && item.start > line && item.start <= last)
+        .min_by_key(|(_, item)| item.start)?;
+    // Nothing of the container's own ends in the gap: it is the next item's, not the last's.
+    let gap_holds_code = file.items.iter().any(|item| {
+        item.start > first && item.end >= line && item.end < next.start && item.start < line
+    });
+    (!gap_holds_code && next.start.saturating_sub(line) <= 60).then_some(next_at)
 }
 
 pub(crate) fn innermost(file: &File, line: u32) -> Option<usize> {

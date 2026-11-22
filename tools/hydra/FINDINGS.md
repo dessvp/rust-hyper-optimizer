@@ -177,6 +177,58 @@ regressions the unit tests did not.
 | 120 | *self* | Tests reached partly by name were labelled exact; `impact` listed fixtures and bench groups as tests | fixed: `exact + by name`; benches and fuzz targets listed apart |
 | 121 | *self* (num-integer) | Replay of 113: the E0554 lines were shown, the headline still "lint: 463 problem(s)" | fixed: the headline says the code does not compile and the counts are partial |
 
+## Round six: unsafe code and features, a proc-macro feature, an async trait change (2026-11-22)
+
+Three trials as background agents over the command line, plus this session's own lint burn-down
+on the async trial's clone (75 problems to the 2 the kit's clippy.toml itself raises).
+tower-sessions (async, `SessionStore::load` takes the caller's clock; GATE PASS after the
+burn-down), typed-builder (`build_method(validate(…))`, GATE PASS), arrayvec (49 unsafe sites
+documented, 4 made safe, a borsh-only build fixed; the kit's `unsafe_code = "forbid"` needs the
+owner's exemption).
+
+| # | Project | Finding | Status |
+|---|---|---|---|
+| 150 | tower-sessions (*self*) | `rewrite --suggested clippy::default_trait_access` applied none of 25: clippy marks `Id::default()` and `Arc::clone(&x)` `Unspecified`, `ok_or_else(|| …)` `HasPlaceholders` | fixed: a whole suggestion (no `/* … */`, `todo!`, `{ .. }`) is used whatever clippy marks it, since the rewrite compiles, tests and rolls back; 24 of 25 kept, the 6 that needed an import rolled back and said why; tested |
+| 151 | tower-sessions (*self*) | `pub fn $f<$g>($a) -> Self { $b }` matched none of `with_name<N: Into<Cow<'static, str>>>`: a run stopped at the `,` inside the generics | fixed: a hole the rule puts between `<` and `>` takes the generics to their matching `>` (commas, nested `<…>`, `->` inside them); tested |
+| 152 | tower-sessions (*self*) | `{ $b }` over a multi-line body left `{ ` at a line end and the `}` one space deeper | fixed: a hole whose text starts or ends with a line break drops the rule's spaces beside it; tested |
+| 153 | tower-sessions (*self*) | `req1 ==>> first_request` deferred 27 of 30 places as "inside a larger expression" (`&req1`, `f(req1)`), so the rename never compiled | fixed: one name or literal for another stands alone in every operand place, and a word after `.` or `::` (a field, a path segment) is not matched; 60 places kept; tested |
+| 154 | tower-sessions (*self*) | A name rule leaves inline format arguments (`format!("id={sid1}")`) unrenamed: a separate literal rule was needed | open |
+| 155 | tower-sessions (*self*) | A postfix rule (`.expect("…") ==>> .map_err(|_| fmt::Error)?`) is refused as "inside a larger expression", though a postfix keeps its receiver | open |
+| 156 | tower-sessions (*self*) | `check --path .` labelled its scope `under :`; with nothing changed, "75 elsewhere (not listed)" said no way to list them | fixed: "in the whole repository"; the footer adds `path=. lists them, lint=<name> shapes=true groups one lint into rules` |
+| 157 | tower-sessions (*self*) | `return_self_not_must_use` shapes: 8 shapes of one item each, no rule (the fix is an attribute clippy does not suggest) | open |
+| 158 | tower-sessions (async) | `adopt.sh` took the ratchet baseline (5) while the manifest did not parse; the real count was 75 | open |
+| 159 | all three | No answer for a repository's size; the hooks block `wc` | fixed: `count .` answers the repository's size (`3750 lines of Rust in 14 files (1208 in tests, benches, examples and fuzz targets …)`), and `map` ends with it |
+| 160 | tower-sessions, typed-builder | `count . <repo>`: "hydra: fatal: bad revision '....HEAD'" | fixed: `count .` is the size; a bad revision says `count takes a branch or commit to count a change against; count . gives the repository's size` |
+| 161 | tower-sessions (async) | grep hits on `#[async_trait]` lines carry no enclosing item | open |
+| 162 | tower-sessions (async) | `test` builds `cargo test -p <crate>` one package at a time; a crate that needs workspace feature unification fails to build (E0433) and the summary said "0 passed, 0 failed" | fixed: a `-p` run that does not build is run again across the workspace with the same filters and says so (`-p tower-sessions-memory-store alone did not build (it needs features only the workspace turns on)`: 0 → 4 tests); a failed build with no compiler message gives cargo's own words, never a silent 0 |
+| 163 | tower-sessions (async) | ctx on a trait method has no "implemented by" section | open |
+| 164 | tower-sessions (async) | Exact `refs SessionStore::load` listed `self.inner.is_modified.load(atomic::Ordering::Acquire)`; its header says "refs load" | open |
+| 165 | tower-sessions, typed-builder | Doc tests: ctx, refs and impact ignore them ("none within 10 steps — it owes one" for `Session::load`, which two doc tests call); test, gate and brief never count or run them apart (brief calls them "lines outside any item") | open |
+| 166 | tower-sessions (async) | ctx used-by for `SessionStore::load` gives 4 items, refs 11 | open |
+| 167 | tower-sessions (async) | `SessionStore::load($s, $id)` matched 0 places; `$s.load($id)` matched `AtomicBool::load`: rewrite is not trait-aware | open |
+| 168 | tower-sessions (async) | `test --target SessionStore::load` ran 4 tests, missing ones ctx says reach it | open |
+| 169 | tower-sessions (async) | brief: "Session::is_modified ← load" under can-break (a name collision) and "MemoryStore::load · 0 users outside" although every dyn and generic call reaches it | open |
+| 170 | typed-builder (proc) | `refs build_method` (a field) said "0 uses in 0 items, 0 files; 0 definitions"; grep found 6 | open |
+| 171 | typed-builder (proc) | ctx says "(by name, 57)" tests for every macro item while impact says "0 in tests" | open |
+| 172 | typed-builder, arrayvec | map leads with the kit's example crates (docs/rust-kit/example) before the project's own | fixed: `map` leaves the kit's `docs/rust-kit` and `.claude` out unless `--path` asks for them |
+| 173 | typed-builder (proc) | outline on a directory drops files | open |
+| 174 | typed-builder (proc) | The exact walk does not follow `#[derive(TypedBuilder)]` to the macro's code: ctx BuildMethodSettings "none within 10 steps — it owes one" | open |
+| 175 | typed-builder (proc) | ctx BuildMethodSettings lists "uses: proc_macro2::TokenStream" | open |
+| 176 | typed-builder (proc) | ctx on a test lists `Foo tests.rs:9-12` and `Bar tests.rs:672-677`: name collisions | open |
+| 177 | typed-builder (proc) | find misses derive-generated types and tags examples `[test]` | open |
+| 178 | typed-builder (proc) | check attached "def FieldBuilderAttr::with" to an error the change made elsewhere | open |
+| 179 | typed-builder (proc) | A derive attribute's errors are placed "outside any item" | open |
+| 180 | typed-builder (proc) | A `quote!` move error is placed at quote-1.0.47/src/lib.rs:723, not at the call | open |
+| 181 | typed-builder (proc) | rewrite refuses an unbalanced fragment (a statement inside a body) | open |
+| 182 | typed-builder (proc) | brief's counts disagree (68 and 59; "11 tests" for 2) | open |
+| 183 | arrayvec (unsafe) | No cfg-feature awareness: ctx on a borsh-only fn said "rust-analyzer has no symbol for it" and "none within 10 steps" though tests/borsh.rs covers it; impact does not mark `write` as `cfg(feature="std")`; check and test cannot choose features; check said 0 compile errors while `--no-default-features --features borsh` did not build | open |
+| 184 | arrayvec (unsafe) | ctx on a doc-comment line: "nothing matches src/arrayvec.rs:1380 … or give path:line", though that was path:line | fixed: a line in the gap before an item (its docs, its attributes) names that item, not the impl around it (`src/arrayvec.rs:144` → `ArrayVec::is_full`); a container's own first line stays the container |
+| 185 | arrayvec (unsafe) | The trait-impl `set_len`: "used by (exact): nothing in the workspace" though every `pop` and `truncate` calls it | open |
+| 186 | arrayvec (unsafe) | bench does not cap lints as test does: "cargo bench failed: error: declaration of an unsafe method" | fixed: bench builds with lints capped as test does; libtest/bencher results (`test x ... bench: 24 ns/iter (+/- 1)`) are read too, with hydra keeping their `save=`/`against=` baselines (`+0.00% · within its spread`) |
+| 187 | arrayvec (unsafe) | test with no target ran `-- char::` (2 tests) yet said "all targets, as the gate counts them" | fixed: the line says what ran: `the selected tests in every target, built with lints capped; doc tests are not run here`, never "all targets, as the gate counts them" |
+| 188 | arrayvec (unsafe) | "check: 0 compile errors … 251 elsewhere" on a crate the gate cannot compile (`unsafe_code = "forbid"`) | fixed: a rustc lint the manifest sets to `deny` or `forbid` is a compile error in check, with why (`unsafe_code = "forbid" in the manifest: cargo build and the gate's test step stop on it`): arrayvec 0 → 49 compile errors, the gate's 202 in all |
+| 189 | arrayvec (unsafe) | impact on `ArrayString::new` lists no benchmarks, yet every arraystring benchmark calls it | open |
+
 ## Round five: an error migration, performance work, and a re-run (2026-11-22)
 
 Run as background agents over the command line (the app allowed no new sessions on that turn).

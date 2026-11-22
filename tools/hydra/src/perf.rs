@@ -328,6 +328,73 @@ struct Bench {
     spread: f64,
 }
 
+/// A libtest (`#[bench]`, the bencher crate) result line: `test clone_512 ... bench:  24 ns/iter
+/// (+/- 1)`, its spread the `+/-` against the time.
+fn libtest_bench(line: &str) -> Option<Bench> {
+    let rest = line.strip_prefix("test ")?;
+    let (name, result) = rest.split_once(" ... bench:")?;
+    let (time, spread) = result.split_once("ns/iter")?;
+    let estimate: f64 = time.trim().replace(',', "").parse().ok()?;
+    let plus_minus: f64 = spread
+        .trim()
+        .trim_start_matches("(+/-")
+        .trim_end_matches(')')
+        .trim()
+        .replace(',', "")
+        .parse()
+        .unwrap_or(0.0);
+    Some(Bench {
+        name: name.trim().to_owned(),
+        time: format!("{} ns", time.trim()),
+        spread: if estimate > 0.0 {
+            plus_minus * 2.0 / estimate * 100.0
+        } else {
+            0.0
+        },
+        ..Bench::default()
+    })
+}
+
+/// A libtest result's baseline, kept by hydra (libtest keeps none): `name<TAB>time` lines.
+fn libtest_baseline(repo: &Path, name: &str) -> Result<std::path::PathBuf> {
+    Ok(crate::state::dir_for(repo)?.join(format!("bench-{name}.tsv")))
+}
+
+/// Against a saved libtest baseline: each result's change and whether it is more than its
+/// spread (`+/-`), the only noise libtest reports.
+fn compare_libtest(benches: &mut [Bench], saved: &str) {
+    for bench in benches.iter_mut() {
+        let Some(before) = saved.lines().find_map(|line| {
+            let (name, time) = line.split_once('\t')?;
+            (name == bench.name)
+                .then(|| time.parse::<f64>().ok())
+                .flatten()
+        }) else {
+            continue;
+        };
+        let now: f64 = bench
+            .time
+            .trim_end_matches(" ns")
+            .replace(',', "")
+            .parse()
+            .unwrap_or(0.0);
+        if before <= 0.0 || now <= 0.0 {
+            bench.change = String::from("0 ns");
+            bench.verdict = String::from("under a nanosecond: too fast for libtest to compare");
+            continue;
+        }
+        let change = (now - before) / before * 100.0;
+        bench.change = format!("{change:+.2}%");
+        bench.verdict = if change.abs() * 2.0 <= bench.spread {
+            String::from("within its spread")
+        } else if change < 0.0 {
+            String::from("faster")
+        } else {
+            String::from("slower")
+        };
+    }
+}
+
 /// A time as criterion writes it (`1.3888 ms`, `473.36 ns`), in nanoseconds.
 fn nanos(value: &str, unit: &str) -> Option<f64> {
     let number: f64 = value.parse().ok()?;
@@ -348,6 +415,10 @@ fn read_benches(output: &str) -> Vec<Bench> {
     let mut last_name = String::new();
     for line in output.lines() {
         let trimmed = line.trim();
+        if let Some(bench) = libtest_bench(trimmed) {
+            benches.push(bench);
+            continue;
+        }
         if let Some((name, rest)) = line.split_once("time:") {
             let name = if name.trim().is_empty() {
                 last_name.clone()
@@ -414,8 +485,10 @@ fn read_benches(output: &str) -> Vec<Bench> {
 /// `hydra bench [repo] [--bench B] [--filter F] [--save NAME] [--against NAME]`: the
 /// criterion benchmarks run, each result on one line with its change and whether it is real.
 pub(crate) fn bench(repo: &Path, how: &BenchOptions<'_>, started: Instant) -> Result<String> {
-    let mut command = std::process::Command::new("cargo");
-    command.current_dir(repo).arg("bench").arg("--workspace");
+    // Lints capped, as `hydra_test` builds: a lint (`unsafe_code = "forbid"`) is the gate's to
+    // judge, not a reason the benchmarks cannot run.
+    let mut command = crate::rewrite::lints_capped(repo)?;
+    command.arg("bench").arg("--workspace");
     if let Some(name) = how.bench {
         command.args(["--bench", name]);
     }
@@ -423,16 +496,24 @@ pub(crate) fn bench(repo: &Path, how: &BenchOptions<'_>, started: Instant) -> Re
     if let Some(filter) = how.filter {
         command.arg(filter);
     }
-    if let Some(name) = how.save {
-        command.args(["--save-baseline", name]);
-    }
-    if let Some(name) = how.against {
-        command.args(["--baseline", name]);
+    // Criterion keeps baselines itself; libtest's benches take no such options, so hydra keeps
+    // theirs.
+    let criterion = uses_criterion(repo);
+    if criterion {
+        if let Some(name) = how.save {
+            command.args(["--save-baseline", name]);
+        }
+        if let Some(name) = how.against {
+            command.args(["--baseline", name]);
+        }
     }
     let output = command.stdin(std::process::Stdio::null()).output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let benches = read_benches(&stdout);
+    let mut benches = read_benches(&stdout);
+    if !criterion {
+        libtest_baselines(repo, how, &mut benches)?;
+    }
     let mut out = String::new();
     if !output.status.success() && benches.is_empty() {
         let errors: Vec<&str> = stderr
@@ -452,7 +533,7 @@ pub(crate) fn bench(repo: &Path, how: &BenchOptions<'_>, started: Instant) -> Re
     if benches.is_empty() {
         writeln!(
             out,
-            "no criterion result in the output: no benchmark matched, or the benches are not criterion's"
+            "no benchmark result in the output (criterion's or libtest's): no benchmark matched the filter"
         )
         .ok();
     }
@@ -498,6 +579,48 @@ pub(crate) fn bench(repo: &Path, how: &BenchOptions<'_>, started: Instant) -> Re
     Ok(out)
 }
 
+/// `against=` and `save=` for libtest's benches, which keep no baselines of their own.
+fn libtest_baselines(repo: &Path, how: &BenchOptions<'_>, benches: &mut [Bench]) -> Result<()> {
+    if let Some(name) = how.against {
+        let saved = std::fs::read_to_string(libtest_baseline(repo, name)?).map_err(|_| {
+            Error::usage(&format!(
+                "no baseline {name}: save one first with hydra_bench save={name}"
+            ))
+        })?;
+        compare_libtest(benches, &saved);
+    }
+    if let Some(name) = how.save {
+        let mut lines = String::new();
+        for bench in benches.iter() {
+            writeln!(
+                lines,
+                "{}\t{}",
+                bench.name,
+                bench.time.trim_end_matches(" ns").replace(',', "")
+            )
+            .ok();
+        }
+        std::fs::write(libtest_baseline(repo, name)?, lines)?;
+    }
+    Ok(())
+}
+
+/// Whether any manifest of the repository depends on criterion.
+fn uses_criterion(repo: &Path) -> bool {
+    let mut manifests = vec![repo.join("Cargo.toml")];
+    manifests.extend(
+        crate::query::crates(repo)
+            .iter()
+            .map(|krate| repo.join(&krate.dir).join("Cargo.toml")),
+    );
+    manifests.iter().any(|manifest| {
+        std::fs::read_to_string(manifest).is_ok_and(|text| {
+            text.lines()
+                .any(|line| line.trim_start().starts_with("criterion"))
+        })
+    })
+}
+
 /// What `hydra bench` runs.
 #[derive(Default)]
 pub(crate) struct BenchOptions<'a> {
@@ -510,6 +633,26 @@ pub(crate) struct BenchOptions<'a> {
 #[cfg(test)]
 mod tests {
     use super::read_benches;
+
+    #[test]
+    fn libtest_bench_lines_are_read_and_compared_with_a_saved_baseline() {
+        let mut benches = read_benches(
+            "running 2 tests\ntest clone_512 ... bench:          24 ns/iter (+/- 1)\ntest push_string ... bench:       1,016 ns/iter (+/- 27)\n",
+        );
+        assert_eq!(benches.len(), 2);
+        assert_eq!(benches.get(1).map(|b| b.time.as_str()), Some("1,016 ns"));
+        super::compare_libtest(&mut benches, "clone_512\t30\npush_string\t1020\n");
+        assert_eq!(
+            benches
+                .first()
+                .map(|b| (b.change.as_str(), b.verdict.as_str())),
+            Some(("-20.00%", "faster"))
+        );
+        assert_eq!(
+            benches.get(1).map(|b| b.verdict.as_str()),
+            Some("within its spread")
+        );
+    }
 
     #[test]
     fn criterion_output_is_read_to_one_line_per_result() {

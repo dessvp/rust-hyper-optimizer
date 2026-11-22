@@ -261,6 +261,7 @@ pub(crate) fn run(
         // Cargo itself failed (a manifest, the lock file): its words are the only report.
         parsed.errors.push(stderr_tail);
     }
+    promote_build_breaking(repo, &mut parsed);
     if focus.shapes {
         return shapes(repo, &parsed, &changed, focus, &scope, started);
     }
@@ -385,6 +386,71 @@ fn vague(shape: &str) -> bool {
         rest.push(c);
     }
     !rest.chars().any(char::is_alphabetic)
+}
+
+/// Clippy runs with lints capped, so a rustc lint the manifest sets to `deny` or `forbid`
+/// (`unsafe_code = "forbid"`) comes back a warning, though `cargo build` and the gate's test
+/// step stop on it. Such a problem is a compile error here too, and says why.
+fn promote_build_breaking(repo: &Path, parsed: &mut Parsed) {
+    let levels = build_breaking_lints(repo);
+    if levels.is_empty() {
+        return;
+    }
+    parsed.problems = std::mem::take(&mut parsed.problems)
+        .into_iter()
+        .map(|mut problem| {
+            let lint = problem
+                .text
+                .strip_prefix('[')
+                .and_then(|rest| rest.split(']').next())
+                .unwrap_or("");
+            if !problem.error
+                && let Some(level) = levels.get(lint)
+            {
+                problem.error = true;
+                problem.detail.insert(
+                    0,
+                    format!("note: {lint} = \"{level}\" in the manifest: cargo build and the gate's test step stop on it"),
+                );
+            }
+            problem
+        })
+        .collect();
+}
+
+/// The rustc lints (not clippy's: `cargo build` does not run those) that the root or a member
+/// manifest sets to `deny` or `forbid`, with the level.
+fn build_breaking_lints(repo: &Path) -> std::collections::BTreeMap<String, String> {
+    let mut manifests = vec![repo.join("Cargo.toml")];
+    manifests.extend(
+        crate::query::crates(repo)
+            .iter()
+            .map(|krate| repo.join(&krate.dir).join("Cargo.toml")),
+    );
+    let mut levels = std::collections::BTreeMap::new();
+    for manifest in manifests {
+        let text = std::fs::read_to_string(manifest).unwrap_or_default();
+        let mut in_rust = false;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_rust = matches!(line, "[lints.rust]" | "[workspace.lints.rust]");
+                continue;
+            }
+            let Some((name, value)) = line.split_once('=') else {
+                continue;
+            };
+            if !in_rust {
+                continue;
+            }
+            let level = ["forbid", "deny"]
+                .into_iter()
+                .find(|level| value.contains(&format!("\"{level}\"")));
+            if let Some(level) = level {
+                levels.insert(name.trim().trim_matches('"').to_owned(), level.to_owned());
+            }
+        }
+    }
+    levels
 }
 
 /// A note when some crates keep their own `[lints]`: the kit's lints do not reach them, so an

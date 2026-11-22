@@ -88,18 +88,33 @@ fn execute(repo: &Path, commands: &[Vec<String>], started: Instant) -> Result<St
     let mut total = Tally::default();
     let mut failures: Vec<Failure> = Vec::new();
     let mut broken: Vec<String> = Vec::new();
+    let mut ran: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
     for args in commands {
-        // Lints capped: a lint the project had before is the gate's to judge, not a reason the
-        // tests cannot run.
-        let output = crate::rewrite::lints_capped(repo)?
-            .arg("test")
-            .args(args.iter().take_while(|a| *a != "--"))
-            // The targets the gate's test step runs, so the counts are the gate's; doc tests
-            // are the gate's own step.
-            .args(["--all-targets", "--no-fail-fast", "--message-format=json", "-q"])
-            .args(args.iter().skip_while(|a| *a != "--"))
-            .output()?;
+        let (args, output) = run_selected(repo, args, &mut notes)?;
+        ran.push(format!("cargo test {}", args.join(" ")));
         let stdout = String::from_utf8_lossy(&output.stdout);
+        // A build that failed without a compiler message (a manifest, a feature, a linker):
+        // cargo's own last words, never a silent "0 passed".
+        if !output.status.success() && !stdout.contains("test result:") {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let words: Vec<&str> = stderr
+                .lines()
+                .filter(|line| line.starts_with("error") || line.contains("error:"))
+                .take(3)
+                .collect();
+            if crate::check::compile_errors(&stdout, repo).is_empty() {
+                broken.push(format!(
+                    "  cargo test {} failed: {}",
+                    args.join(" "),
+                    if words.is_empty() {
+                        stderr.lines().last().unwrap_or("no output").to_owned()
+                    } else {
+                        words.join(" · ")
+                    }
+                ));
+            }
+        }
         broken.extend(
             crate::check::compile_errors(&stdout, repo)
                 .into_iter()
@@ -121,11 +136,11 @@ fn execute(repo: &Path, commands: &[Vec<String>], started: Instant) -> Result<St
         total.add(&tally(&text));
         failures.extend(failures_in(&text));
     }
-    let shown: Vec<String> = commands
-        .iter()
-        .map(|args| format!("cargo test {}", args.join(" ")))
-        .collect();
+    let shown = ran;
     let mut out = String::new();
+    for note in &notes {
+        writeln!(out, "{note}").ok();
+    }
     if !broken.is_empty() {
         writeln!(out, "the tests do not compile ({} errors):", broken.len()).ok();
         for line in broken.iter().take(SHOWN) {
@@ -141,7 +156,7 @@ fn execute(repo: &Path, commands: &[Vec<String>], started: Instant) -> Result<St
     }
     writeln!(
         out,
-        "tests: {} passed, {} failed, {} ignored (all targets, as the gate counts them, built with lints capped; doc tests run in the gate) · {} {}",
+        "tests: {} passed, {} failed, {} ignored (the selected tests in every target, built with lints capped; doc tests are not run here) · {} {}",
         total.passed,
         total.failed,
         total.ignored,
@@ -169,6 +184,51 @@ fn execute(repo: &Path, commands: &[Vec<String>], started: Instant) -> Result<St
         .ok();
     }
     Ok(out.trim_end().to_owned())
+}
+
+/// One `run:` line's `cargo test`. `-p <crate>` builds the crate with its own features only;
+/// one that relies on the workspace's (feature unification) fails to build alone, so the run
+/// is made again across the workspace with the same filters, and a note says so.
+fn run_selected(
+    repo: &Path,
+    args: &[String],
+    notes: &mut Vec<String>,
+) -> Result<(Vec<String>, std::process::Output)> {
+    let output = cargo_test(repo, args)?;
+    let ran = |output: &std::process::Output| {
+        String::from_utf8_lossy(&output.stdout).contains("test result:")
+    };
+    if output.status.success() || args.first().is_none_or(|a| a != "-p") || ran(&output) {
+        return Ok((args.to_vec(), output));
+    }
+    let alone = args.get(1).cloned().unwrap_or_default();
+    let mut wide = vec!["--workspace".to_owned()];
+    wide.extend(args.iter().skip(2).cloned());
+    let again = cargo_test(repo, &wide)?;
+    if !ran(&again) {
+        return Ok((args.to_vec(), output));
+    }
+    notes.push(format!(
+        "-p {alone} alone did not build (it needs features only the workspace turns on): run across the workspace instead"
+    ));
+    Ok((wide, again))
+}
+
+/// One `cargo test` run with the arguments of a `run:` line: lints capped (a lint the project
+/// had before is the gate's to judge, not a reason the tests cannot run), every target but doc
+/// tests, every failure.
+fn cargo_test(repo: &Path, args: &[String]) -> Result<std::process::Output> {
+    Ok(crate::rewrite::lints_capped(repo)?
+        .arg("test")
+        .args(args.iter().take_while(|a| *a != "--"))
+        .args([
+            "--all-targets",
+            "--no-fail-fast",
+            "--message-format=json",
+            "-q",
+        ])
+        .args(args.iter().skip_while(|a| *a != "--"))
+        .output()?)
 }
 
 /// The arguments after `cargo test` of every `run:` line in an answer.
