@@ -138,10 +138,16 @@ fn build_now(repo: &Path, started: Instant) -> Result<String> {
     let ran = Instant::now();
     // Each binary's functions placed by its coverage map, from one of its profiles.
     let mut places: HashMap<String, (String, u32)> = HashMap::new();
+    // A binary whose coverage map cannot be read (llvm-cov says nothing for it) places none of
+    // its own functions; the others still place theirs, and the summary counts it.
+    let mut unplaced = 0usize;
     for (at, binary) in binaries.iter().enumerate() {
         let sample = profiles.join(format!("b{at}.profdata"));
         if sample.exists() {
-            places.extend(functions_of(repo, binary, &sample, &tools)?);
+            match functions_of(repo, binary, &sample, &tools) {
+                Ok(found) => places.extend(found),
+                Err(_) => unplaced = unplaced.saturating_add(1),
+            }
         }
     }
     let mut hits: HashMap<String, BTreeMap<u32, Vec<u32>>> = HashMap::new();
@@ -195,7 +201,7 @@ fn build_now(repo: &Path, started: Instant) -> Result<String> {
     std::fs::write(dir.join(REACH_FILE), write(&reach))?;
     let measured = runs.iter().filter(|run| run.is_some()).count();
     Ok(format!(
-        "reach {} tests in {} binaries ({} measured), {} functions placed in {} files, features {} · build {} · runs {} · placing {}",
+        "reach {} tests in {} binaries ({} measured, {unplaced} binaries whose coverage map could not be read), {} functions placed in {} files, features {} · build {} · runs {} · placing {}",
         reach.tests.len(),
         binaries.len(),
         measured,

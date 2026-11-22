@@ -89,8 +89,22 @@ impl Job {
         build: impl FnOnce() -> crate::error::Result<T>,
     ) -> crate::error::Result<T> {
         let building = self.file(repo, "building");
+        // Never two at once on one repository (they share its build and profile directories):
+        // a build held by another live process is waited for, then this one runs on its result.
+        let mine = std::process::id().to_string();
+        let held_by_other = |path: &Path| {
+            alive(path) && std::fs::read_to_string(path).is_ok_and(|pid| pid.trim() != mine)
+        };
         if let Some(path) = &building {
-            drop(std::fs::write(path, std::process::id().to_string()));
+            let deadline = std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(
+                    BUILD_MINUTES.saturating_mul(60),
+                ))
+                .unwrap_or_else(std::time::Instant::now);
+            while held_by_other(path) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            drop(std::fs::write(path, &mine));
         }
         let result = build();
         if let Some(path) = &building {
