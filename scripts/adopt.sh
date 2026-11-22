@@ -59,6 +59,12 @@ place() { # place <template-file> <path-in-repo>
 for f in rust-toolchain.toml rustfmt.toml clippy.toml deny.toml gate.sh AGENTS.md CLAUDE.md; do
     place "$T/$f" "$f"
 done
+# The kit's bans stop new dependencies; what the project already depended on stays its choice.
+# (A deny.toml of the project's own, kept beside the kit's as deny.toml.kit, is left alone.)
+if cmp -s "$T/deny.toml" "$REPO/deny.toml"; then
+    (cd "$REPO" && [ -f Cargo.lock ] || cargo generate-lockfile >/dev/null 2>&1) || true
+    fit_bans "$REPO/deny.toml" "$REPO/Cargo.lock"
+fi
 place "$T/.claude/settings.json" ".claude/settings.json"
 chmod +x "$REPO/gate.sh"
 install_agent_hooks "$KIT" "$REPO"

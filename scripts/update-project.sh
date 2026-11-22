@@ -72,10 +72,19 @@ POLICY_LIST="gate.sh deny.toml clippy.toml rustfmt.toml rust-toolchain.toml .car
 kit_source() { if [ "$1" = ".claude/hooks/rust-guard.sh" ]; then echo "hooks/rust-guard.sh"; else echo "template/$1"; fi; }
 # A kit file as a project gets it: as written, or rendered with or without Postgres (the
 # scaffold and adoption strip `kit:pg-begin … kit:pg-end`), in the file named by $2.
-render() { # render <source-file> <raw|1|0> <out-file>
+render() { # render <source-file> <raw|1|0>[+fit] <out-file>
     cp "$1" "$3"
-    if [ "$2" != raw ]; then strip_markers "$3" "$2"; fi
+    if [ "${2%+fit}" != raw ]; then strip_markers "$3" "${2%+fit}"; fi
+    # +fit: deny.toml with the bans dropped on crates the project held when the kit came (as
+    # adoption does): its lock file at the commit that brought gate.sh, never today's, so a
+    # banned crate taken up later stays banned.
+    case "$2" in *+fit) fit_bans "$3" "$KIT_LOCK" ;; esac
 }
+KIT_LOCK="$(mktemp "${TMPDIR:-/tmp}/kit-lock.XXXXXX")"
+CAME="$(git -C "$P" log --diff-filter=A --format=%H -- gate.sh 2>/dev/null | tail -1)"
+if [ -z "$CAME" ] || ! git -C "$P" show "$CAME:Cargo.lock" >"$KIT_LOCK" 2>/dev/null; then
+    : >"$KIT_LOCK" # no record of what came before: nothing is fitted
+fi
 # The form ($FORM: raw, 1 or 0) in which the project's copy is byte for byte a version the
 # kit once shipped, by the kit's git history; fails when it is none of them.
 FORM=""
@@ -90,7 +99,7 @@ shipped_file() {
         else
             git -C "$KIT" show "$commit:$src" >"$scratch.src" 2>/dev/null || continue
         fi
-        for form in raw 1 0; do
+        for form in raw 1 0 raw+fit 1+fit 0+fit; do
             render "$scratch.src" "$form" "$scratch"
             if cmp -s "$scratch" "$P/$1"; then
                 FORM="$form"
@@ -109,6 +118,8 @@ for f in $POLICY_LIST; do
     src="$SRC/$(kit_source "$f")"
     [ -f "$src" ] && [ -f "$P/$f" ] || continue
     if shipped_file "$f"; then
+        # deny.toml always fitted to what the project already holds (as adoption fits it).
+        [ "$f" = deny.toml ] && FORM="${FORM%+fit}+fit"
         # Already the kit's current file, in the project's form: nothing to do.
         current="$(mktemp "${TMPDIR:-/tmp}/kit-policy.XXXXXX")"
         render "$src" "$FORM" "$current"
@@ -228,7 +239,7 @@ fi
 
 # The kit's pages as this project would get them today, to compare with what it has.
 NEW="$(mktemp -d "${TMPDIR:-/tmp}/kit-update.XXXXXX")"
-trap 'rm -rf "${NEW:?}" "${SRC_TMP:-$NEW}"' EXIT
+trap 'rm -rf "${NEW:?}" "${SRC_TMP:-$NEW}" "${KIT_LOCK:-$NEW}"' EXIT
 install_docs "$SRC" "$NEW" "$LABEL"
 
 # Every file the kit ships is present and identical. Files only the project has are its own.

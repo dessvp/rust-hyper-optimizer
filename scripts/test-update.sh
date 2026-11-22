@@ -208,6 +208,21 @@ printf '\n' >>"$I/clippy.toml"
 "$UPDATE" "$I" >/dev/null 2>&1
 is "a lock that did not hold before stays unlocked" sh -c 'cd "$1" && ! ./gate.sh arch 2>/dev/null | grep -q "policy ok"' _ "$I"
 
+# ── bans: what the project held when the kit came stays its choice ─────────────
+B1="$W/bans"
+mkdir -p "$B1"
+printf '[bans]\ndeny = [\n  { crate = "openssl", reason = "TLS is rustls only" },\n  { crate = "native-tls", reason = "TLS is rustls only" },\n]\n\n[sources]\nx = 1\n' >"$B1/deny.toml"
+printf '[[package]]\nname = "native-tls"\nversion = "0.2.18"\n\n[[package]]\nname = "ureq"\nversion = "3"\n' >"$B1/Cargo.lock"
+(. "$K/scripts/lib.sh" && fit_bans "$B1/deny.toml" "$B1/Cargo.lock")
+is "a ban on a crate the lock already holds is dropped, and said why" grep -q '^  # native-tls: in the dependency graph before the kit came' "$B1/deny.toml"
+is "a ban on any other crate stays" grep -q '{ crate = "openssl"' "$B1/deny.toml"
+is "nothing outside [bans] is touched" grep -q '^x = 1$' "$B1/deny.toml"
+O="$W/bans later"      # took up native-tls after the kit came: its ban stays
+scaffold "$O"
+printf '\n[[package]]\nname = "native-tls"\nversion = "0.2.18"\n' >>"$O/Cargo.lock"
+"$UPDATE" "$O" >/dev/null 2>&1
+is "a banned crate taken up after the kit came stays banned" grep -q '{ crate = "native-tls"' "$O/deny.toml"
+
 # ── lint lines follow the kit while nobody chose them ──────────────────────────
 L="$W/lints kit"       # its lint lines are the kit's
 M="$W/lints edited"    # its owner raised one

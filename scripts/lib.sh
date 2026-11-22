@@ -16,6 +16,30 @@ strip_markers() { # strip_markers <file> <pg: 1|0>
     rm -f "$1.kit-tmp"
 }
 
+# A ban in deny.toml stops a project from taking a crate up; a crate already in its lock file
+# when the kit came is the project's own choice (an optional native-tls backend), so its ban
+# is dropped, and a comment says why. Bans on every other crate stay.
+fit_bans() { # fit_bans <deny.toml> <Cargo.lock>
+    [ -f "$1" ] && [ -f "$2" ] || return 0
+    awk -F'"' '/^name = "/ { print $2 }' "$2" | sort -u >"$1.kit-used"
+    awk -v used="$1.kit-used" '
+        BEGIN { while ((getline name < used) > 0) have[name] = 1 }
+        /^\[/ { in_bans = ($0 == "[bans]") }
+        in_bans && /\{ *crate *= *"/ {
+            name = $0
+            sub(/.*crate *= *"/, "", name)
+            sub(/".*/, "", name)
+            if (name in have) {
+                printf "  # %s: in the dependency graph before the kit came, so the project'"'"'s own choice\n", name
+                next
+            }
+        }
+        { print }
+    ' "$1" >"$1.kit-tmp"
+    cat "$1.kit-tmp" >"$1"
+    rm -f "$1.kit-tmp" "$1.kit-used"
+}
+
 # Workspace dependency lines tagged `# kit:kind <kind>[,<kind>…]` exist only in projects of
 # those kinds (cargo refuses an unused workspace dependency). The tag itself is removed.
 strip_kinds() { # strip_kinds <file> <kind>

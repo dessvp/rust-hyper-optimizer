@@ -813,7 +813,13 @@ step_mutants() {
 }
 
 step_bench() {
-    if cargo bench --workspace --no-run >"$TMP/bench.out" 2>&1; then
+    # No bench target: nothing to build, said so. With one, every target is built, so a
+    # dev-dependency only the integration tests use is not taken for an unused one.
+    if ! jq -e '[.packages[].targets[].kind[] | select(. == "bench")] | length > 0' "$TMP/meta.json" >/dev/null 2>&1; then
+        ok "bench none(no benchmarks)"
+        return
+    fi
+    if cargo bench --workspace --no-run --all-targets >"$TMP/bench.out" 2>&1; then
         ok "bench ok"
     else
         section "bench build"
