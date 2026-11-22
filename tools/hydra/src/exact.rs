@@ -352,8 +352,23 @@ fn build_with(
     store(&dir.join(EXACT_FILE), &exact)?;
     // The raw SCIP is only an intermediate; what is kept is the compact form.
     drop(std::fs::remove_file(scip));
+    // Every symbol must read by the grammar: one that does not answers no question about it,
+    // so the build names them rather than letting them fall silent.
+    let unread: Vec<&str> = exact
+        .symbols
+        .iter()
+        .map(String::as_str)
+        .filter(|text| !text.is_empty() && crate::symbol::parse(text).is_none())
+        .collect();
+    let unread_note = match unread.as_slice() {
+        [] => String::new(),
+        [first, ..] => format!(
+            " · {} symbols hydra cannot read, so no answer uses them (first: {first})",
+            unread.len()
+        ),
+    };
     Ok(format!(
-        "exact {} files, {} symbols, {occurrences} occurrences, resolved by rust-analyzer {}",
+        "exact {} files, {} symbols, {occurrences} occurrences, resolved by rust-analyzer {}{unread_note}",
         exact.files.len(),
         exact.symbols.len(),
         elapsed(started)
@@ -623,15 +638,6 @@ fn trait_method(symbol: &str) -> Option<(String, String)> {
         .map(|(owner, method)| (owner.to_owned(), method.to_owned()))
 }
 
-/// An impl's method symbol as `(trait, method)` when the impl is of a trait:
-/// `` … impl#[MemoryStore][`SessionStore<T>`]load(). `` is `("SessionStore", "load")`.
-fn impl_method(symbol: &str) -> Option<(String, String)> {
-    let symbol = crate::symbol::parse(symbol)?;
-    symbol
-        .impl_method()
-        .map(|(owner, method)| (owner.to_owned(), method.to_owned()))
-}
-
 /// An impl's method named from its symbol alone, for one written by a macro:
 /// `MockStore::load (in session_store/tests, written by a macro: rust-analyzer gives no place)`.
 pub(crate) fn impl_label(symbol: &str) -> String {
@@ -670,9 +676,17 @@ impl Exact {
         let mut implementing: Vec<(u32, (String, String))> = Vec::new();
         for (at, text) in self.symbols.iter().enumerate() {
             let Ok(id) = u32::try_from(at) else { continue };
-            if let Some(key) = trait_method(text) {
+            // Only a method (`….name().`) can be either; each is read once.
+            if !text.ends_with(").") {
+                continue;
+            }
+            let Some(symbol) = crate::symbol::parse(text) else {
+                continue;
+            };
+            let owned = |(owner, method): (&str, &str)| (owner.to_owned(), method.to_owned());
+            if let Some(key) = symbol.trait_method().map(owned) {
                 candidates.entry(key).or_default().push(id);
-            } else if let Some(key) = impl_method(text) {
+            } else if let Some(key) = symbol.impl_method().map(owned) {
                 implementing.push((id, key));
             }
         }
@@ -781,6 +795,14 @@ mod tests {
 
     #[test]
     fn a_trait_method_and_its_impls_are_known_by_their_symbols() {
+        // What `relate` keys an impl's method by.
+        let impl_method = |text: &str| {
+            crate::symbol::parse(text).and_then(|symbol| {
+                symbol
+                    .impl_method()
+                    .map(|(owner, method)| (owner.to_owned(), method.to_owned()))
+            })
+        };
         assert_eq!(
             super::trait_method(
                 "rust-analyzer cargo core 0.15.0 session_store/SessionStore#load()."
@@ -788,20 +810,18 @@ mod tests {
             Some(("SessionStore".to_owned(), "load".to_owned()))
         );
         assert_eq!(
-            super::impl_method(
-                "rust-analyzer cargo m 0.15.0 impl#[MemoryStore][SessionStore]load()."
-            ),
+            impl_method("rust-analyzer cargo m 0.15.0 impl#[MemoryStore][SessionStore]load()."),
             Some(("SessionStore".to_owned(), "load".to_owned()))
         );
         assert_eq!(
-            super::impl_method(
+            impl_method(
                 "rust-analyzer cargo core 0.15.0 session_store/impl#[`CachingSessionStore<Cache, Store>`][`SessionStore<T>`]load()."
             ),
             Some(("SessionStore".to_owned(), "load".to_owned()))
         );
         // An inherent method is no trait's.
         assert_eq!(
-            super::impl_method("rust-analyzer cargo core 0.15.0 session/impl#[Session]load()."),
+            impl_method("rust-analyzer cargo core 0.15.0 session/impl#[Session]load()."),
             None
         );
         assert_eq!(
