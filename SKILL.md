@@ -64,29 +64,14 @@ every project is copied from, never a place to build or run the gate):
    their data: no lifetime parameter on a public type there.
 3. Take crates and feature flags from `docs/rust-kit/stack.md`, not from memory: several
    major versions are newer than most training data.
-4. Orient and read through hydra's code index, not by opening files. `scripts/hydra ctx <name |
-   Owner::name | path:line> <repo>` gives one item in a few hundred tokens: its exact span and the
-   read window, what it uses, who uses it, and the tests that reach it with the `cargo test` line
-   that runs them. `scripts/hydra exact <repo>` (once, seconds) makes those answers type-exact
-   through rust-analyzer; each answer says whether it is exact or by name. `graph`, `find`,
-   `refs`, `outline`, `impact` and `grep` answer the rest. After an edit, `scripts/hydra check`
-   places every compile and lint problem in its item, and `scripts/hydra mutants` lists changed
-   code that no test notices. For a change repeated at many places, see its shapes first
-   (`scripts/hydra check <repo> --path <dir> --lint <lint> --shapes`), then answer them with one
-   call of several rules, one per line, and say what you expect:
-   `scripts/hydra rewrite '<rules>' <repo> --expect 'places=N tests' --repeat --apply`. The
-   compiler checks every place; what it rejects comes back grouped by its diagnosis, each kind
-   with an `at:` you pass as `--at` to a follow-up rule, or `--accept <code>` to let the
-   compiler's own suggestion fix that kind. Run the tests an item or the change needs with
-   `hydra_test` (failures come back placed); add a new item with `hydra_edit insert=after`.
-5. Run the gate through hydra until it prints `GATE PASS`: `scripts/hydra gate <repo>` (and
-   `--fast` in the inner loop); it prints only what matters and answers at once for a tree that
-   already passed. In a large repository `scripts/hydra map <repo> --path <dir>` or `outline`
-   finds the part to read before a file is opened. `scripts/hydra audit` checks the design
-   rules in milliseconds.
-6. Report in ten lines or fewer: the gate summary line, the design locks added, every
+4. Run the gate until it prints `GATE PASS`: `./gate.sh fast` while iterating, then the full
+   `./gate.sh`. Every problem comes back as one line with its place and, for a lint, the rule
+   and its replacement (`clippy.toml` names the replacement of every banned API, `deny.toml`
+   the reason for every banned crate). The first run compiles every dependency: give it the
+   time.
+5. Report in ten lines or fewer: the gate summary line, the design locks added, every
    `#[expect]` with its reason, every `SKIPPED` step.
-7. Work that goes to review goes as merge requests of about 1,500 to 2,000 changed lines
+6. Work that goes to review goes as merge requests of about 1,500 to 2,000 changed lines
    each, every one passing the gate on its own branch. Plan that split in step 2, not
    afterwards; a change that cannot be split may be larger if its description says why
    (`AGENTS.md`, "Merge requests").

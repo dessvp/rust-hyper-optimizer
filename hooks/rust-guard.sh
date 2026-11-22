@@ -32,8 +32,8 @@ command -v jq >/dev/null 2>&1 || {
 }
 [ "${RUST_GUARD:-on}" = "off" ] && exit 0
 
-CWD="" SESSION="none" TOOL="" FILE="" CMD="" ACTIVE="false" PROMPT="" LIMIT=""
-eval "$(jq -r '@sh "CWD=\(.cwd // "") SESSION=\((.session_id // "none") | gsub("[^A-Za-z0-9._-]"; "_")) TOOL=\(.tool_name // "") FILE=\(.tool_input.file_path // .tool_input.notebook_path // "") CMD=\((.tool_input.command // "")[0:4000]) ACTIVE=\(.stop_hook_active // false) PROMPT=\((.prompt // "")[0:2000]) LIMIT=\(.tool_input.limit // "") HREPO=\(.tool_input.repo // "") APPLIED=\(.tool_input.apply // false)"' 2>/dev/null)"
+CWD="" SESSION="none" TOOL="" FILE="" CMD="" ACTIVE="false" PROMPT=""
+eval "$(jq -r '@sh "CWD=\(.cwd // "") SESSION=\((.session_id // "none") | gsub("[^A-Za-z0-9._-]"; "_")) TOOL=\(.tool_name // "") FILE=\(.tool_input.file_path // .tool_input.notebook_path // "") CMD=\((.tool_input.command // "")[0:4000]) ACTIVE=\(.stop_hook_active // false) PROMPT=\((.prompt // "")[0:2000])"' 2>/dev/null)"
 [ -n "$CWD" ] || CWD="${CLAUDE_PROJECT_DIR:-$PWD}"
 case "$CWD" in ?*/) CWD="${CWD%/}" ;; esac
 
@@ -115,14 +115,6 @@ is_gate() { # the gate.sh in directory $1 is this kit's
     done <"$1/gate.sh"
     return 1
 }
-hydra_target() { # R = the directory a hydra tool call works on: its `repo` argument, else the session's
-    case "$HREPO" in
-        '') R="$CWD" ;;
-        /*) R="$HREPO" ;;
-        *) R="$CWD/$HREPO" ;;
-    esac
-    [ -d "$R" ] && R="$(cd "$R" && pwd)"
-}
 gate_root() { # R = nearest ancestor of $1 that is under this kit's gate
     local d="$1"
     while up_find "$d" gate.sh; do
@@ -154,18 +146,9 @@ in_kit() {
         *) return 1 ;;
     esac
     case "$rest" in
-        template | template/* | references | references/* | scripts | scripts/* | hooks | hooks/* | evals | evals/* | tools | tools/* | bricks | bricks/*) return 0 ;;
+        template | template/* | references | references/* | scripts | scripts/* | hooks | hooks/* | evals | evals/* | bricks | bricks/*) return 0 ;;
         */*) return 1 ;;
         *.md | VERSION) return 0 ;;
-    esac
-    return 1
-}
-# hydra's own state directory: the copies hydra makes of a repository and breaks on purpose
-# (the oracle's `oracle-tree`), never code a session writes, so never a gate's to judge.
-in_hydra_state() {
-    local base="${HYDRA_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/hydra}"
-    case "$1" in
-        "$base" | "$base"/*) return 0 ;;
     esac
     return 1
 }
@@ -286,12 +269,7 @@ do_session() {
         fi
         status="$(cd "$root" && ./gate.sh verified 2>&1 | head -1)"
         [ -n "$updated" ] && status="$status · kit update: $updated"
-        context SessionStart "Rust gate: this repository ($root) is under the rust-hyper-optimizer gate. AGENTS.md there is the contract: read it before changing code. Done means GATE PASS from hydra_gate, and a Stop hook holds you to it. Policy files ($POLICY) and the gate's relock and baseline commands are the owner's: fix the code instead. The gate's setup installs tools: only when the user says so.
-The hydra MCP tools are the fast route in a large repository (the command line is the same engine: \"$KIT_SHOWN/scripts/hydra\" <command> <repo>):
-- find code: hydra_map (what exists, where), hydra_ctx target= (one item: span, read window, uses, users, tests), hydra_refs (every use)
-- change it: hydra_edit (one item by name), hydra_rewrite (one change at every place), hydra_rename
-- check it: hydra_check, hydra_test target= (runs the tests measured to reach it), hydra_features, hydra_bench, then hydra_gate (fast=true while iterating)
-- merge requests: about 1,500-2,000 changed lines each (hydra_count, hydra_split); larger only when the functionality cannot be split
+        context SessionStart "Rust gate: this repository ($root) is under the rust-hyper-optimizer gate. AGENTS.md there is the contract: read it before changing code, and write the code its rules and docs/rust-kit/ pages describe. Done means GATE PASS from ./gate.sh (./gate.sh fast while iterating), and a Stop hook holds you to it. Policy files ($POLICY) and the gate's relock and baseline commands are the owner's: fix the code instead. The gate's setup installs tools: only when the user says so. Merge requests: about 1,500-2,000 changed lines each; larger only when the functionality cannot be split.
 Current state: $status"
     fi
     scratch "$CWD" && exit 0
@@ -332,22 +310,6 @@ RE_CARGO_NEW='(^|[;&|[:space:]])cargo[[:space:]]+(new|init)([[:space:]]|$)'
 do_pre() {
     local path dir real root rel base first
     case "$TOOL" in
-        mcp__hydra__hydra_edit | mcp__hydra__hydra_rename | mcp__hydra__hydra_rewrite)
-            # hydra's own edits land in the session's repository, or the one its `repo`
-            # argument names. They are edits like any other: only under the gate, and the
-            # repository is remembered so that the Stop hook holds the turn to the gate. hydra
-            # itself refuses policy files and ungated repositories as well; this is the guard
-            # saying it first.
-            hydra_target || deny "hydra's repo argument names no directory: $HREPO"
-            local target="$R"
-            if [ -z "$HREPO" ]; then [ "$CWD_IN_KIT" -eq 1 ] && exit 0; fi
-            switched_off "$target" && exit 0
-            if gate_root "$target"; then
-                remember "$R"
-                exit 0
-            fi
-            deny "hydra edits only repositories under the gate. Adopt this one first: \"$KIT_SHOWN/scripts/adopt.sh\" <repo>, then read AGENTS.md there."
-            ;;
         Edit | Write | MultiEdit | NotebookEdit)
             [ -n "$FILE" ] || exit 0
             case "$FILE" in
@@ -425,7 +387,7 @@ do_pre() {
             fi
             # The pre-push hook is the backstop: it is neither skipped nor routed around.
             if [[ "$CMD" =~ $RE_PUSH_SKIP ]]; then
-                deny "git push --no-verify skips the pre-push hook, the check that nothing leaves this checkout without a passing gate. Run the full gate (hydra gate) and push normally; if the push must go out unverified, the user does it."
+                deny "git push --no-verify skips the pre-push hook, the check that nothing leaves this checkout without a passing gate. Run the full gate (./gate.sh) and push normally; if the push must go out unverified, the user does it."
             fi
             if [[ "$CMD" =~ $RE_HOOKS_PATH ]]; then
                 deny "core.hooksPath decides whether the pre-push backstop runs; it is the repository owner's setting. Leave it as it is."
@@ -457,7 +419,6 @@ $R"
         switched_off "$root" && continue
         physical "$root"
         in_kit "$R" && continue
-        in_hydra_state "$R" && continue
         out="$(cd "$root" && ./gate.sh verified 2>&1 | head -1)"
         case "$out" in
             verified*)
@@ -518,48 +479,17 @@ EOF
     case "$n" in '' | *[!0-9]*) n=0 ;; esac
     if [ "$n" -lt "$PUSHES" ]; then
         echo $((n + 1)) >"$STATE/$SESSION.pushes"
-        hold "Rust code in $pending changed in this session and has not passed the gate ($detail). You are not done. Run the full gate there now with \"$KIT_SHOWN/scripts/hydra\" gate <repo> (not --fast; it runs ./gate.sh and prints only what matters). A cold build can take ten minutes: give it the time, or run it in the background and wait for it; never start a second run. Fix what it lists and repeat until it prints GATE PASS, then report with the gate's summary line. Do not ask the user to run it for you. If it prints GATE BLOCKED, or you truly cannot continue without a decision from the user, say exactly what is needed and why, and stop."
+        hold "Rust code in $pending changed in this session and has not passed the gate ($detail). You are not done. Run the full gate there now: cd into it and run ./gate.sh (not ./gate.sh fast). A cold build can take ten minutes: give it the time, or run it in the background and wait for it; never start a second run. Fix what it lists and repeat until it prints GATE PASS, then report with the gate's summary line. Do not ask the user to run it for you. If it prints GATE BLOCKED, or you truly cannot continue without a decision from the user, say exactly what is needed and why, and stop."
     fi
     rm -f "$STATE/$SESSION.pushes"
     tell_user "⚠ Rust gate NOT passed in $pending ($detail). Claude stopped with unverified changes — do not treat this work as done."
-}
-
-# After an edit: the compile and lint problems it left, placed in their items, handed back
-# without being asked for (SWE-agent's lint-on-edit, measured as fewer failed edits). Silent
-# when there are none, outside a gated repository, or without the kit's hydra.
-do_post() {
-    local root="" out
-    [ -n "$KIT" ] || exit 0
-    case "$TOOL" in
-        mcp__hydra__hydra_edit | mcp__hydra__hydra_rename | mcp__hydra__hydra_rewrite)
-            # A plan wrote nothing: there is nothing new to check.
-            case "$TOOL" in
-                mcp__hydra__hydra_rename | mcp__hydra__hydra_rewrite) [ "$APPLIED" = "true" ] || exit 0 ;;
-            esac
-            hydra_target && gate_root "$R" && root="$R"
-            ;;
-        Edit | Write | MultiEdit)
-            case "$FILE" in *.rs) ;; *) exit 0 ;; esac
-            existing_dir "${FILE%/*}"
-            gate_root "$R" && root="$R"
-            ;;
-        *) exit 0 ;;
-    esac
-    [ -n "$root" ] || exit 0
-    switched_off "$root" && exit 0
-    out="$("$KIT/scripts/hydra" check "$root" --new --budget 15 2>/dev/null)" && exit 0
-    [ -n "$out" ] || exit 0
-    # A context field holds at most 10,000 characters; the answer is kept far below that.
-    # Whole lines only: a problem cut in the middle reads as a different one.
-    context PostToolUse "hydra check after this edit (fix these before going on):
-$(printf '%s\n' "$out" | awk '{ n += length($0) + 1; if (n > 2000) { print "… (more: hydra check)"; exit } print }')"
 }
 
 case "$EVENT" in
     session) do_session ;;
     prompt) do_prompt ;;
     pre) do_pre ;;
-    post) do_post ;;
+    post) exit 0 ;; # an installation from before the lean kit may still call it
     stop) do_stop ;;
     *) echo "usage: rust-guard.sh session|prompt|pre|post|stop  (reads the hook JSON on stdin)" >&2 ;;
 esac

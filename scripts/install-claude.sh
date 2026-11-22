@@ -7,11 +7,10 @@
 #
 # It changes these things under ~/.claude (or $CLAUDE_CONFIG_DIR):
 #   skills/rust-hyper-optimizer   a link to this folder, so Claude finds the skill
-#   settings.json                 five hooks that run hooks/rust-guard.sh (a backup of the
+#   settings.json                 four hooks that run hooks/rust-guard.sh (a backup of the
 #                                 file as it was is kept until you uninstall)
 #   CLAUDE.md                     one short marked block: the standing rule for Rust work
-# and, through `claude mcp add --scope user`, registers hydra as an MCP server named `hydra`
-# (skipped when the claude command is not on PATH or CLAUDE_CONFIG_DIR points elsewhere).
+# and takes away the `hydra` MCP server an older version of the kit registered.
 #
 # Existing settings, hooks and CLAUDE.md content are preserved. Running it twice changes
 # nothing the second time.
@@ -55,8 +54,7 @@ without_guard as $kept
 | .hooks = ($kept
     | .SessionStart = ((.SessionStart // []) + [{hooks: [entry("session"; 15)]}])
     | .UserPromptSubmit = ((.UserPromptSubmit // []) + [{hooks: [entry("prompt"; 15)]}])
-    | .PreToolUse = ((.PreToolUse // []) + [{matcher: "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__hydra__hydra_edit|mcp__hydra__hydra_rename|mcp__hydra__hydra_rewrite", hooks: [entry("pre"; 15)]}])
-    | .PostToolUse = ((.PostToolUse // []) + [{matcher: "Edit|Write|MultiEdit|mcp__hydra__hydra_edit|mcp__hydra__hydra_rename|mcp__hydra__hydra_rewrite", hooks: [entry("post"; 120)]}])
+    | .PreToolUse = ((.PreToolUse // []) + [{matcher: "Edit|Write|MultiEdit|NotebookEdit|Bash", hooks: [entry("pre"; 15)]}])
     | .Stop = ((.Stop // []) + [{hooks: [entry("stop"; 60)]}]))'
 
 JQ_UNINSTALL="$JQ_WITHOUT_GUARD"'
@@ -110,8 +108,7 @@ All Rust work goes through the \`rust-hyper-optimizer\` skill, and hooks enforce
 
 - New project: scaffold with \`$SHOWN/scripts/new-project.sh\`. Never hand-write a workspace or use \`cargo new\`.
 - Existing repository without \`gate.sh\`: run \`$SHOWN/scripts/adopt.sh <repo>\` before changing code.
-- Repository with \`gate.sh\`: its \`AGENTS.md\` is the contract. Work is done only when \`./gate.sh\` prints \`GATE PASS\`; report that line.
-- hydra (MCP tools \`hydra_*\`, or \`$SHOWN/scripts/hydra\`) is the fast route in large repositories: \`map\`/\`outline\`/\`ctx\` to find code without reading files whole, \`edit\` to replace an item by name, \`rewrite\` for one change at every place, \`check\` after edits, \`test\` for the tests a change reaches (measured by \`hydra reach\`; answers say when they are not measured), \`gate\` for the gate, \`count\`/\`split\` for merge-request size.
+- Repository with \`gate.sh\`: its \`AGENTS.md\` is the contract. Write the code its rules and \`docs/rust-kit/\` pages describe, with the crates they name. Work is done only when \`./gate.sh\` prints \`GATE PASS\` (\`./gate.sh fast\` while iterating); report that line.
 - Merge requests: about 1,500–2,000 changed lines each; work larger than that is split into parts of that size, each passing the gate on its own (AGENTS.md, Merge requests). Larger only when the functionality cannot be split, and the description says why.
 - The gate's policy files and \`./gate.sh relock\` / \`baseline\` are mine. When a rule or a hook blocks you, fix the code or ask me. Never work around it.
 $END
@@ -127,26 +124,14 @@ remove_block() {
     if [ -s "$MEMORY.rust-guard-tmp" ]; then mv "$MEMORY.rust-guard-tmp" "$MEMORY"; else rm -f "$MEMORY.rust-guard-tmp" "$MEMORY"; fi
 }
 
-# hydra as an MCP server for every project: Claude Code starts it per session, it keeps the
-# index in memory, and its tools answer in about a millisecond.
-register_mcp() {
+# An installation from before the lean kit registered an MCP server named `hydra`: install
+# and uninstall both take it away, so no session starts a tool the kit no longer has.
+remove_old_mcp() {
     [ -z "${CLAUDE_CONFIG_DIR:-}" ] || return 0 # a sandboxed config (the tests): leave the real one alone
-    if ! command -v claude >/dev/null 2>&1; then
-        echo "note     mcp         the claude command is not on PATH; to register hydra yourself:"
-        echo "                     claude mcp add --scope user hydra -- \"$KIT/scripts/hydra\" mcp"
-        return 0
+    command -v claude >/dev/null 2>&1 || return 0
+    if claude mcp get hydra >/dev/null 2>&1; then
+        claude mcp remove --scope user hydra >/dev/null 2>&1 && echo "ok       mcp         the old hydra server is no longer registered"
     fi
-    claude mcp remove --scope user hydra >/dev/null 2>&1 || true
-    if claude mcp add --scope user hydra -- "$KIT/scripts/hydra" mcp >/dev/null 2>&1; then
-        echo "ok       mcp         hydra registered for every project (claude mcp list)"
-    else
-        echo "note     mcp         claude mcp add failed; run it yourself: claude mcp add --scope user hydra -- \"$KIT/scripts/hydra\" mcp"
-    fi
-}
-
-unregister_mcp() {
-    [ -z "${CLAUDE_CONFIG_DIR:-}" ] || return 0
-    command -v claude >/dev/null 2>&1 && claude mcp remove --scope user hydra >/dev/null 2>&1
     return 0
 }
 
@@ -169,8 +154,8 @@ status() {
         missing) echo "MISSING  skill link $LINK"; ok=1 ;;
     esac
     n="$(guard_entries)"
-    if [ "$n" -eq 5 ]; then echo "ok       hooks       SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop in $SETTINGS"
-    else echo "MISSING  hooks       $n of 5 guard hooks in $SETTINGS (run the installer again)"; ok=1; fi
+    if [ "$n" -eq 4 ]; then echo "ok       hooks       SessionStart, UserPromptSubmit, PreToolUse, Stop in $SETTINGS"
+    else echo "MISSING  hooks       $n of 4 guard hooks in $SETTINGS (run the installer again)"; ok=1; fi
     if grep -qxF "$BEGIN" "$MEMORY" 2>/dev/null; then echo "ok       standing rule in $MEMORY"
     else echo "MISSING  standing rule in $MEMORY"; ok=1; fi
     if jq -e '.disableAllHooks == true' "$SETTINGS" >/dev/null 2>&1; then
@@ -199,7 +184,7 @@ case "$MODE" in
         chmod +x "$KIT/hooks/rust-guard.sh"
         rewrite_settings "$JQ_INSTALL" backup
         write_block
-        register_mcp
+        remove_old_mcp
         status
         cat <<'EOF'
 
@@ -215,7 +200,7 @@ EOF
     --uninstall | uninstall)
         [ -f "$SETTINGS" ] && rewrite_settings "$JQ_UNINSTALL"
         remove_block
-        unregister_mcp
+        remove_old_mcp
         [ "$(link_state)" = "ok" ] && rm -f "$LINK"
         # Nothing of the install stays behind: not the backup, not an empty skills folder.
         rm -f "$BACKUP"

@@ -1,7 +1,0 @@
-# Pinned on purpose: lint behaviour is part of the contract. Bump deliberately, then `./gate.sh relock`.
-[toolchain]
-channel = "1.100.0"
-profile = "minimal"
-# llvm-tools: `hydra reach` reads coverage profiles with them (and builds a project whose own
-# toolchain lacks them with this one); rustup installs a listed component on first use.
-components = ["clippy", "rustfmt", "llvm-tools"]

@@ -16,16 +16,14 @@ Tell Claude Code:
 These are the steps it runs, in order. Each is safe to run again.
 
 1. **Prerequisites.** You need `git`, `jq` (`brew install jq`, `apt-get install jq`) and
-   rustup (https://rustup.rs). The `claude` command must be on PATH to register hydra's MCP
-   server. Docker is optional; only the gate's Postgres step uses it.
+   rustup (https://rustup.rs). Docker is optional; only the gate's Postgres step uses it.
 2. **Clone** to a folder you keep. The install links to it, so do not delete or move it
    (after a move, run step 3 again):
    ```bash
    git clone https://github.com/dessvp/rust-hyper-optimizer.git ~/rust-hyper-optimizer
    ```
-3. **Register it with Claude Code**: the skill link, five hooks, one marked block in
-   `~/.claude/CLAUDE.md`, and hydra as a user-scope MCP server. Existing settings are kept,
-   with a backup:
+3. **Register it with Claude Code**: the skill link, four hooks, and one marked block in
+   `~/.claude/CLAUDE.md`. Existing settings are kept, with a backup:
    ```bash
    ~/rust-hyper-optimizer/scripts/install-claude.sh
    ```
@@ -35,37 +33,59 @@ These are the steps it runs, in order. Each is safe to run again.
    ```bash
    ~/rust-hyper-optimizer/template/gate.sh setup
    ```
-5. **Build hydra once.** It is built from source on first use, and again after any change
-   to its source. rustup installs hydra's pinned toolchain with clippy, rustfmt and
-   llvm-tools (`hydra reach` measures tests with llvm-tools). The build takes about two
-   minutes:
-   ```bash
-   ~/rust-hyper-optimizer/scripts/hydra --help
-   ```
-6. **Verify.** Every line must read `ok`, and the guard must answer the probe:
+5. **Verify.** Every line must read `ok`, and the guard must answer the probe:
    ```bash
    ~/rust-hyper-optimizer/scripts/install-claude.sh --status
    ```
-7. **Start a new Claude Code session.** Hooks and MCP servers load when a session starts.
+6. **Start a new Claude Code session.** Hooks load when a session starts.
 
-**Update:** run `git -C ~/rust-hyper-optimizer pull`, then step 3 again. hydra rebuilds
-itself, and every project brings its policy files up to the kit's at its next session.
+**Update:** run `git -C ~/rust-hyper-optimizer pull`, then step 3 again. Every project
+brings its policy files up to the kit's at its next session.
 
 **Uninstall:**
 
 1. Remove everything step 3 added (the skill link, the hooks with the settings restored,
-   the CLAUDE.md block, the MCP registration):
+   the CLAUDE.md block):
    ```bash
    ~/rust-hyper-optimizer/scripts/install-claude.sh --uninstall
    ```
 2. Optionally delete what the kit keeps outside `~/.claude`. Each is a cache that is
    rebuilt when needed:
    - `~/.cargo/gate-tools`: the verification tools;
-   - `~/.cache/rust-hyper-optimizer`: hydra's builds;
-   - `~/.local/state/hydra`: indexes and test measurements;
    - `~/rust-hyper-optimizer`: the clone.
+   - From an older version of the kit, if present: `~/.cache/rust-hyper-optimizer` and
+     `~/.local/state/hydra` (the removed hydra tool's builds and indexes).
 3. Projects keep their `gate.sh` and policy files and stay valid on their own: `./gate.sh`
    needs only cargo.
+
+## The lean kit: what enforces what
+
+A rule Claude only reads is a request. A rule the compiler, clippy or cargo-deny checks is
+enforced, because the work fails until it is followed. So the kit is rules plus the checks
+that hold Claude to them, and nothing else to install or maintain:
+
+| Rule | Enforced by |
+|---|---|
+| What Rust to write: no panics, no unchecked casts or arithmetic, typed errors, no `#[allow]` | the `[lints]` table in each project's `Cargo.toml`, run by `./gate.sh` |
+| "Use X, not Y" for APIs: joined tasks, bounded queues, no blocking on the runtime, HTTP clients with timeouts, compile-checked SQL, the right locks | `clippy.toml` `disallowed-methods`, `disallowed-types` and `await-holding-invalid-types`, each naming its replacement |
+| Which crates: rustls only, no superseded error or CLI crates, licences, advisories | `deny.toml`, crates and versions taken from `docs/rust-kit/stack.md` |
+| Architecture: what goes in `domain`, `adapters` and `app`, the state machine written down | `./gate.sh arch` |
+| Format, tests, mutation testing of the domain, miri on audited `unsafe` | `./gate.sh` |
+| Done means checked | the Stop hook: a turn in a gated repository does not end until `./gate.sh` passes |
+| How a project starts | the PreToolUse hook: no `cargo new` or hand-written workspace; no Rust edits in a repository that has not been adopted |
+| What is the owner's | the PreToolUse hook: the policy files, `relock` and `baseline`, the kit's own files, the pre-push backstop |
+| The idioms and the reasons behind them | `SKILL.md`, `AGENTS.md` and the `references/` pages, put in front of Claude at session start |
+| Merge requests of about 1,500–2,000 changed lines | `AGENTS.md` and the standing rule (larger only when the functionality cannot be split) |
+
+How Claude reads, searches or counts is never refused.
+
+**Why hydra is gone (2026-11-22).** hydra was a code-intelligence tool for Claude: an index,
+a measured map of which tests reach each function, and an MCP server. Its last version was
+correct where it counted. Across 9 trial repositories and sqlparser-rs (145,569 lines), an
+oracle broke sampled functions and checked that hydra's test commands caught every failing
+test, and found 0 misses. But each new project surfaced cases that needed fixing, and that
+upkeep did not pay for itself on large projects. It stays in the git history (the
+`hydra-engine` branch).
 
 ## Use it
 
@@ -736,315 +756,9 @@ still uses the hand-written pattern. Not done: converting the template's own ord
 events carry quantities), and a brick for the next-biggest saving, the HTTP slice for an
 entity.
 
-## Hydra: what the model sees
-
-`tools/hydra` is a Rust program that answers the model's questions about a repository from an
-index instead of from files, so a question costs a few hundred tokens and a few milliseconds
-instead of a file read. It belongs to you, not to any project: it is built from the kit on
-first use and after any change to its source, and writes nothing into a repository. Its
-index and records live under `~/.local/state/hydra`, its binary under
-`~/.cache/rust-hyper-optimizer`.
-
-**Two layers, and every answer says which one it came from.**
-
-- *The code index* (`syn`, parallel, incremental). Every item with its exact line span,
-  owner, test marking and a one-line signature; every name each item uses, with line and
-  column, including inside macro bodies (`proptest!` cases, `cfg_*!` wrappers); local
-  bindings are not uses. Only files whose size or time changed are parsed again, and when no
-  directory changed the tree is not walked at all. Matching is by name, with one refinement:
-  a method's use counts only where its type is named too.
-- *The exact layer* (`hydra exact`). rust-analyzer, the compiler's own front end, resolves
-  every reference through types, traits, imports and macros, and hydra keeps the result in a
-  compact form of its own. Exactness is per file: a file changed since then falls back to
-  the code index, and the answer says `by name`. On `similar`, the name-based answer for
-  `TextDiff::from_lines` claimed 25 callers and 18 tests; the exact one is 16 and 10.
-
-**The commands the model works with** (`scripts/hydra <command> [repo]`):
-
-| Command | Answers |
-|---|---|
-| `ctx <name / Owner::name / path:line>` | Everything before changing one item: its span and the exact read window (offset, limit), what it uses, who uses it, the tests that reach it and the `cargo test` line that runs them |
-| `brief [--base B]` | The change in progress: the items the diff touches, what outside it can break, and one `cargo test` line for every test that reaches it |
-| `test [--target ITEM]` | The tests that reach an item, or the change in progress, run exactly as `ctx` or `brief` names them: one line when they pass, else each failure placed in its test with the assertion's own words |
-| `check [--path P] [--lint L [--shapes]]` | Compile and lint problems, each placed in its item with the read window, the compiler's notes said once per group, and for compile errors the definitions they name. Default: the files you changed; with `--path`, a module of an adopted codebase, one lint at a time. `--shapes`: the lint's places grouped by the rewrite pattern of their code (`$a + ($b / $c % $d) as u8`, method names and `?` kept), most first, each with an example and its `at:` |
-| `rewrite '<rules>' [--at …] [--expect …] [--accept …] [--repeat] [--apply]` | Rules at every place they match (one per line; an indented line continues a replacement; the earlier rule wins where two match), `$name` holes on token trees, held to Rust's precedence. Applied, the compiler checks the whole workspace and the places it rejects are handed back, grouped by its diagnosis with an `at:` for a follow-up rule; `--expect` states what Claude expects and gets a one-line answer when it holds (see below) |
-| `rename <item> <new> [--apply]` | A type-exact rename everywhere, doc comments included (counted apart, by name); refused unless every file is as rust-analyzer saw it and every place reads the old name |
-| `mutants` | The gate's mutation step alone: changed code no test notices, each placed in its item |
-| `find`, `refs`, `outline`, `impact`, `graph` | Where an item is, where a name is used, what a file holds, what a change reaches, how the crates hang together |
-| `grep <pattern>` | ripgrep's own engine (SIMD literal search), every hit labelled with its item |
-| `edit <item> <file> [--insert after\|before\|end]` | Replace one item by name (`name`, `Owner::name`, `path.rs:name`, `path:line`) with new text, its doc comments and attributes included; or, with `--insert`, add new items after or before it, or at the end of a file. The whole file is parse-checked before anything is written. Only Rust sources of a gated repository |
-| `mcp` | The 13 commands that pay for their context as MCP tools over stdio (`hydra_map`, `hydra_ctx`, `hydra_refs`, `hydra_edit`, `hydra_rewrite`, `hydra_rename`, `hydra_check`, `hydra_test`, `hydra_features`, `hydra_bench`, `hydra_count`, `hydra_split`, `hydra_gate`), with the index kept in memory between calls; an argument a tool does not take is refused. The other commands stay on the command line |
-| `gate [--fast]`, `audit`, `map`, `count`, `split`, `fp` | The gate reported short and cached; the design rules; the public surface; merge-request size and split |
-
-**Measured** (Apple M1 Max, 10 cores, warm unless it says cold):
-
-- *tokio* (573 files, 9,920 items, 175,148 references): the index takes 85 ms cold and 8 ms
-  warm. Total calls: `find` 7.2 ms, `refs` 8.6 ms, `impact` 9.1 ms, `ctx` on `JoinSet::spawn`
-  (a name used everywhere) 14.4 ms, of which starting a process is 2.4 ms and the launcher
-  adds about 5 ms. Inside the process, the warm load is decode 2.6 ms, listing 0.3 ms, file
-  checks 1.5 ms; the "who uses what" table is a counting sort over the reference ids built in
-  about 0.9 ms, with no hashing.
-- *similar* (47 files, 21,600 lines): reading its sources whole is about 149,000 tokens; one
-  `ctx` is 117 to 418 tokens, one `brief` of a 31-item change 178 tokens with the exact layer
-  (587 by name). `hydra exact` takes 5 to 13 s. `hydra check --path <module> --lint <lint>`
-  served nine problems of one module in 284 tokens (1,071 before notes were grouped).
-- *A rename*: `capture_diff_slices` → `capture_slices` across `similar`: 70 places in 14 files
-  in 20 ms (10 of them in doc comments), no use of the old name left, and the crate then
-  compiled with all 211 tests passing, doc-tests included.
-- *The launcher*: checking whether hydra must be rebuilt used to hash its whole source on
-  every call (24 ms per call); it now compares file times with shell builtins (13 ms).
-
-**The split is exact.** The merge-request split is a dynamic program over the files in
-cutting order (fewest parts, then the most even, a cut inside a group costing as much as
-being 500 lines off), checked against brute force on 400 random inputs.
-
-**Inside Claude Code.** `scripts/install-claude.sh` registers hydra as a user-scope MCP server
-(`claude mcp add --scope user hydra -- <kit>/scripts/hydra mcp`). Claude Code starts it per
-session; it keeps the index, the exact layer and the crate list in memory, and before every
-answer checks them against the files (a stat per file and directory), so no answer is staler
-than a one-shot command's. On tokio, a round trip is about 1 ms for `find`, `refs`, `outline`
-and `ctx` (against 11 to 17 ms through the command line). The server speaks MCP's stdio
-JSON-RPC directly (`initialize`, `ping`, `tools/list`, `tools/call`; protocol 2024-11-05 to
-2026-07-28), with no async runtime, and answers in plain text. The guard treats `hydra_edit`,
-`hydra_rename` and `hydra_rewrite` as edits (only in a gated repository, and the Stop hook holds the turn to
-the gate), and a PostToolUse hook hands back `hydra check`'s placed problems after every edit,
-silent when there are none.
-
-**The index on disk is used in place.** It is memory-mapped, and everything sized by the
-references (the sorted name table, the 16-byte reference records, the precomputed postings)
-is read where it lies: a name lookup is a binary search over the mapped table, a "who uses
-this" a contiguous run found with two reads. On tokio the warm load went from 2.3 ms (read,
-copy, decode) to 1.3 ms. This is hydra's one `unsafe` code, quarantined in `src/mapped.rs` under
-an `#[expect(unsafe_code)]`: the index is only ever replaced by rename, never written in
-place, so a mapping never sees its file change; another program truncating the file could
-still end the process with SIGBUS, and Miri cannot check calls into the operating system.
-
-**A rewrite is a conversation in one vocabulary.** Claude says what it means and what it
-expects; hydra does the work at every place in parallel, lets the compiler judge it, and answers
-in the same words, spelling out only what Claude did not foresee.
-
-- *Claude to hydra:* a rule (`$a += 1 ==>> $a = $a.saturating_add(1)`) and an expectation
-  (`places=133 left=3 handed=0..20 tests`; each count `N`, `N..M`, `..M` or `N..`). What the plan
-  already knows (places, files, left) is checked before anything is written. What only the
-  outcome knows (handed back, tests) puts every file back when it misses.
-- *hydra and the compiler:* the files are written and `cargo check` runs over the whole
-  workspace, every target, with the project's own flags (hydra wraps rustc to cap lints
-  instead of replacing `RUSTFLAGS`), `--keep-going`, in a build directory of its own. Each error
-  is placed on the rewritten place whose span holds it, else its line, else every place in its
-  function (Rust infers types per function body, so naming a type at one line can break
-  another). Those places go back as they were, and the rest is checked again, until it
-  compiles. An error no place accounts for puts every file back. `tests` then runs the
-  workspace's tests the same way; when the project's `[lints.cargo]` stop `cargo test`, hydra
-  runs the test binaries itself and says the doc tests were left to the gate.
-- *hydra to Claude:* `as expected: places=133 files=19 left=3 handed=14 (119 kept), compiling,
-  tests pass`, then each kind of rejection once: the compiler's code and message, its help,
-  and `at: src/a.rs:477,597 src/b.rs:57`, which is the exact argument scoping the follow-up rule
-  to those places.
-- *The compiler's own fix, on Claude's yes:* `--accept E0689` (codes from a hand-back, or `all`)
-  lets hydra write the compiler's machine-applicable or maybe-incorrect suggestion for those
-  kinds instead of handing the place back. A place that still fails after its fix goes back
-  without it, and says what was tried and what the compiler said then. That is often the real
-  type (`tried : i32, then: the type [bool] cannot be indexed by i32`), so the follow-up rule
-  is one Claude can write at once. `fixed=N` joins the expectations.
-- *Many rules, one compile loop:* every rule of a call is planned in one parallel pass and
-  checked in one loop. `--repeat` plans again on the rewritten files while the rules find new
-  places (`i + 3 + j` takes two passes), each pass compiled and tested on its own.
-- *The shapes first:* `hydra check --lint <lint> --shapes` turns a lint's places into the
-  patterns Claude writes rules for, so Claude reads a dozen shapes, not every place.
-- *Interrupted:* the originals are journaled (in hydra's state directory, written whole or not
-  at all) before the first write; a killed run is refused until `hydra rewrite --restore` (or
-  `restore=true`) puts them back.
-- *Tests that already failed:* when a test fails with the rewrite, the same tests run on the
-  originals, and only those that newly fail count; the others are named as not its doing.
-
-On `similar`, overflow-safe counters took five calls: one rule for every `+= 1` (133 places,
-119 kept, 14 handed back in two kinds), one follow-up naming `usize` for those (10 kept, 4
-handed back with the real types), two typed rules for the last four, and one rule for every
-`-= 1` (16 places). 149 places, all compiling, the tests passing, about 5 s each. Before the
-compiler check, the same first rule left 16 compile errors to fix by hand. With `--accept
-E0689`, the `+= 1` part took three calls: the first kept 122 (4 by the compiler's own fix),
-and each place it handed back named the type the compiler wanted, answered by two typed rules.
-
-On two more projects, adopted fresh (2026-11-22), unchecked arithmetic was answered from its
-shapes:
-
-- `rust-lang/glob` (2 files, 40 places in 9 shapes): one `check --shapes` (0.45 s), then one
-  call of five rules with `--repeat`: 40 places, then 5 nested ones, all kept, compiling, the
-  tests passing, 4.8 s, three lines of answer; none left. A first expectation of 38 was refused
-  in 47 ms with nothing written: the rules matched 40.
-- `tailhook/humantime` (6 files, 88 places in 26 shapes): one call of seven rules kept 48, with
-  one fixed by the compiler's suggestion and one handed back; the 38 left are compound date
-  formulas, operator impls and already-checked `.mul(…)?` calls clippy reports anyway, which
-  are Claude's to judge.
-
-The trials found engine faults, each fixed with a test:
-
-- A placeholder took `1..` in `v[i + 1..]` as `1` with field accesses (the compiler rejected the
-  result and hydra handed it back).
-- The boundary check left `idx == b.len() - 1` alone, though `==` binds more loosely than `-`.
-  It now follows Rust's binding powers on both sides of the match.
-- Of the replacement too: one that binds more loosely than its place allows is parenthesised
-  (`y * 2 ==>> y + y` in `x - y * 2` gives `x - (y + y)`), and nothing matches right after
-  `as`, where a type stands.
-- proc-macro2 joins `?;`, which read as one unknown operator and refused the statement after a
-  `?`; operators are now the longest known one in a joined run, and an operand never starts
-  with punctuation.
-- With `--accept`, a second error from the same compile was reported as a failed try, and a
-  fix that broke another place of its function cost that place. Errors from a function changed
-  in a round now wait for the next one, and a function's fixes are suspected before its
-  places: on `similar`, `--accept E0689` keeps 123 places, against 119 without it.
-
-The full gate after the rewrite, with cargo-mutants 27.1.0 installed and both crates marked
-`[package.metadata.kit] mutants = true` (an adopted crate is role `other`, which the step
-otherwise leaves alone; it now says `mutants none(no domain crate)` instead of passing
-silently):
-
-- `glob`: `GATE PASS (ratchet: 41 lint problems left) · … · test ok(18) · deny ok · bench ok ·
-  mutants ok(29 caught, diff) · fmt ok`. Two fixes by hand on the way: a crate doc line its
-  integration test needed (it turns warnings into errors), and splitting `Pattern::new`, which
-  the gate's formatting of the longer rewritten lines took to 108 lines.
-- `humantime`: tests pass (38), `mutants ok(147 caught, diff)`, ratchet 146 of 224. The gate
-  fails only `cargo deny`: its dev-dependency `chrono` is flagged unmaintained
-  (RUSTSEC-2026-0543), which is the project's and the policy owner's to decide.
-
-So every mutant of the rewritten lines in both crates is caught by a test: the change from a
-panic to a clamp is checked, not only compiled.
-
-**Any repository, from any session.** Every MCP tool takes an optional `repo` (absolute, or
-relative to the session's folder); the guard checks that repository, not the session's, for
-the edit tools. The first independent trial found the gap: the server served only the folder
-the session started in.
-
-**After an edit, only what it added.** The PostToolUse hook runs `hydra check --new`: lint
-problems are compared with the last check by file, enclosing item and words (not line, so an
-edit above them does not make them new), and only new ones are listed, with a count of the
-rest. Compile errors are always listed. A one-line doc edit in `glob` had handed back 40 old
-problems (about 330 tokens); it now hands back none.
-
-**What the independent trials found** (2026-11-22). Fresh sessions used hydra over MCP, or
-the command line where their MCP server was not connected: `andreasots/base32` took
-`indexing_slicing` from 20 to 0 and `as_conversions` from 16 to 0 in 34 calls with no escape,
-ending in `GATE PASS (ratchet: 55 lint problems left)`, and recorded 12 wishes. What they
-reported, and what changed:
-
-- `shapes` without a path answered "no … problem in scope" for 79 and 20 places: it looked at
-  changed files only. Shapes now cover the whole code unless a path or item narrows them, and
-  an empty answer says where it looked.
-- An indexing shape read `$a` for `alphabet[value]`; indexing now stays in the shape
-  (`$a[$b]`, `$a.table()[$b + $c]`).
-- Before the exact layer, `ctx` found no caller of a method called as `self.method()` and no
-  test of a method called on a constant. A type's own methods now count as naming it, and a
-  method name that only one item in the workspace defines, and that is not a common one
-  (`len`, `push`, `new`, …), counts without its type: on `base32`, `ctx encode_chunk` went from
-  no caller and no test to its caller and the 12 tests the exact layer finds.
-- `usize::from(((x & 0xF8) >> 3))`: a parenthesised operand placed alone in a call keeps one
-  pair.
-- `noted: asked 0 times`: a long wish is stored cut short and is now compared the same way.
-- The MCP server did not connect within the client's 30 s while the launcher rebuilt hydra
-  after a change. With a build already there, `mcp` now starts from it at once and rebuilds
-  in the background for the next session.
-- The check header listed 8 lints totalling less than the count, and the gate's per-lint list
-  15: both now end with what they leave out. A parallel gate step with nothing to check shows
-  `none` in the times line instead of `0s`.
-- Every MCP tool takes `repo`, with the guard checking that repository (above).
-
-The strsim trial (`rapidfuzz/strsim-rs`: `arithmetic_side_effects` 79 to 0, ending in
-`GATE PASS (ratchet: 91 lint problems left) · … · test ok(96)`) found three more:
-
-- `$a + $b` matched the trait bound `Elem: Eq + Hash + Clone`, and the plan was refused. Rules
-  now never apply inside a type, a generic list, a bound or a `where` clause (syn finds them);
-  an array length, which is an expression, is still rewritten.
-- A bench broken before the work (`#![feature(test)]` on stable) refused every rewrite. When
-  an error no rewritten place explains shows, hydra compiles the originals once: errors that
-  were there before are named and left out, and the answer says `no new compile errors`
-  instead of `compiling`.
-- With `--lint`, the header counted every lint and the summary only the one asked for, which
-  read as a contradiction; both now say what they count.
-
-Found while checking those fixes: a match could start at a call's argument list (`.entry((a,
-b))`), and two errors about one binding wrote the same `: i32` twice (`mon: i32: i32`), which
-no longer happens. And the launcher dated a build by its copy, so a source edited during a
-build ran stale; a build now takes the time its sources were read.
-
-One call of one rule set, from each project's adoption commit, `--accept E0689 --repeat
---expect tests`: `glob` 40 to 0 (5 s), `humantime` 88 to 36 (9 s; the 67 handed back are
-mostly `SystemTime` and `Duration` arithmetic, where `saturating_*` is unstable or missing),
-`strsim` 79 to 10 (26 s, its old bench error named, not blocking). Every pass compiled and
-passed the tests.
-
-Answered since: `hydra_edit` inserts new items (`insert=after|before` next to an item,
-`insert=end` at the end of a file), parse-checked like a replacement; `hydra_test` runs exactly
-the tests `ctx` or `brief` names and answers with each failure placed in its test, in the
-assertion's own words (one line when all pass); and `AGENTS.md` says what to do with an index
-the code already proves in range, and with a cast inside a `const fn`. `check --new` keeps
-its last full answer while the code does not compile, so the check after the fix does not call
-every old problem new. Still open: `repeat` with `at`.
-
-**Round two** (2026-11-22): fresh sessions on `Peternator7/strum` (a four-crate workspace,
-arithmetic 5 to 0 and indexing 6 to 0, ending in `GATE PASS (ratchet: 163 lint problems left)
-· … · test ok(167)`) and `chyh1990/yaml-rust` (`unwrap_used` 21 to 0 and `expect_used` 1 to 0
-with 16 new error-path tests, ending in `GATE PASS (ratchet: 530 lint problems left) · … ·
-test ok(162)`), 25 wishes between them. What changed:
-
-- The worst: both sessions were served the previous build while the new one was built, and
-  `hydra_edit insert=after` from that build replaced the item instead. Every tool now refuses
-  an argument it does not take (`nothing done: hydra_edit takes no …`), a test keeps every
-  argument a tool reads in its schema (`hydra_check` had never declared `target`, `all` or
-  `base`), and a build served while a newer one is built says so in every answer.
-- A rewrite's `tests pass` now says how many and how they were built (`167 tests passed, built
-  with lints capped (the gate builds them with its lints)`): on strum the gate's own test
-  build failed on a lint hydra had capped.
-- `lint=panic` matches `clippy::panic` only, not `panic_in_result_fn`; with a lint asked for,
-  the every-lint header is gone.
-- The engine: a `pub` after an attribute or doc comment starts an item (it was "inside a
-  larger expression"); nothing matches inside `quote!` templates; `x.unwrap().len()` becomes
-  `x?.len()`; "left for you" counts a line once.
-- `hydra_edit delete=true` removes an item with its docs and attributes; compiler suggestions
-  that would bring back what the kit forbids (`unwrap()`, `let _ =`, a cast) are neither
-  shown nor accepted.
-- The after-edit hook takes its first baseline from the items the change touches, stays
-  quiet after a plan-only rewrite or rename, and cuts on whole lines.
-- `hydra_test` on a test function runs that test. By name, a method no type defines as an
-  inherent method is reached through its trait: on yaml-rust, `YamlLoader::on_event` went from
-  no user and no test to 7 users and 29 tests.
-- Shapes keep item keywords (`pub struct $a`) and show a whole-item span by its head.
-- The gate's test step shows the errors that stopped a test build before any warning.
-
-Still open: tests that reach proc-macro code through a `#[derive]` in another crate, `repeat`
-with `at`, and by-name callers in a child module file (iso8601) not reproduced yet. Every
-finding of every round, with its status, is in `tools/hydra/FINDINGS.md`.
-
-Round four (a new library from the scaffold, a trait with 25 impls, macro-heavy num-integer)
-taught hydra to read `macro_rules!` bodies: each arm that reads as items is indexed with the
-macro's places (`method $T::div_floor`, `mod $test_mod`, its tests), exact answers take the
-uses rust-analyzer cannot see there by name and say so, and a macro defined in a function is
-that function's alone. Rules that start with a keyword (`pub fn $a() $b`, `for $x in $r $b`)
-bind statements and items; `$$T` is a macro's own placeholder. Its replay against the recorded
-answers caught three regressions before they shipped (179 tests → 3, a rename 25 places → 23,
-statement rules across match arms), now part of `replay.sh`.
-
-**What Claude could not get is recorded.** `hydra wish` (command line) takes what Claude wanted and what it
-did instead; the server also notes every call it refused or answered with nothing (`0 items`,
-`no item matches`). Both go to one local log in hydra's state directory, and `hydra wishes`
-ranks them by how often they come up, each with its latest case: the list of tools to build
-next.
-
-**Compiler output, collapsed.** Problems in one item that say the same thing are one line: the
-message once, then every place (`144:9,48` for two columns of one line). On one `similar`
-module, 65 problems went from 8,652 to 3,104 characters.
-
-**Not built**, and why: a daemon of its own (the MCP server is that, with Claude Code owning its
-lifetime). rust-analyzer's own structural search and replace (`ssr`) was tried: it panics inside
-rust-analyzer on `similar` and finds no files in a fresh scaffold, so `hydra rename` uses the
-exact index instead.
-
-**Tests.** 137 unit tests, held to the same lints as the template, `unsafe` included: denied
-everywhere but the one module, which carries an `#[expect]` with its reason.
-
 ## Design rules the gate refuses to skip
 
-Two rules are checked by the gate itself, so a project cannot pass without them, and by
-`hydra audit`, so the model hears about them in milliseconds instead of after a full run
+Two rules are checked by the gate itself, so a project cannot pass without them
 (`./gate.sh arch` runs just these and the policy check, in 0.15 s, with no build).
 
 - **The machine is chosen and written down.** A domain crate that has a state machine
@@ -1061,10 +775,10 @@ Two rules are checked by the gate itself, so a project cannot pass without them,
 Both rules follow a crate's **role**, not its name: `[package.metadata.kit] role = "domain"`
 (or `adapters`, `app`, `other`) in its `Cargo.toml`, and a crate named `domain`, `adapters` or
 `app` without one has that role. A library's pure core called `matching-core` is held to the
-domain rules as soon as it says so; the gate and `hydra audit` read the role the same way.
+domain rules as soon as it says so.
 
-`scripts/test-rules.sh` runs both implementations on the same scaffold, clean and broken in
-14 ways, and they must agree every time. The gate also refuses the same code on a full run.
+`scripts/test-rules.sh` runs the gate on a scaffold, clean and broken in 14 ways, and it must
+pass and fail exactly when it should. The gate also refuses the same code on a full run.
 A fifteenth check makes a publishable crate with no license and confirms the gate's
 supply-chain failure names the fix.
 
@@ -1090,18 +804,15 @@ project's first full gate takes about a minute. Measured on one machine (10 core
 | `template/faces/` | The front ends of the other kinds, each replacing `adapters` and `app` over the same core: `cli`, `worker`, `engine` (`lib` keeps the core only) |
 | `references/` | Ten short pages (stack, design locks, async, HTTP, SQL, wire, security, performance, verification, refactoring). Copied into each project as `docs/rust-kit/` |
 | `bricks/lifecycle` | The `lifecycle!` macro: a state table in, a total machine, its tests and its proof out. Vendored into every new project as `crates/lifecycle` |
-| `tools/hydra` | Source of hydra (code index, exact layer, queries, rename, check, gate front), run through `scripts/hydra` |
 | `scripts/new-project.sh` | Scaffold a project from the template, of one kind (`--kind service|lib|cli|worker|engine`) |
 | `scripts/adopt.sh` | Put an existing repository under the gate, with a ratchet |
 | `scripts/update-project.sh` | Bring an existing project's rules (`AGENTS.md`) and reference pages up to this kit. Never its code or the gate's policy; `--check` only reports |
 | `scripts/install-claude.sh` | Register the skill, the hooks and the standing rule in `~/.claude` (`--status`, `--uninstall`) |
-| `scripts/test-enforcement.sh` | 202 checks of the hooks, the installer and the gate's bookkeeping, run in a sandbox |
-| `tools/hydra/replay.sh` | Every answer an earlier hydra trial measured, asked again of a build (and of a baseline build beside it), one line of counts each: the regression check for hydra's own changes |
+| `scripts/test-enforcement.sh` | The checks of the hooks, the installer and the gate's bookkeeping, run in a sandbox |
 | `scripts/test-backstop.sh` | 12 checks of the pre-push hook against a real bare remote |
-| `scripts/test-rules.sh` | 15 checks that the gate's design rules and `hydra audit` agree on a scaffold, clean and broken |
-| `scripts/hydra` | The kit's local speed tool, built from `tools/hydra` on first use and after any change to its source, then run. Parallel and cached; it writes nothing into a repository |
-| `scripts/test-update.sh` | 55 checks of the updater, in a sandbox with a kit history of its own |
-| `scripts/selftest.sh` | Proves the kit itself: runs every test suite and hydra's tests, scaffolds the service with and without Postgres and every other kind, checks each is formatted as scaffolded, runs their gates, compiles and runs every code block in `references/` against every pin in the stack |
+| `scripts/test-rules.sh` | 18 checks that the gate's design rules hold on a scaffold, clean and broken |
+| `scripts/test-update.sh` | The checks of the updater, in a sandbox with a kit history of its own |
+| `scripts/selftest.sh` | Proves the kit itself: runs every test suite, scaffolds the service with and without Postgres and every other kind, checks each is formatted as scaffolded, runs their gates, compiles and runs every code block in `references/` against every pin in the stack |
 | `evals/` | Three test prompts with pass criteria (new service; harden a sloppy crate; build a feature as merge requests), in the layout `claude plugin eval` reads. Each run is a real, billed agent session |
 
 ## How it gets "write once"
@@ -1271,10 +982,9 @@ Run on macOS (Apple silicon) with Rust 1.100.0 on 2026-11-20, unless a line says
   CA are all refused. Removing client authentication from the server makes two of them fail.
 - **Typestate builder with `bon`** (2026-11-21): a worked example in `design-locks.md`; the
   self-test runs it and checks that leaving out a required field does not compile.
-- **Shell routes to hydra** (2026-11-21, narrowed 2026-11-22): the guard once refused a gate run
-  by hand, raw clippy, `git diff --stat`, `wc` and `find` over Rust. Those bans cost friction on
-  every task for little gain, and they are gone, as is the refusal to read a long file whole:
-  the guard now protects only what is not Claude's to change. The checks cover what now runs.
+- **Shell routes to hydra** (2026-11-21, removed 2026-11-22): the guard once refused a gate run
+  by hand, raw clippy, `git diff --stat`, `wc` and `find` over Rust, pointing at hydra. Those
+  bans, and hydra with them, are gone (see "The lean kit" below).
 - **Updating older projects** (2026-11-21): 55 checks of `update-project.sh` in a
   sandbox, on macOS under bash 3.2 and on Debian 12 under bash 5.2 with mawk. Rules found
   in the kit's git history or noted at install are replaced; edited rules are never
@@ -1304,7 +1014,7 @@ Run on macOS (Apple silicon) with Rust 1.100.0 on 2026-11-20, unless a line says
 - **A real codebase** (2026-11-21): `mitsuhiko/similar` (47 files, 21,600 lines) adopted in
   16 s with a ratchet of 1,720 problems (785 unchecked arithmetic, 321 index or slice panics,
   81 `as` casts). The exact layer, `ctx`, `brief`, `check --path` and `rename` were measured
-  on it (see "Hydra"). One module was then burned down with hydra alone: `src/algorithms/lcs.rs`
+  on it with hydra (since removed). One module was then burned down with hydra alone: `src/algorithms/lcs.rs`
   went from 65 problems to 0 in seven `hydra edit` calls (each parse-checked, 3 to 22 ms), with
   `check --path` read three times; the gate's first pass fixed 195 more mechanically, and the
   ratchet fell from 1,720 to 1,460. All 182 tests and 32 doc-tests pass. One test pinned the old
@@ -1340,9 +1050,6 @@ Not run:
 - The HTTP slice for a new entity is still written by hand (about 200 lines of handlers per
   entity in the payment trial, plus their tests). A generic transition endpoint on top of the
   lifecycle table, and wire names generated for states and events, are designed but not built.
-- `hydra` on Windows (not supported). An earlier version (40 tests) built and ran on Linux
-  (Debian 12, aarch64, in a container); the current one (75 tests, the exact layer, rename)
-  has only run on macOS, and x86-64 Linux was not tried.
 - The prompt examples under [Prompts](#prompts): none has been run as written. Only the
   payment-intent task has been through an agent end to end (the trial below), in
   different words. The `cli`, `lib`, `worker` and `engine` kinds pass the gate as scaffolded,

@@ -3,37 +3,45 @@
     "SessionStart": [
       {
         "hooks": [
-          { "type": "command", "command": "\"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/rust-guard.sh\" session", "timeout": 15 }
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/rust-guard.sh\" session",
+            "timeout": 15
+          }
         ]
       }
     ],
     "UserPromptSubmit": [
       {
         "hooks": [
-          { "type": "command", "command": "\"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/rust-guard.sh\" prompt", "timeout": 15 }
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/rust-guard.sh\" prompt",
+            "timeout": 15
+          }
         ]
       }
     ],
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__hydra__hydra_edit|mcp__hydra__hydra_rename|mcp__hydra__hydra_rewrite",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [
-          { "type": "command", "command": "\"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/rust-guard.sh\" pre", "timeout": 15 }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "Edit|Write|MultiEdit|mcp__hydra__hydra_edit|mcp__hydra__hydra_rename|mcp__hydra__hydra_rewrite",
-        "hooks": [
-          { "type": "command", "command": "\"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/rust-guard.sh\" post", "timeout": 120 }
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/rust-guard.sh\" pre",
+            "timeout": 15
+          }
         ]
       }
     ],
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "\"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/rust-guard.sh\" stop", "timeout": 60 }
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/rust-guard.sh\" stop",
+            "timeout": 60
+          }
         ]
       }
     ]

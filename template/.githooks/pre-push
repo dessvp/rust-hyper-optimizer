@@ -36,7 +36,7 @@ fi
 
 if ! verdict="$(./gate.sh verified)"; then
     echo "pre-push: $verdict"
-    echo "Run the full gate (./gate.sh, or hydra gate) until it prints GATE PASS, then push again."
+    echo "Run the full gate (./gate.sh) until it prints GATE PASS, then push again."
     exit 1
 fi
 echo "pre-push: $verdict"

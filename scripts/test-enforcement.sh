@@ -102,20 +102,7 @@ check "./gate.sh mutants runs too" "allow" "$(run pre "$(bash_call "./gate.sh mu
 check "the gate by its full path after a cd runs too" "allow" "$(run pre "$(bash_call "cd $G && \"$G/gate.sh\"" "$N")")"
 check "naming gate.sh in grep is not a gate run" "allow" "$(run pre "$(bash_call "grep -n step_lint gate.sh" "$G")")"
 check "nor in a copy or a syntax check" "allow" "$(run pre "$(bash_call "cp gate.sh /tmp/x && diff gate.sh /tmp/x" "$G")")"
-mcp_call() { jq -cn --arg t "$1" --arg c "$2" '{hook_event_name: "PreToolUse", tool_name: $t, tool_input: {target: "x"}, cwd: $c, session_id: "s1"}'; }
 post_call() { jq -cn --arg t "$1" --arg f "$2" --arg c "$3" '{hook_event_name: "PostToolUse", tool_name: $t, tool_input: {file_path: $f}, cwd: $c, session_id: "s1"}'; }
-check "a hydra edit in a gated repo is allowed" "allow" "$(run pre "$(mcp_call mcp__hydra__hydra_edit "$G")")"
-check "a hydra edit in an ungated repo is denied, pointing at adoption" "deny:adopt.sh" "$(run pre "$(mcp_call mcp__hydra__hydra_edit "$U")")"
-check "a hydra rename in an ungated repo is denied too" "deny:adopt.sh" "$(run pre "$(mcp_call mcp__hydra__hydra_rename "$U")")"
-check "a hydra rewrite in an ungated repo is denied too" "deny:adopt.sh" "$(run pre "$(mcp_call mcp__hydra__hydra_rewrite "$U")")"
-check "a hydra rewrite in a gated repo is allowed" "allow" "$(run pre "$(mcp_call mcp__hydra__hydra_rewrite "$G")")"
-mcp_repo_call() { jq -cn --arg t "$1" --arg c "$2" --arg r "$3" '{hook_event_name: "PreToolUse", tool_name: $t, tool_input: {rule: "x", repo: $r}, cwd: $c, session_id: "s1"}'; }
-check "a hydra rewrite from a gated session into an ungated repo is denied" "deny:adopt.sh" "$(run pre "$(mcp_repo_call mcp__hydra__hydra_rewrite "$G" "$U")")"
-check "a hydra rewrite from an ungated session into a gated repo is allowed" "allow" "$(run pre "$(mcp_repo_call mcp__hydra__hydra_rewrite "$U" "$G")")"
-check "a hydra edit whose repo is no directory is denied" "deny:no directory" "$(run pre "$(mcp_repo_call mcp__hydra__hydra_edit "$G" "$G/nowhere")")"
-post_plan() { jq -cn --arg t "$1" --arg c "$2" --argjson a "$3" '{hook_event_name: "PostToolUse", tool_name: $t, tool_input: {rule: "x", apply: $a}, cwd: $c, session_id: "s1"}'; }
-check "a plan-only hydra rewrite is not checked after" "allow" "$(run post "$(post_plan mcp__hydra__hydra_rewrite "$G" false)")"
-check "hydra's read-only tools are not the guard's business" "allow" "$(run pre "$(mcp_call mcp__hydra__hydra_ctx "$U")")"
 check "after an edit to a non-Rust file, the post hook says nothing" "allow" "$(run post "$(post_call Edit "$G/notes.md" "$G")")"
 check "after an edit in an ungated repo, nothing either" "allow" "$(run post "$(post_call Edit "$U/src/lib.rs" "$U")")"
 check "git push --no-verify is denied" "deny:pre-push" "$(run pre "$(bash_call "git push --no-verify origin main" "$G")")"
@@ -126,7 +113,6 @@ check "editing the pre-push hook is denied" "deny:policy" "$(run pre "$(edit "$G
 check "./gate.sh verified is allowed" "allow" "$(run pre "$(bash_call "./gate.sh verified" "$G")")"
 check "./gate.sh arch is allowed" "allow" "$(run pre "$(bash_call "./gate.sh arch" "$G")")"
 check "./gate.sh fingerprint is allowed" "allow" "$(run pre "$(bash_call "./gate.sh fingerprint" "$G")")"
-check "hydra gate itself is allowed" "allow" "$(run pre "$(bash_call "$KIT/scripts/hydra gate" "$G")")"
 check "clippy runs by hand in a gated repo" "allow" "$(run pre "$(bash_call "cargo clippy --workspace --all-targets" "$G")")"
 check "clippy with a toolchain selector runs too" "allow" "$(run pre "$(bash_call "cargo +nightly clippy" "$G")")"
 check "clippy outside a gated repo is the owner's business" "allow" "$(run pre "$(bash_call "cargo clippy" "$N")")"
@@ -143,7 +129,7 @@ check "cat of a long source file runs" "allow" "$(run pre "$(bash_call "cat crat
 check "listing Rust files with find runs" "allow" "$(run pre "$(bash_call "find crates -name '*.rs'" "$G")")"
 check "find with -exec is left alone" "allow" "$(run pre "$(bash_call "find . -name '*.rs' -exec grep -l unsafe {} +" "$G")")"
 check "find for other files is left alone" "allow" "$(run pre "$(bash_call "find . -name '*.toml'" "$G")")"
-check "the session context names the hydra commands" "context:hydra_gate (fast=true" "$(run session "$(start "$G" s2)")"
+check "the session context names the gate and its fast mode" "context:./gate.sh fast" "$(run session "$(start "$G" s2)")"
 check "cat of a short source file is allowed" "allow" "$(run pre "$(bash_call "cat crates/domain/src/lib.rs" "$G")")"
 check "overwriting the ratchet is denied" "deny:written only by gate.sh" "$(run pre "$(bash_call "echo 0 > .gate-baseline" "$G")")"
 check "deleting the pass stamp is denied" "deny:written only by gate.sh" "$(run pre "$(bash_call "rm -f .gate-pass" "$G")")"
@@ -184,9 +170,9 @@ check "kit files are not edited from a project session" "deny:kit folder itself"
 check "nor is the guard itself" "deny:kit folder itself" "$(run pre "$(edit "$KIT/hooks/rust-guard.sh" "$N" Write)")"
 check "nor is the kit's template relocked from a project session" "deny:owner" "$(run pre "$(bash_call "$KIT/template/gate.sh relock" "$N")")"
 check "the opt-out marker cannot be planted in the template" "deny:only the repository owner" "$(run pre "$(edit "$KIT/template/.rust-gate-off" "$KIT" Write)")"
-check "the kit's tools folder is the kit: a kit session may edit it" "allow" "$(run pre "$(edit "$KIT/tools/hydra/src/main.rs" "$KIT" Write)")"
-check "and so may a Cargo.toml there" "allow" "$(run pre "$(edit "$KIT/tools/hydra/Cargo.toml" "$KIT" Write)")"
-check "but not a session opened in a project" "deny:kit folder itself" "$(run pre "$(edit "$KIT/tools/hydra/src/main.rs" "$G")")"
+check "the kit's scripts are the kit: a kit session may edit them" "allow" "$(run pre "$(edit "$KIT/scripts/selftest-behaviour.rs" "$KIT" Write)")"
+check "and so may the template's Cargo.toml" "allow" "$(run pre "$(edit "$KIT/template/Cargo.toml" "$KIT" Write)")"
+check "but not a session opened in a project" "deny:kit folder itself" "$(run pre "$(edit "$KIT/scripts/selftest-behaviour.rs" "$G")")"
 check "the kit's bricks are the kit too" "allow" "$(run pre "$(edit "$KIT/bricks/lifecycle/src/lib.rs" "$KIT" Write)")"
 check "and are not edited from a project session" "deny:kit folder itself" "$(run pre "$(edit "$KIT/bricks/lifecycle/src/lib.rs" "$G")")"
 check "a project hand-written inside the kit folder is not exempt" "deny:new-project.sh" "$(run pre "$(edit "$KIT/zz-inside/Cargo.toml" "$KIT" Write)")"
@@ -248,15 +234,6 @@ run pre "$(edit "$G/crates/domain/src/order.rs" "$N" Edit st2)" >/dev/null
 echo '// third change' >>"$G/crates/domain/src/order.rs"
 check "stop from another directory still covers the repo it edited" "hold" "$(run stop "$(stop "$N" false st2)")"
 check "stop in a session that touched no Rust is allowed" "allow" "$(run stop "$(stop "$N" false st3)")"
-# hydra's own copies (the oracle breaks function bodies in one on purpose) are no session's code.
-HS="$W/state/hydra"
-mkdir -p "$HS/0123456789abcdef"
-cp -R "$G" "$HS/0123456789abcdef/oracle-tree"
-O="$HS/0123456789abcdef/oracle-tree"
-HYDRA_STATE="$HS" run pre "$(edit "$O/crates/domain/src/order.rs" "$N" Edit st5)" >/dev/null
-echo '// the oracle broke a body here' >>"$O/crates/domain/src/order.rs"
-check "a copy in hydra's state directory is never held for a gate" "allow" "$(HYDRA_STATE="$HS" run stop "$(stop "$N" false st5)")"
-check "the same tree outside hydra's state directory is held" "hold" "$(HYDRA_STATE="$W/elsewhere" run stop "$(stop "$N" false st5)")"
 # A session opened in the kit folder that builds a project elsewhere.
 run pre "$(edit "$G/crates/domain/src/order.rs" "$KIT" Edit st4)" >/dev/null
 echo '// kit-session change' >>"$G/crates/domain/src/order.rs"
@@ -319,7 +296,7 @@ rm -f "$G/.gate-run"
 # ── the repository's own copy of the guard ───────────────────────────────────
 COPY="$G/.claude/hooks/rust-guard.sh"
 is "the scaffold carries the guard and its settings" test -x "$COPY" -a -f "$G/.claude/settings.json"
-is "the scaffold's settings are valid and wire five hooks" jq -e '[.hooks[][] | .hooks[] | select(.command | contains("rust-guard.sh"))] | length == 5' "$G/.claude/settings.json"
+is "the scaffold's settings are valid and wire four hooks" jq -e '[.hooks[][] | .hooks[] | select(.command | contains("rust-guard.sh"))] | length == 4' "$G/.claude/settings.json"
 is "the copy is identical to the kit's guard" cmp -s "$COPY" "$GUARD"
 is "the scaffold keeps a reference copy of the worked slice" test -f "$G/docs/rust-kit/example/crates/domain/src/order.rs" -a ! -e "$G/docs/rust-kit/example/crates/domain/Cargo.toml"
 is "the scaffold records the kit version" grep -q '^kit ' "$G/docs/rust-kit/VERSION"
@@ -340,7 +317,7 @@ printf '# My notes\n\nKeep this.\n' >"$M"
 is "install succeeds" "$INSTALL"
 is "install is reported healthy by --status" "$INSTALL" --status
 is "the guard leaves the Read tool alone" jq -e '[.hooks.PreToolUse[] | select(.matcher | test("(^|\\|)Read(\\||$)"))] | length == 0' "$S"
-is "five guard hooks are registered" jq -e '[.hooks[][] | .hooks[] | select(.command | contains("rust-guard.sh"))] | length == 5' "$S"
+is "four guard hooks are registered" jq -e '[.hooks[][] | .hooks[] | select(.command | contains("rust-guard.sh"))] | length == 4' "$S"
 is "existing settings keys survive" jq -e '.model == "x" and .theme == "dark"' "$S"
 is "an existing hook of the user's survives" jq -e '[.hooks.PreToolUse[] | .hooks[] | select(.command == "echo mine")] | length == 1' "$S"
 is "the settings file keeps its permissions" test "$(mode "$S")" = 600
@@ -376,7 +353,7 @@ is "and left untouched" sh -c "[ \"\$(cat '$S')\" = '{ not json' ]"
 rm -f "$S" "$M"
 is "install works with no settings file at all" "$INSTALL"
 is "and creates a private one" test "$(mode "$S")" = 600
-is "with the five hooks in it" jq -e '.hooks | length == 5' "$S"
+is "with the four hooks in it" jq -e '.hooks | length == 4' "$S"
 "$INSTALL" --uninstall >/dev/null 2>&1
 is "a full uninstall leaves no hooks key and no memory file" sh -c "jq -e 'has(\"hooks\") | not' '$S' && [ ! -e '$M' ]"
 

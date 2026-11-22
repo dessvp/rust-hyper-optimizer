@@ -21,8 +21,7 @@ Running it again is harmless.
 | What | Where | Why |
 |---|---|---|
 | A link to this folder | `~/.claude/skills/rust-hyper-optimizer` | Claude finds the skill in every project |
-| Five hooks | `~/.claude/settings.json` | The harness enforces the workflow |
-| hydra as an MCP server | `~/.claude.json`, through `claude mcp add --scope user` | Claude calls hydra as a tool, with the index kept in memory |
+| Four hooks | `~/.claude/settings.json` | The harness enforces the workflow |
 | One short marked block | `~/.claude/CLAUDE.md` | The standing rule, loaded in every session |
 
 ```bash
@@ -61,9 +60,7 @@ compiles for several minutes, so it asks. The database steps also need Docker ru
 | `relock` and `baseline` are yours | `PreToolUse` hook | `./gate.sh relock`, `./gate.sh baseline`, and writes to the gate's records (`.gate-lock`, `.gate-baseline`, `.gate-pass`, `.gate-run`) or to `.rust-gate-off` are denied |
 | The kit is yours | `PreToolUse` hook | Edits to the kit's own files are denied unless the session was opened in the kit folder |
 | Changed code is not "done" until it has passed | `Stop` hook + the gate's pass stamp | The turn is held open and Claude is told to run `./gate.sh`. After two pushes it is released, and **you** get a warning that the gate has not passed |
-| hydra's own edits are edits | `PreToolUse` hook on `mcp__hydra__hydra_edit`, `hydra_rename` and `hydra_rewrite` | Refused outside a gated repository (with the `adopt.sh` command); inside one, the repository is registered so the Stop hook holds the turn to the gate. hydra itself writes only Rust sources the index knows, and only when the whole file still parses; an applied rewrite keeps only what compiles, and journals the originals until it finishes |
-| Problems surface right after an edit | `PostToolUse` hook on Edit, Write, MultiEdit and hydra's edits | `hydra check` runs and its placed problems are handed back as context (at most 2,000 characters); silent when there are none, outside a gated repository, or for a non-Rust file |
-| The design is written down | `./gate.sh arch` and the full gate | A domain crate with a state machine needs a `//! Machine: <pattern> because <reason>` line, and a public type in `adapters` or `app` may not have a lifetime parameter without `// kit:borrow <reason>` above it. `hydra audit` says the same in milliseconds |
+| The design is written down | `./gate.sh arch` and the full gate | A domain crate with a state machine needs a `//! Machine: <pattern> because <reason>` line, and a public type in `adapters` or `app` may not have a lifetime parameter without `// kit:borrow <reason>` above it. |
 | Claude knows the rules before it starts | `SessionStart` and `UserPromptSubmit` hooks, `CLAUDE.md`, the skill | Context is added only when the session is in a Rust repository or the request mentions Rust: nothing is spent on other work |
 | Nothing unverified is pushed | The pre-push hook in `.githooks/`, part of the locked policy | The push is refused unless the checked-out, clean tree is exactly what passed the full gate; `--no-verify` and moving the hooks path are denied |
 | The code itself meets the standard | `./gate.sh` | One line per problem; `GATE FAIL` |

@@ -35,6 +35,12 @@ deny = [
   { crate = "openssl", reason = "TLS is rustls only" },
   { crate = "openssl-sys", reason = "TLS is rustls only" },
   { crate = "native-tls", reason = "TLS is rustls only" },
+  # Superseded by the stack (docs/rust-kit/stack.md); none is in its dependency graph, and an
+  # adopted repository that already uses one keeps it (adoption fits these to its lock file).
+  { crate = "failure", reason = "unmaintained: typed errors are thiserror enums" },
+  { crate = "error-chain", reason = "unmaintained: typed errors are thiserror enums" },
+  { crate = "structopt", reason = "merged into clap: use clap's derive" },
+  { crate = "rust-crypto", reason = "unmaintained hand-rolled crypto: use the RustCrypto crates (sha2, hmac, aes-gcm)" },
 ]
 
 [sources]

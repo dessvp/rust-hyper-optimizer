@@ -1,17 +1,14 @@
 #!/usr/bin/env bash
-# test-rules.sh — the gate's design rules, tested in both implementations.
+# test-rules.sh — the gate's design rules, tested.
 #
 # The rules (a state machine in the domain crate names its pattern and why; adapters and app
-# own their data) are enforced twice: `./gate.sh arch` in bash, which decides, and
-# `hydra audit` in Rust, which tells the model in milliseconds. Both are run on the same
-# scaffolded project, clean and then broken in each way, and they must agree every time.
+# own their data) are enforced by `./gate.sh arch`. It is run on a scaffolded project, clean
+# and then broken in each way, and must pass and fail exactly when it should.
 set -u
 
 KIT="$(cd -P "$(dirname "$0")/.." && pwd)"
 W="$(mktemp -d "${TMPDIR:-/tmp}/kit rules.XXXXXX")"
 trap 'rm -rf "${W:?}"' EXIT
-export HYDRA_CACHE="${HYDRA_CACHE:-$W/hydra-cache}"
-export HYDRA_STATE="$W/hydra-state"
 P="$W/project"
 PASS=0
 FAIL=0
@@ -20,30 +17,26 @@ FAIL=0
 cd "$P" || exit 1
 
 gate_says() { ./gate.sh arch >"$W/gate.out" 2>&1; }
-audit_says() { "$KIT/scripts/hydra" audit "$P" >"$W/audit.out" 2>&1; }
 
-# expect <label> <pass|fail> [text both must print when failing]
+# expect <label> <pass|fail> [text the gate must print when failing]
 expect() {
-    local label="$1" want="$2" text="${3:-}" g a ok=1
+    local label="$1" want="$2" text="${3:-}" g ok=1
     gate_says
     g=$?
-    audit_says
-    a=$?
     if [ "$want" = pass ]; then
-        [ "$g" -eq 0 ] && [ "$a" -eq 0 ] || ok=0
+        [ "$g" -eq 0 ] || ok=0
     else
-        [ "$g" -ne 0 ] && [ "$a" -ne 0 ] || ok=0
+        [ "$g" -ne 0 ] || ok=0
         if [ -n "$text" ]; then
-            grep -q -- "$text" "$W/gate.out" && grep -q -- "$text" "$W/audit.out" || ok=0
+            grep -q -- "$text" "$W/gate.out" || ok=0
         fi
     fi
     if [ "$ok" -eq 1 ]; then
         PASS=$((PASS + 1))
     else
         FAIL=$((FAIL + 1))
-        printf 'FAIL  %s (gate exit %s, audit exit %s)\n' "$label" "$g" "$a"
+        printf 'FAIL  %s (gate exit %s)\n' "$label" "$g"
         sed 's/^/      gate:  /' "$W/gate.out" | head -4
-        sed 's/^/      audit: /' "$W/audit.out" | head -4
     fi
 }
 
@@ -55,20 +48,20 @@ cp "$ADAPTERS" "$W/adapters.keep"
 cp "$APP" "$W/app.keep"
 restore() { cp "$W/domain.keep" "$DOMAIN"; cp "$W/adapters.keep" "$ADAPTERS"; cp "$W/app.keep" "$APP"; }
 
-expect "a clean scaffold passes both" pass
+expect "a clean scaffold passes" pass
 
 # ── the Machine line ─────────────────────────────────────────────────────────
 grep -v 'Machine:' "$W/domain.keep" | grep -v 'requests and its events carry no data' >"$DOMAIN"
-expect "a state machine without a Machine line fails both" fail "Machine:"
+expect "a state machine without a Machine line" fail "Machine:"
 restore
 sed 's/^\/\/! Machine: .*/\/\/! Machine: lifecycle table, stored./' "$W/domain.keep" | grep -v 'requests and its events carry no data' >"$DOMAIN"
-expect "a Machine line with no reason fails both" fail "Machine:"
+expect "a Machine line with no reason" fail "Machine:"
 restore
-expect "restored, both pass again" pass
+expect "restored, it passes again" pass
 
 # ── unsafe: only a crate declared audited may lower the lint ─────────────────
 printf '\n#[expect(unsafe_code, reason = "raw")]\npub fn raw() {}\n' >>"$ADAPTERS"
-expect "lowering unsafe_code in a crate not declared audited fails both" fail "without declaring itself audited"
+expect "lowering unsafe_code in a crate not declared audited" fail "without declaring itself audited"
 restore
 printf '\n#![expect(\n    unsafe_code,\n    reason = "raw"\n)]\n' >"$W/inner.rs"
 cat "$W/inner.rs" "$W/adapters.keep" >"$ADAPTERS"
@@ -83,13 +76,13 @@ cp "$W/adapters-manifest.keep" crates/adapters/Cargo.toml
 
 # ── ownership ────────────────────────────────────────────────────────────────
 printf '\n/// A view.\npub struct View<'"'"'a>(pub &'"'"'a str);\n' >>"$ADAPTERS"
-expect "a public borrowing struct in adapters fails both" fail "lifetime parameter"
+expect "a public borrowing struct in adapters" fail "lifetime parameter"
 restore
 printf '\n/// A view.\npub enum Shape<'"'"'a> { One(&'"'"'a str) }\n' >>"$ADAPTERS"
-expect "a public borrowing enum in adapters fails both" fail "lifetime parameter"
+expect "a public borrowing enum in adapters" fail "lifetime parameter"
 restore
 printf '\n/// A view.\npub trait Seen<'"'"'a> { fn get(&self) -> &'"'"'a str; }\n' >>"$ADAPTERS"
-expect "a public borrowing trait in adapters fails both" fail "lifetime parameter"
+expect "a public borrowing trait in adapters" fail "lifetime parameter"
 restore
 printf '\n/// A view.\npub(crate) struct Inner<'"'"'a>(pub &'"'"'a str);\nstruct Private<'"'"'a>(&'"'"'a str);\npub fn f<'"'"'a>(x: &'"'"'a str) -> &'"'"'a str { x }\n' >>"$ADAPTERS"
 expect "crate-private types and borrowing functions are not the rule's business" pass
@@ -106,7 +99,7 @@ restore
 printf '\n/// Borrowing is how the pure core stays allocation-free.\npub struct Window<'"'"'a>(pub &'"'"'a [u8]);\n' >>"$DOMAIN"
 expect "the domain crate may borrow" pass
 restore
-expect "restored, both pass again" pass
+expect "restored, it passes again" pass
 
 # ── the full gate refuses it too ─────────────────────────────────────────────
 printf '\n/// A view.\npub struct View<'"'"'a>(pub &'"'"'a str);\n' >>"$ADAPTERS"

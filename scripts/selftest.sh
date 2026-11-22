@@ -65,14 +65,6 @@ if [ "$MODE" != "--docs" ]; then
             STATUS=1
         fi
     done
-    # The speed tool is held to the same lints as everything else, and must pass its tests.
-    if out="$(cd "$KIT/tools/hydra" && CARGO_TARGET_DIR="$PLAIN/hydra-target" sh -c 'cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked 2>&1' 2>&1)"; then
-        echo "ok    hydra: lint, format and $(printf '%s\n' "$out" | grep -o '[0-9]* passed' | head -1)"
-    else
-        echo "FAIL  hydra"
-        printf '%s\n' "$out" | tail -30
-        STATUS=1
-    fi
     gate_mode=fast
     [ "$MODE" = "--full" ] && gate_mode=full
     "$KIT/scripts/new-project.sh" "$WORK/with-pg" --name selftest >/dev/null
