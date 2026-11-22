@@ -251,7 +251,7 @@ fn run_selected(
 /// One `cargo test` run with the arguments of a `run:` line: lints capped (a lint the project
 /// had before is the gate's to judge, not a reason the tests cannot run), every target but doc
 /// tests, every failure.
-fn cargo_test(repo: &Path, args: &[String]) -> Result<std::process::Output> {
+pub(crate) fn cargo_test(repo: &Path, args: &[String]) -> Result<std::process::Output> {
     // `--doc` runs the doc tests alone; every other line runs every target but them.
     let doc = args.iter().any(|a| a == "--doc");
     Ok(crate::rewrite::lints_capped(repo)?
@@ -264,7 +264,7 @@ fn cargo_test(repo: &Path, args: &[String]) -> Result<std::process::Output> {
 }
 
 /// The arguments after `cargo test` of every `run:` line in an answer.
-fn commands(answer: &str) -> Vec<Vec<String>> {
+pub(crate) fn commands(answer: &str) -> Vec<Vec<String>> {
     answer
         .lines()
         .filter_map(|line| line.trim_start().strip_prefix("run: cargo test"))

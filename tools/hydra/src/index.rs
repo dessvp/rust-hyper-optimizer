@@ -120,6 +120,11 @@ pub(crate) struct Item {
     /// `impl_integer_for_isize!`); empty for an item written by hand. rust-analyzer sees no
     /// uses inside a macro body, so such items and their uses answer by name.
     pub(crate) written_by: String,
+    /// For a `macro_rules!`: its arms' matchers. For an invocation of one that writes tests
+    /// (`route_tests!(app)`): the names of the tests it writes, space-separated, `$` among them
+    /// when one's name could not be bound; the invocation is those tests, run where it stands.
+    /// Both are `crate::macros`'s.
+    pub(crate) writes: String,
 }
 
 impl Item {
@@ -174,8 +179,13 @@ pub(crate) const METHOD_CALL: u32 = 1 << 31;
 /// `Q::name` use stands at the same place.
 pub(crate) const QUALIFIED: u32 = 1 << 30;
 
-/// Both marks: what to clear to read a line or a column as a number.
-pub(crate) const MARKS: u32 = METHOD_CALL | QUALIFIED;
+/// The bit that marks a use a macro supplies: a test function's parameter, which only its
+/// attribute macro can fill (`#[rstest] fn t(text: &str)` takes the fixture `text`). No
+/// compiler front end sees it as a use, so it is walked by name.
+pub(crate) const SUPPLIED: u32 = 1 << 29;
+
+/// Every mark: what to clear to read a line or a column as a number.
+pub(crate) const MARKS: u32 = METHOD_CALL | QUALIFIED | SUPPLIED;
 
 impl Ref {
     /// The column, without the method-call mark.
@@ -883,7 +893,12 @@ fn load_with(repo: &Path, dir: &Path, with_refs: bool) -> Index {
         names = Names::Owned(merge_parsed(names.to_vec(), &mut slots, parsed));
         files_changed = true;
     }
-    let files: Vec<File> = slots.into_iter().flatten().collect();
+    let mut files: Vec<File> = slots.into_iter().flatten().collect();
+    // What each macro invocation writes depends on macros in other files: settled over the
+    // whole index, whenever a file changed (it is stored with the files).
+    if files_changed {
+        crate::macros::resolve(&mut files);
+    }
     phases.mark("files");
     let mut note = String::new();
     let changed = files_changed || watched != stored.watched;
@@ -912,7 +927,12 @@ fn load_with(repo: &Path, dir: &Path, with_refs: bool) -> Index {
 
 /// Parses one file into its items and references. A file that does not parse is kept, with
 /// no items, so a query can say so instead of silently missing it.
-fn parse_with_names(path: &str, source: &str, size: u64, modified_ns: u128) -> (File, Vec<String>) {
+pub(crate) fn parse_with_names(
+    path: &str,
+    source: &str,
+    size: u64,
+    modified_ns: u128,
+) -> (File, Vec<String>) {
     let lines: Vec<&str> = source.lines().collect();
     let line_count = u32::try_from(lines.len()).unwrap_or(u32::MAX);
     let in_test_tree = path
@@ -1088,6 +1108,95 @@ fn line_of(span: Span) -> u32 {
     u32::try_from(span.start().line).unwrap_or(u32::MAX)
 }
 
+/// An attribute the language itself defines (the Reference's index of built-in attributes, an
+/// `unsafe(…)` wrapper of one, or a tool's: `rustfmt::`, `clippy::`, `rustdoc::`,
+/// `diagnostic::`): it names no macro that could feed a function.
+fn is_builtin_attr(attr: &syn::Attribute) -> bool {
+    const BUILTIN: [&str; 54] = [
+        "cfg",
+        "cfg_attr",
+        "test",
+        "ignore",
+        "should_panic",
+        "derive",
+        "automatically_derived",
+        "macro_export",
+        "macro_use",
+        "proc_macro",
+        "proc_macro_derive",
+        "proc_macro_attribute",
+        "allow",
+        "expect",
+        "warn",
+        "deny",
+        "forbid",
+        "deprecated",
+        "must_use",
+        "link",
+        "link_name",
+        "link_ordinal",
+        "no_link",
+        "repr",
+        "crate_type",
+        "no_main",
+        "export_name",
+        "link_section",
+        "no_mangle",
+        "used",
+        "crate_name",
+        "inline",
+        "cold",
+        "no_builtins",
+        "target_feature",
+        "track_caller",
+        "instruction_set",
+        "doc",
+        "no_std",
+        "no_implicit_prelude",
+        "path",
+        "recursion_limit",
+        "type_length_limit",
+        "panic_handler",
+        "global_allocator",
+        "windows_subsystem",
+        "feature",
+        "non_exhaustive",
+        "debugger_visualizer",
+        "collapse_debuginfo",
+        "naked",
+        "coverage",
+        "optimize",
+        "unsafe",
+    ];
+    const TOOLS: [&str; 4] = ["rustfmt", "clippy", "rustdoc", "diagnostic"];
+    let mut segments = attr.path().segments.iter();
+    match (segments.next(), segments.next()) {
+        (Some(only), None) => BUILTIN.iter().any(|builtin| only.ident == builtin),
+        (Some(tool), Some(_)) => TOOLS.iter().any(|name| tool.ident == name),
+        (None, _) => false,
+    }
+}
+
+/// The name a macro fills a test parameter by: `#[from(other)] x: T` is `other`, `text: &str`
+/// is `text`.
+fn supplied_name(input: &syn::FnArg) -> Option<proc_macro2::Ident> {
+    let syn::FnArg::Typed(typed) = input else {
+        return None;
+    };
+    let renamed = typed.attrs.iter().find_map(|attr| {
+        attr.path().is_ident("from").then_some(())?;
+        attr.parse_args::<syn::Path>()
+            .ok()?
+            .segments
+            .last()
+            .map(|segment| segment.ident.clone())
+    });
+    renamed.or_else(|| match typed.pat.as_ref() {
+        syn::Pat::Ident(pattern) => Some(pattern.ident.clone()),
+        _ => None,
+    })
+}
+
 /// `#[test]` and every `#[<runner>::test]`: the function is a test entry point.
 fn is_test_fn_attr(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
@@ -1210,6 +1319,7 @@ impl Collector<'_> {
             signature,
             alias: String::new(),
             written_by: String::new(),
+            writes: String::new(),
         });
         at
     }
@@ -1293,34 +1403,6 @@ impl Collector<'_> {
         }
     }
 
-    /// The test a macro call writes, when it is one: in test code, a macro whose name says
-    /// test (`test!`, `test_err!`, `parse_test!`) called with a name first.
-    fn generated_test(&self, node: &syn::ItemMacro) -> Option<String> {
-        let macro_name = node.mac.path.segments.last()?.ident.to_string();
-        if !self.test || !macro_name.contains("test") || macro_name == "proptest" {
-            return None;
-        }
-        let tokens: Vec<TokenTree> = node.mac.tokens.clone().into_iter().collect();
-        // A body with `fn`s of its own is a test module in a macro, handled as such.
-        if tokens
-            .iter()
-            .any(|tree| matches!(tree, TokenTree::Ident(ident) if ident == "fn"))
-        {
-            return None;
-        }
-        // A macro of this file that writes a module of tests (`mod $I { #[test] fn … }`): its
-        // call is no test of its own, only an invocation.
-        if self.items.iter().any(|item| {
-            item.written_by == macro_name && item.kind == Kind::Mod && item.name.starts_with('$')
-        }) {
-            return None;
-        }
-        match tokens.first() {
-            Some(TokenTree::Ident(ident)) => Some(ident.to_string()),
-            _ => None,
-        }
-    }
-
     /// `fn name … { … }` inside a macro body, each recorded as an item (a test entry point
     /// when `#[test]` comes before it); every other token is a use.
     fn macro_items(&mut self, stream: &TokenStream) {
@@ -1375,12 +1457,25 @@ impl Collector<'_> {
     fn macro_rules_body(&mut self, stream: &TokenStream) {
         let trees: Vec<TokenTree> = stream.clone().into_iter().collect();
         let mut at = 0_usize;
+        // Each arm's matcher, kept on the macro's item: what binds an invocation's tokens to
+        // the names its transcriber writes (see `crate::macros`).
+        let mut matchers: Vec<String> = Vec::new();
         while let Some(tree) = trees.get(at) {
             let arrow = matches!(tree, TokenTree::Punct(p) if p.as_char() == '=')
                 && matches!(trees.get(at.saturating_add(1)), Some(TokenTree::Punct(p)) if p.as_char() == '>');
             if !arrow {
                 at = at.saturating_add(1);
                 continue;
+            }
+            if let Some(TokenTree::Group(matcher)) = at.checked_sub(1).and_then(|b| trees.get(b)) {
+                matchers.push(matcher.stream().to_string());
+            }
+            if let Some(item) = self
+                .current
+                .and_then(|current| usize::try_from(current).ok())
+                .and_then(|current| self.items.get_mut(current))
+            {
+                item.writes = matchers.join(crate::macros::ARM_SEPARATOR);
             }
             at = at.saturating_add(2);
             let Some(TokenTree::Group(body)) = trees.get(at) else {
@@ -1470,7 +1565,13 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             node.sig.fn_token.span,
             whole(node),
         );
-        if is_test_fn_attr(&node.attrs)
+        // `#[test]` takes no parameters: a test-code function with parameters and an attribute
+        // macro is a test that macro feeds (`#[rstest]`, `#[test_case]`), each parameter filled
+        // by the macro, a fixture by its name (`#[from(other)]` names another).
+        let supplied = (test || self.test)
+            && !node.sig.inputs.is_empty()
+            && node.attrs.iter().any(|attr| !is_builtin_attr(attr));
+        if (is_test_fn_attr(&node.attrs) || supplied)
             && let Some(item) = self.items.last_mut()
         {
             item.test_fn = true;
@@ -1480,7 +1581,16 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         {
             item.alias = name;
         }
-        self.within(at, test, |this| syn::visit::visit_item_fn(this, node));
+        self.within(at, test, |this| {
+            if supplied {
+                for input in &node.sig.inputs {
+                    if let Some(ident) = supplied_name(input) {
+                        this.reference_as(&ident, SUPPLIED);
+                    }
+                }
+            }
+            syn::visit::visit_item_fn(this, node);
+        });
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
@@ -1741,71 +1851,50 @@ impl<'ast> Visit<'ast> for Collector<'_> {
                     item.written_by.clone_from(&macro_name);
                 }
             }
-        } else if let Ok(inner) = syn::parse2::<syn::File>(node.mac.tokens.clone()) {
+        } else if let Ok(inner) = syn::parse2::<syn::File>(node.mac.tokens.clone())
+            && !inner.items.is_empty()
+        {
             // A macro that wraps ordinary items (`cfg_if!`, a crate's own `cfg_*!`): its items
             // are items. The tokens keep their places, so spans are exact.
             self.visit_path(&node.mac.path);
             self.visit_file(&inner);
-        } else {
-            // A macro whose body is item-shaped but not Rust (`proptest!` cases take `x in
-            // 0..9` arguments): its `fn`s are still found, with their bodies.
-            let generated = self.generated_test(node);
-            if generated.is_none() {
-                self.visit_path(&node.mac.path);
-            }
-            if let Some(name) = generated {
-                // `test!(parses_cdata, "<![CDATA[x]]>", …)` in test code: a macro that writes a
-                // `#[test] fn parses_cdata`. The call is that test, and what it names it uses.
-                let end = node
-                    .semi_token
-                    .as_ref()
-                    .map_or_else(|| node.mac.delimiter_span_close(), |semi| semi.span);
-                let start = node
-                    .mac
-                    .path
-                    .segments
-                    .first()
-                    .map_or_else(proc_macro2::Span::call_site, |segment| segment.ident.span());
-                let at = self.record(Kind::Fn, name, String::new(), false, true, start, end);
-                if let Some(item) = self
-                    .items
-                    .get_mut(usize::try_from(at).unwrap_or(usize::MAX))
-                {
-                    item.test_fn = true;
-                }
-                // The macro's own name too: the test reaches what the macro's body calls.
-                self.within(at, true, |this| {
-                    this.visit_path(&node.mac.path);
-                    this.tokens(&node.mac.tokens);
-                });
-            } else if self.current.is_none()
-                && let Some(name) = node.mac.path.segments.last().map(|s| s.ident.to_string())
+        } else if let Some(name) = node.mac.path.segments.last().map(|s| s.ident.to_string()) {
+            // An invocation in item position (`route_tests!(app);`, `fuzz_target!(|data| …)`,
+            // `criterion_group!`): an item of its own, holding the macro's name and every use
+            // in its tokens, which are its signature. What it writes, a `macro_rules!` of the
+            // workspace says: `crate::macros` binds the tokens to that macro's matchers once
+            // the whole index is known, and an invocation of a macro that writes tests is
+            // those tests. A body that is item-shaped but not Rust (`proptest!` cases take
+            // `x in 0..9` arguments) has its `fn`s found too, with their bodies.
+            let end = node
+                .semi_token
+                .as_ref()
+                .map_or_else(|| node.mac.delimiter_span_close(), |semi| semi.span);
+            let start = node
+                .mac
+                .path
+                .segments
+                .first()
+                .map_or_else(proc_macro2::Span::call_site, |segment| segment.ident.span());
+            let at = self.record(
+                Kind::Fn,
+                format!("{name}!"),
+                String::new(),
+                false,
+                false,
+                start,
+                end,
+            );
+            if let Some(item) = self
+                .items
+                .get_mut(usize::try_from(at).unwrap_or(usize::MAX))
             {
-                // A macro invoked outside every item (`fuzz_target!(|data| …)`,
-                // `criterion_group!`): the invocation holds what it names, as an item would.
-                let end = node
-                    .semi_token
-                    .as_ref()
-                    .map_or_else(|| node.mac.delimiter_span_close(), |semi| semi.span);
-                let start = node
-                    .mac
-                    .path
-                    .segments
-                    .first()
-                    .map_or_else(proc_macro2::Span::call_site, |segment| segment.ident.span());
-                let at = self.record(
-                    Kind::Fn,
-                    format!("{name}!"),
-                    String::new(),
-                    false,
-                    false,
-                    start,
-                    end,
-                );
-                self.within(at, false, |this| this.macro_items(&node.mac.tokens));
-            } else {
-                self.macro_items(&node.mac.tokens);
+                item.signature = format!("{name}!({})", node.mac.tokens);
             }
+            self.within(at, false, |this| {
+                this.visit_path(&node.mac.path);
+                this.macro_items(&node.mac.tokens);
+            });
         }
     }
 
@@ -2042,7 +2131,7 @@ impl MacroEnd for syn::Macro {
 //
 // A string is `len u32, bytes`; an item of `u32::MAX` means "outside every item".
 
-const MAGIC: &[u8; 8] = b"HYDRAIX7";
+const MAGIC: &[u8; 8] = b"HYDRAIX8";
 
 /// What the stored index was built by: a hash of this file's own source. Any change to what
 /// is parsed or how it is stored makes every stored index stale, without a version to bump.
@@ -2161,6 +2250,7 @@ fn store(
             out.text(&item.signature);
             out.text(&item.alias);
             out.text(&item.written_by);
+            out.text(&item.writes);
         }
         out.count(file.examples.len());
         for example in &file.examples {
@@ -2301,6 +2391,7 @@ fn decode_file(
             signature: input.text()?,
             alias: input.text()?,
             written_by: input.text()?,
+            writes: input.text()?,
         });
     }
     let example_count = input.count()?;

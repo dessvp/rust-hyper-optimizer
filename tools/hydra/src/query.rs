@@ -967,37 +967,7 @@ pub(crate) fn reach(
             let owner = owner_to_name(index, item);
             let with_owner: Option<HashSet<(usize, usize)>> =
                 owner.map(|owner| naming_owner(index, &item.owner, owner));
-            // A free function is never what a method call reaches.
-            let free = item.kind == Kind::Fn;
-            // A file defining a free function of the same name calls its own.
-            let shadowing: HashSet<u32> = if free {
-                index
-                    .definitions(id)
-                    .filter(|(f, i)| (*f, *i) != (*file_at, *item_at))
-                    .filter(|(f, i)| {
-                        item_at_of(index, *f, *i).is_some_and(|other| other.kind == Kind::Fn)
-                    })
-                    .filter_map(|(f, _)| u32::try_from(f).ok())
-                    .collect()
-            } else {
-                HashSet::new()
-            };
-            let own = qualified_by_owner(index, item);
-            let scope = MacroScope::of(index, item);
-            let uses = postings
-                .of(id)
-                .filter(|[file, _, line]| {
-                    !free || (line & index::METHOD_CALL == 0 && !shadowing.contains(file))
-                })
-                .filter(|[file, _, line]| scope.sees(*file, *line))
-                // `StreamMap::new()` is no use of `Db::new`.
-                .filter(|[file, _, line]| {
-                    line & index::QUALIFIED == 0
-                        || own
-                            .as_ref()
-                            .is_none_or(|own| own.contains(&(*file, line & !index::MARKS)))
-                });
-            for user in holders(uses) {
+            for user in holders(uses_of(index, item, id)) {
                 if with_owner.as_ref().is_some_and(|set| !set.contains(&user)) {
                     continue;
                 }
@@ -1273,9 +1243,9 @@ pub(crate) fn located(index: &Index, keep: impl Fn(&Item) -> bool) -> Vec<(usize
     found
 }
 
-/// What a use inside an item a macro writes under a placeholder name (`fn $name` in a
-/// `test!` macro's body) reaches: the macro, whose invocations are the real items (the
-/// tests `test!(parses_cdata, …)` writes). Any other item is itself.
+/// What a use inside an item a macro writes reaches: the macro, whose invocations are the
+/// real items (the tests `route_tests!(app)` or `test!(parses_cdata, …)` writes, the impls
+/// `impl_integer_for_isize!(i8)` writes). Any other item is itself.
 pub(crate) fn lift(index: &Index, at: (usize, usize)) -> (usize, usize) {
     let Some(file) = index.files.get(at.0) else {
         return at;
@@ -1283,7 +1253,9 @@ pub(crate) fn lift(index: &Index, at: (usize, usize)) -> (usize, usize) {
     let Some(item) = file.items.get(at.1) else {
         return at;
     };
-    if item.written_by.is_empty() || !item.name.contains('$') {
+    // Code a macro writes runs where the macro is invoked: its uses are the macro's, and the
+    // macro's users (its invocations) are theirs.
+    if item.written_by.is_empty() {
         return at;
     }
     file.items
@@ -1548,6 +1520,111 @@ pub(crate) fn written_tests(
         .filter(|(_, inner)| inner.test_fn && item.start <= inner.start && inner.end <= item.end)
         .map(|(at, _)| (file_at, at))
         .collect()
+}
+
+/// Whether the test at `holder` is handed `item` by name: as Rust resolves a name, the item of
+/// that name in the test's own module first; only when that module has none, one imported
+/// into it.
+pub(crate) fn supplied_from(
+    index: &Index,
+    item: &Item,
+    (file_at, holder_at): (usize, usize),
+) -> bool {
+    let Some(file) = index.files.get(file_at) else {
+        return false;
+    };
+    let Some(holder) = file.items.get(holder_at) else {
+        return false;
+    };
+    // The innermost inline module around a line, or the file itself.
+    let module = |line: u32| {
+        file.items
+            .iter()
+            .filter(|m| m.kind == Kind::Mod && m.start <= line && line <= m.end)
+            .min_by_key(|m| m.end.saturating_sub(m.start))
+            .map(|m| (m.start, m.end))
+    };
+    let home = module(holder.start);
+    let in_home = |candidate: &Item| {
+        module(candidate.start) == home && matches!(candidate.kind, Kind::Fn | Kind::Method)
+    };
+    let own = file
+        .items
+        .iter()
+        .any(|candidate| std::ptr::eq(candidate, item));
+    if own && in_home(item) {
+        return true;
+    }
+    // Another item of the name at home shadows every other; else the name must be imported
+    // into the test's module (`use super::text;`, `use super::*;`).
+    let shadowed = file
+        .items
+        .iter()
+        .any(|candidate| candidate.name == item.name && in_home(candidate));
+    let imported = file.items.iter().any(|import| {
+        import.kind == Kind::Use
+            && module(import.start) == home
+            && import
+                .name
+                .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '*'))
+                .any(|part| part == item.name || part == "*")
+    });
+    !shadowed && imported
+}
+
+/// The postings that are uses of `item`: its name's (and a proc macro's derive name's), less
+/// the method calls when it is a free function, less a parameter a macro fills from another
+/// module's item of the name; each line without its marks. Every by-name walk reads uses here.
+pub(crate) fn uses_of<'a>(
+    index: &'a Index,
+    item: &'a Item,
+    id: u32,
+) -> impl Iterator<Item = [u32; 3]> + 'a {
+    let postings = index.postings();
+    let alias = (!item.alias.is_empty())
+        .then(|| index.id(&item.alias))
+        .flatten();
+    let by_alias = alias.into_iter().flat_map(|alias| postings.of(alias));
+    let free = item.kind == Kind::Fn;
+    // A file that defines a free function of the same name calls its own: `run(…)` there is
+    // that file's `run`, not this one.
+    let shadowing: HashSet<u32> = if free {
+        index
+            .definitions(id)
+            .filter(|(file_at, item_at)| {
+                item_at_of(index, *file_at, *item_at)
+                    .is_some_and(|other| other.kind == Kind::Fn && !std::ptr::eq(other, item))
+            })
+            .filter_map(|(file_at, _)| u32::try_from(file_at).ok())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let own = qualified_by_owner(index, item);
+    let scope = MacroScope::of(index, item);
+    postings
+        .of(id)
+        .chain(by_alias)
+        .filter(move |[file, _, line]| scope.sees(*file, *line))
+        // `StreamMap::new()` is no use of `Db::new`: a qualified use counts where its own type
+        // qualifies it.
+        .filter(move |[file, _, line]| {
+            line & index::QUALIFIED == 0
+                || own
+                    .as_ref()
+                    .is_none_or(|own| own.contains(&(*file, line & !index::MARKS)))
+        })
+        .filter(move |[file, _, line]| {
+            !free || (line & index::METHOD_CALL == 0 && !shadowing.contains(file))
+        })
+        .filter(move |[file, holder, line]| {
+            line & index::SUPPLIED == 0
+                || match (usize::try_from(*file), usize::try_from(*holder)) {
+                    (Ok(file), Ok(holder)) => supplied_from(index, item, (file, holder)),
+                    _ => false,
+                }
+        })
+        .map(|[file, holder, line]| [file, holder, line & !index::MARKS])
 }
 
 #[cfg(test)]

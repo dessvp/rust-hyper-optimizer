@@ -1491,8 +1491,8 @@ fn cargo_check(repo: &Path) -> Result<Vec<crate::check::Compiled>> {
 }
 
 /// What the tests said with the rewrite in place.
-struct Tested {
-    failed: Vec<String>,
+pub(crate) struct Tested {
+    pub(crate) failed: Vec<String>,
     /// What was not run, and why, when cargo could not run everything.
     note: Option<String>,
 }
@@ -1560,7 +1560,7 @@ pub(crate) fn lints_capped(repo: &Path) -> Result<std::process::Command> {
 }
 
 /// `test <name> ... FAILED`, or under `-q` the `---- <name> stdout ----` block of a failure.
-fn failed_tests(stdout: &str) -> Vec<String> {
+pub(crate) fn failed_tests(stdout: &str) -> Vec<String> {
     let mut failed: Vec<String> = stdout
         .lines()
         .filter_map(|line| {
@@ -1577,7 +1577,7 @@ fn failed_tests(stdout: &str) -> Vec<String> {
 
 /// Builds the test binaries and runs each one, all at once, from its package's directory as
 /// cargo would. Doc tests need cargo itself, so they are named as not run.
-fn test_binaries(repo: &Path) -> Result<Tested> {
+pub(crate) fn test_binaries(repo: &Path) -> Result<Tested> {
     let output = cargo(
         repo,
         &[
