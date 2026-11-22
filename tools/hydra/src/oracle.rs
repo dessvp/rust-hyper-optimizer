@@ -78,8 +78,13 @@ fn run_claimed(
     let index = crate::query::open(repo)?;
     let exact = crate::exact::load(repo);
     // And with the tests measured on this tree, as the answers are given.
+    let mut unmeasured = String::new();
     if !crate::reach::load(repo).is_some_and(|(_, fresh)| fresh) {
-        crate::reach::build(repo, started)?;
+        // Not measured is an answer too (the static walk, said so): the oracle judges it.
+        if let Err(error) = crate::reach::build(repo, started) {
+            unmeasured =
+                format!(" · the tests could not be measured ({error}): answers are the walk's");
+        }
     }
     let reach = crate::reach::load(repo).map(|(reach, _)| reach);
     let chosen = choose(repo, &index, sample, target);
@@ -202,7 +207,7 @@ fn run_claimed(
         tally.held,
         tally.skipped
     );
-    let mut text = format!("{summary}\n{out}");
+    let mut text = format!("{summary}{unmeasured}\n{out}");
     if let Ok(dir) = crate::state::dir_for(repo) {
         drop(std::fs::write(dir.join("oracle.log"), &text));
     }

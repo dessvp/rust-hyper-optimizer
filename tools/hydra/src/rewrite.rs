@@ -1547,7 +1547,7 @@ fn ran(passed: usize) -> String {
 }
 
 /// The failure is only cargo's manifest lints, which run after every crate compiled.
-fn finalize_only(stderr: &str) -> bool {
+pub(crate) fn finalize_only(stderr: &str) -> bool {
     stderr.contains("could not finalize") && !stderr.contains("could not compile")
 }
 

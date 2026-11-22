@@ -276,7 +276,10 @@ fn instrumented_binaries(
             cargo.env("RUSTUP_TOOLCHAIN", toolchain);
         }
         let output = cargo.output()?;
-        if !output.status.success() {
+        // A `[lints.cargo]` lint fails cargo after every binary is built: they are there.
+        if !output.status.success()
+            && !crate::rewrite::finalize_only(&String::from_utf8_lossy(&output.stderr))
+        {
             continue;
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
