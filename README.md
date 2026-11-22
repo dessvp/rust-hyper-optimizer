@@ -954,6 +954,15 @@ Still open: tests that reach proc-macro code through a `#[derive]` in another cr
 with `at`, and by-name callers in a child module file (iso8601) not reproduced yet. Every
 finding of every round, with its status, is in `tools/hydra/FINDINGS.md`.
 
+Round four (a new library from the scaffold, a trait with 25 impls, macro-heavy num-integer)
+taught hydra to read `macro_rules!` bodies: each arm that reads as items is indexed with the
+macro's places (`method $T::div_floor`, `mod $test_mod`, its tests), exact answers take the
+uses rust-analyzer cannot see there by name and say so, and a macro defined in a function is
+that function's alone. Rules that start with a keyword (`pub fn $a() $b`, `for $x in $r $b`)
+bind statements and items; `$$T` is a macro's own placeholder. Its replay against the recorded
+answers caught three regressions before they shipped (179 tests → 3, a rename 25 places → 23,
+statement rules across match arms), now part of `replay.sh`.
+
 **What Claude could not get is recorded.** `hydra_wish` takes what Claude wanted and what it
 did instead; the server also notes every call it refused or answered with nothing (`0 items`,
 `no item matches`). Both go to one local log in hydra's state directory, and `hydra wishes`
@@ -1027,6 +1036,7 @@ project's first full gate takes about a minute. Measured on one machine (10 core
 | `scripts/update-project.sh` | Bring an existing project's rules (`AGENTS.md`) and reference pages up to this kit. Never its code or the gate's policy; `--check` only reports |
 | `scripts/install-claude.sh` | Register the skill, the hooks and the standing rule in `~/.claude` (`--status`, `--uninstall`) |
 | `scripts/test-enforcement.sh` | 202 checks of the hooks, the installer and the gate's bookkeeping, run in a sandbox |
+| `tools/hydra/replay.sh` | Every answer an earlier hydra trial measured, asked again of a build (and of a baseline build beside it), one line of counts each: the regression check for hydra's own changes |
 | `scripts/test-backstop.sh` | 12 checks of the pre-push hook against a real bare remote |
 | `scripts/test-rules.sh` | 15 checks that the gate's design rules and `hydra audit` agree on a scaffold, clean and broken |
 | `scripts/hydra` | The kit's local speed tool, built from `tools/hydra` on first use and after any change to its source, then run. Parallel and cached; it writes nothing into a repository |
