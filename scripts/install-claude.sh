@@ -55,7 +55,7 @@ without_guard as $kept
 | .hooks = ($kept
     | .SessionStart = ((.SessionStart // []) + [{hooks: [entry("session"; 15)]}])
     | .UserPromptSubmit = ((.UserPromptSubmit // []) + [{hooks: [entry("prompt"; 15)]}])
-    | .PreToolUse = ((.PreToolUse // []) + [{matcher: "Edit|Write|MultiEdit|NotebookEdit|Bash|Read|mcp__hydra__hydra_edit|mcp__hydra__hydra_rename|mcp__hydra__hydra_rewrite", hooks: [entry("pre"; 15)]}])
+    | .PreToolUse = ((.PreToolUse // []) + [{matcher: "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__hydra__hydra_edit|mcp__hydra__hydra_rename|mcp__hydra__hydra_rewrite", hooks: [entry("pre"; 15)]}])
     | .PostToolUse = ((.PostToolUse // []) + [{matcher: "Edit|Write|MultiEdit|mcp__hydra__hydra_edit|mcp__hydra__hydra_rename|mcp__hydra__hydra_rewrite", hooks: [entry("post"; 120)]}])
     | .Stop = ((.Stop // []) + [{hooks: [entry("stop"; 60)]}]))'
 
@@ -111,7 +111,8 @@ All Rust work goes through the \`rust-hyper-optimizer\` skill, and hooks enforce
 - New project: scaffold with \`$SHOWN/scripts/new-project.sh\`. Never hand-write a workspace or use \`cargo new\`.
 - Existing repository without \`gate.sh\`: run \`$SHOWN/scripts/adopt.sh <repo>\` before changing code.
 - Repository with \`gate.sh\`: its \`AGENTS.md\` is the contract. Work is done only when \`./gate.sh\` prints \`GATE PASS\`; report that line.
-- hydra (MCP tools \`hydra_*\`, or \`$SHOWN/scripts/hydra\`) is the fast route in large repositories: \`map\`/\`outline\`/\`ctx\` to find code without reading files whole, \`edit\` to replace an item by name, \`rewrite\` for one change at every place, \`check\` after edits, \`test\` for the tests a change reaches (measured by \`hydra reach\`; answers say when they are not measured), \`gate\` for the gate, \`count\` for merge-request size. A Rust file over 600 lines is read in parts (offset and limit).
+- hydra (MCP tools \`hydra_*\`, or \`$SHOWN/scripts/hydra\`) is the fast route in large repositories: \`map\`/\`outline\`/\`ctx\` to find code without reading files whole, \`edit\` to replace an item by name, \`rewrite\` for one change at every place, \`check\` after edits, \`test\` for the tests a change reaches (measured by \`hydra reach\`; answers say when they are not measured), \`gate\` for the gate, \`count\`/\`split\` for merge-request size.
+- Merge requests: about 1,500–2,000 changed lines each; work larger than that is split into parts of that size, each passing the gate on its own (AGENTS.md, Merge requests). Larger only when the functionality cannot be split, and the description says why.
 - The gate's policy files and \`./gate.sh relock\` / \`baseline\` are mine. When a rule or a hook blocks you, fix the code or ask me. Never work around it.
 $END
 EOF

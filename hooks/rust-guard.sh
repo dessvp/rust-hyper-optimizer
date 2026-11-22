@@ -327,27 +327,12 @@ do_prompt() {
 
 # ── PreToolUse ───────────────────────────────────────────────────────────────
 # The guard protects what is not Claude's to change: the owner's gate policy and its commands,
-# the kit, the backstop, and the way projects start. Of how Claude reads, one thing is held:
-# a very long source file is read in parts, since in a large project a whole one costs every
-# turn that follows its lines. Counting and searching are never refused.
-BIG_FILE=600
-# `cat` (or bat, less) of one Rust file: the same read as the Read tool's.
-RE_CAT_ONE='^[[:space:]]*(cat|bat|less)[[:space:]]+[^|;&<>]*\.rs[[:space:]]*$'
+# the kit, the backstop, and the way projects start. How Claude reads, counts or searches is
+# never refused.
 RE_RELOCK='gate\.sh["'"'"']?[[:space:]]+(relock|baseline)([[:space:];&|]|$)'
 RE_PUSH_SKIP='(^|[;&|[:space:]])git[[:space:]]([^;&|]*[[:space:]])?push[[:space:]]([^;&|]*[[:space:]])?--no-verify'
 RE_HOOKS_PATH='core\.hooksPath'
 RE_CARGO_NEW='(^|[;&|[:space:]])cargo[[:space:]]+(new|init)([[:space:]]|$)'
-
-# A long Rust source file is not read whole: its map shows what it offers, and the part that
-# matters is read with an offset and a limit.
-big_file_check() { # big_file_check <path>
-    local file="$1" lines
-    [ -f "$file" ] || return 0
-    lines="$(awk 'END { print NR }' "$file" 2>/dev/null)"
-    case "$lines" in '' | *[!0-9]*) return 0 ;; esac
-    [ "$lines" -gt "$BIG_FILE" ] || return 0
-    deny "This file has $lines lines. Read the part you need with offset and limit; \"$KIT_SHOWN/scripts/hydra\" map --path ${file#"$CWD"/} or outline lists what it holds and where."
-}
 
 do_pre() {
     local path dir real root rel base first
@@ -417,19 +402,6 @@ do_pre() {
             fi
             exit 0
             ;;
-        Read)
-            [ -n "$KIT" ] || exit 0
-            case "$FILE" in *.rs) ;; *) exit 0 ;; esac
-            [ -z "$LIMIT" ] || exit 0
-            case "$FILE" in
-                /*) path="$FILE" ;;
-                *) path="$CWD/$FILE" ;;
-            esac
-            existing_dir "${path%/*}"
-            gate_root "$R" || exit 0
-            big_file_check "$path"
-            exit 0
-            ;;
         Bash)
             [ -n "$CMD" ] || exit 0
             # The gate's own records and the opt-out marker: readable, never hand-written.
@@ -468,17 +440,6 @@ do_pre() {
                 scratch "$CWD" && exit 0
                 [ -n "$KIT" ] || exit 0
                 deny "New Rust projects are scaffolded, not created with cargo new. Run: \"$KIT_SHOWN/scripts/new-project.sh\" <dir> [--kind service|lib|cli|worker|engine] [--name <binary>] [--no-pg] with a directory outside the kit folder — then read AGENTS.md there."
-            fi
-            if [ -n "$KIT" ] && [[ "$CMD" =~ $RE_CAT_ONE ]]; then
-                path="${CMD#*[[:space:]]}"
-                path="${path%"${path##*[![:space:]]}"}"
-                path="${path%\"}"
-                path="${path#\"}"
-                path="${path%\'}"
-                path="${path#\'}"
-                case "$path" in /*) ;; *) path="$CWD/$path" ;; esac
-                existing_dir "${path%/*}"
-                gate_root "$R" && big_file_check "$path"
             fi
             exit 0
             ;;

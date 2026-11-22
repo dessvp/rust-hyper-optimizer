@@ -1271,10 +1271,10 @@ Run on macOS (Apple silicon) with Rust 1.100.0 on 2026-11-20, unless a line says
   CA are all refused. Removing client authentication from the server makes two of them fail.
 - **Typestate builder with `bon`** (2026-11-21): a worked example in `design-locks.md`; the
   self-test runs it and checks that leaving out a required field does not compile.
-- **Shell routes to hydra** (2026-11-21): the guard refuses a gate run by hand, raw clippy in a
-  gated repository, `git diff --stat`/`--shortstat`/`--numstat`, `wc` over Rust, `find … | xargs cat`,
-  and reading a Rust file of more than 300 lines whole (with the `Read` tool or `cat`), and names
-  the hydra command to use; 20 checks cover what is refused and what stays allowed.
+- **Shell routes to hydra** (2026-11-21, narrowed 2026-11-22): the guard once refused a gate run
+  by hand, raw clippy, `git diff --stat`, `wc` and `find` over Rust. Those bans cost friction on
+  every task for little gain, and they are gone, as is the refusal to read a long file whole:
+  the guard now protects only what is not Claude's to change. The checks cover what now runs.
 - **Updating older projects** (2026-11-21): 55 checks of `update-project.sh` in a
   sandbox, on macOS under bash 3.2 and on Debian 12 under bash 5.2 with mawk. Rules found
   in the kit's git history or noted at install are replaced; edited rules are never

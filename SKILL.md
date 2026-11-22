@@ -81,9 +81,9 @@ every project is copied from, never a place to build or run the gate):
    `hydra_test` (failures come back placed); add a new item with `hydra_edit insert=after`. When
    hydra cannot do what you need, say so with `hydra_wish`.
 5. Run the gate through hydra until it prints `GATE PASS`: `scripts/hydra gate <repo>` (and
-   `--fast` in the inner loop). The hooks refuse running `./gate.sh` or raw clippy by hand, and
-   refuse reading a long Rust file whole: `scripts/hydra map <repo> --path <dir>` first, then
-   read the part you need with an offset and a limit. `scripts/hydra audit` checks the design
+   `--fast` in the inner loop); it prints only what matters and answers at once for a tree that
+   already passed. In a large repository `scripts/hydra map <repo> --path <dir>` or `outline`
+   finds the part to read before a file is opened. `scripts/hydra audit` checks the design
    rules in milliseconds.
 6. Report in ten lines or fewer: the gate summary line, the design locks added, every
    `#[expect]` with its reason, every `SKIPPED` step.
