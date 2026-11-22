@@ -160,6 +160,15 @@ in_kit() {
     esac
     return 1
 }
+# hydra's own state directory: the copies hydra makes of a repository and breaks on purpose
+# (the oracle's `oracle-tree`), never code a session writes, so never a gate's to judge.
+in_hydra_state() {
+    local base="${HYDRA_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/hydra}"
+    case "$1" in
+        "$base" | "$base"/*) return 0 ;;
+    esac
+    return 1
+}
 names_kit() { # the command spells out the kit's own location
     [ -n "$KIT" ] || return 1
     case "$CMD" in *"$KIT/"* | *"$KIT_LINK/"*) return 0 ;; esac
@@ -516,6 +525,7 @@ $R"
         switched_off "$root" && continue
         physical "$root"
         in_kit "$R" && continue
+        in_hydra_state "$R" && continue
         out="$(cd "$root" && ./gate.sh verified 2>&1 | head -1)"
         case "$out" in
             verified*)

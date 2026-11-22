@@ -245,6 +245,15 @@ run pre "$(edit "$G/crates/domain/src/order.rs" "$N" Edit st2)" >/dev/null
 echo '// third change' >>"$G/crates/domain/src/order.rs"
 check "stop from another directory still covers the repo it edited" "hold" "$(run stop "$(stop "$N" false st2)")"
 check "stop in a session that touched no Rust is allowed" "allow" "$(run stop "$(stop "$N" false st3)")"
+# hydra's own copies (the oracle breaks function bodies in one on purpose) are no session's code.
+HS="$W/state/hydra"
+mkdir -p "$HS/0123456789abcdef"
+cp -R "$G" "$HS/0123456789abcdef/oracle-tree"
+O="$HS/0123456789abcdef/oracle-tree"
+HYDRA_STATE="$HS" run pre "$(edit "$O/crates/domain/src/order.rs" "$N" Edit st5)" >/dev/null
+echo '// the oracle broke a body here' >>"$O/crates/domain/src/order.rs"
+check "a copy in hydra's state directory is never held for a gate" "allow" "$(HYDRA_STATE="$HS" run stop "$(stop "$N" false st5)")"
+check "the same tree outside hydra's state directory is held" "hold" "$(HYDRA_STATE="$W/elsewhere" run stop "$(stop "$N" false st5)")"
 # A session opened in the kit folder that builds a project elsewhere.
 run pre "$(edit "$G/crates/domain/src/order.rs" "$KIT" Edit st4)" >/dev/null
 echo '// kit-session change' >>"$G/crates/domain/src/order.rs"
