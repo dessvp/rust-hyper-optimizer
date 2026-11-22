@@ -296,7 +296,22 @@ fn summarise(output: &str) -> Summary {
     let mut in_section = false;
     let mut section_lines = 0_usize;
     let mut after_block = 0_usize;
-    for line in output.lines() {
+    // A compile error stops the lint step before any lint is counted: it is the cause, shown
+    // first, with its place.
+    let mut errors: Vec<String> = Vec::new();
+    let mut lines = output.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with("error[E") && errors.len() < MAX_SECTION_LINES {
+            let place = lines
+                .peek()
+                .map(|next| next.trim_start())
+                .and_then(|next| next.strip_prefix("--> "))
+                .map_or_else(String::new, |at| format!(" at {at}"));
+            let text = format!("{line}{place}");
+            if !errors.contains(&text) {
+                errors.push(text);
+            }
+        }
         if line.starts_with("times:") {
             summary.times = Some(line.to_owned());
             in_section = false;
@@ -329,6 +344,24 @@ fn summarise(output: &str) -> Summary {
             section_lines = section_lines.saturating_add(1);
             summary.lines.push(line.to_owned());
         }
+    }
+    let shown: Vec<String> = errors
+        .into_iter()
+        .filter(|error| {
+            !summary
+                .lines
+                .iter()
+                .any(|line| error.starts_with(line.as_str()))
+        })
+        .collect();
+    if !shown.is_empty() {
+        let mut first = vec![format!(
+            "── the code does not compile ({} errors): the lint step stops here ──",
+            shown.len()
+        )];
+        first.extend(shown);
+        first.append(&mut summary.lines);
+        summary.lines = first;
     }
     summary
 }

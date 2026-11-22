@@ -28,6 +28,16 @@ use crate::query::{self, Options};
 
 /// Lines in each list at most: enough to act on, never a dump.
 const LIST: usize = 12;
+
+std::thread_local! {
+    /// The list length of this answer: [`LIST`], or no limit when `all` was asked.
+    static LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(LIST) };
+}
+
+/// Lines in each list of this answer at most.
+fn list() -> usize {
+    LIMIT.with(std::cell::Cell::get)
+}
 /// How far the search for tests goes.
 const TEST_DEPTH: usize = 10;
 
@@ -38,6 +48,12 @@ pub(crate) fn run(
     started: Instant,
 ) -> Result<String> {
     let index = query::open(repo)?;
+    let limit = if options.budget == 0 {
+        usize::MAX
+    } else {
+        LIST
+    };
+    LIMIT.with(|cell| cell.set(limit));
     let found = resolve(&index, target, options);
     let mut out = String::new();
     match found.as_slice() {
@@ -70,7 +86,7 @@ pub(crate) fn run(
                 many.len()
             )
             .ok();
-            for (file_at, item_at) in many.iter().take(LIST) {
+            for (file_at, item_at) in many.iter().take(list()) {
                 if let (Some(file), Some(item)) = (
                     index.files.get(*file_at),
                     query::item_at_of(&index, *file_at, *item_at),
@@ -251,6 +267,12 @@ fn place(target: &str) -> Option<(&str, u32)> {
         .then_some((path, line))
 }
 
+/// An item a `macro_rules!` body writes, or the macro itself: rust-analyzer sees no uses
+/// inside it.
+pub(crate) fn in_a_macro(item: &Item) -> bool {
+    item.kind == Kind::Macro || !item.written_by.is_empty()
+}
+
 pub(crate) fn innermost(file: &File, line: u32) -> Option<usize> {
     file.items
         .iter()
@@ -322,10 +344,12 @@ fn describe(
         let graph = Graph::new(view, exact);
         graph.uses(out, file, item);
         graph.used_by(out, symbol, item);
-        graph.tests(out, crates, symbol);
+        graph.tests(out, crates, symbol, (file_at, item_at));
         return;
     }
+    let written = format!("written by macro_rules! {}", item.written_by);
     let why = match view.exact {
+        _ if in_a_macro(item) => written.as_str(),
         None => "no exact index: hydra exact",
         Some(exact) if !exact.fresh(view.repo, &file.path) => "file changed since hydra exact",
         Some(_) => "rust-analyzer has no symbol for it",
@@ -428,8 +452,16 @@ impl<'a> Graph<'a> {
         (holders, imports)
     }
 
-    /// The users of `item` found by name in the files the exact layer cannot answer for: those
-    /// changed since it was built, and those rust-analyzer did not load.
+    /// Whether the holder at `at` can invoke a macro of this scope.
+    fn in_scope(&self, scope: &query::MacroScope, at: (usize, usize)) -> bool {
+        self.item(at).is_some_and(|(_, holder)| {
+            u32::try_from(at.0).is_ok_and(|file| scope.sees_item(file, holder.start, holder.end))
+        })
+    }
+
+    /// The users of `item` found by name where the exact layer cannot answer: in files changed
+    /// since it was built or that rust-analyzer did not load, and inside `macro_rules!` bodies,
+    /// whose uses rust-analyzer does not see.
     fn by_name_elsewhere(&self, item: &Item) -> BTreeSet<(usize, usize)> {
         let index = self.view.index;
         let Some(id) = index.id(&item.name) else {
@@ -438,13 +470,20 @@ impl<'a> Graph<'a> {
         let owner = query::owner_to_name(index, item);
         let with_owner = owner.map(|owner| query::naming_owner(index, &item.owner, owner));
         uses_of(index, item, id)
+            .filter(|[_, holder_at, _]| *holder_at != crate::index::NO_HOLDER)
             .filter_map(|[file_at, holder_at, _]| {
                 let file_at = usize::try_from(file_at).ok()?;
                 let path = index.files.get(file_at)?.path.as_str();
-                let elsewhere =
-                    self.stale.contains(path) || self.unseen.iter().any(|unseen| unseen == path);
-                (elsewhere && holder_at != crate::index::NO_HOLDER)
-                    .then_some((file_at, usize::try_from(holder_at).ok()?))
+                let holder_at = usize::try_from(holder_at).ok()?;
+                let in_macro = index
+                    .files
+                    .get(file_at)
+                    .and_then(|file| file.items.get(holder_at))
+                    .is_some_and(in_a_macro);
+                let elsewhere = in_macro
+                    || self.stale.contains(path)
+                    || self.unseen.iter().any(|unseen| unseen == path);
+                elsewhere.then_some((file_at, holder_at))
             })
             .filter(|at| with_owner.as_ref().is_none_or(|set| set.contains(at)))
             .collect()
@@ -509,7 +548,7 @@ impl<'a> Graph<'a> {
                 continue;
             }
             total = total.saturating_add(1);
-            if lines.len() < LIST {
+            if lines.len() < list() {
                 let short = short_path(&def_file.path, &file.path);
                 lines.push(format!(
                     "{} {short}:{}-{} {}",
@@ -531,16 +570,25 @@ impl<'a> Graph<'a> {
     }
 
     fn used_by(&self, out: &mut String, symbol: u32, item: &Item) {
-        let (holders, imports) = self.holders(symbol);
+        let (mut holders, imports) = self.holders(symbol);
+        // rust-analyzer gives two functions' own `check!` macros one symbol: each is its own.
+        let scope = query::MacroScope::of(self.view.index, item);
+        holders.retain(|at| self.in_scope(&scope, *at));
         let mut code: Vec<String> = Vec::new();
         let mut in_tests: Vec<String> = Vec::new();
         // Files changed since hydra_exact, or never loaded by rust-analyzer, answer by name
         // rather than not at all.
         let by_name = self.by_name_elsewhere(item);
-        let tagged = holders
-            .iter()
-            .map(|at| (*at, ""))
-            .chain(by_name.iter().map(|at| (*at, " · by name")));
+        let tagged = holders.iter().map(|at| (*at, "")).chain(
+            by_name.iter().filter(|at| !holders.contains(at)).map(|at| {
+                let how = if self.item(*at).is_some_and(|(_, holder)| in_a_macro(holder)) {
+                    " · by name, in a macro"
+                } else {
+                    " · by name"
+                };
+                (*at, how)
+            }),
+        );
         for (at, how) in tagged {
             let at = &at;
             let Some((file, holder)) = self.item(*at) else {
@@ -588,10 +636,10 @@ impl<'a> Graph<'a> {
             )
             .ok();
         }
-        let imports_note = if imports == 0 {
-            String::new()
-        } else {
-            format!(", {imports} imports")
+        let imports_note = match imports {
+            0 => String::new(),
+            n if item.kind == Kind::Macro => format!(", invoked {n} times outside items"),
+            n => format!(", {n} imports"),
         };
         let count = code.len().saturating_add(in_tests.len());
         if count == 0 {
@@ -612,17 +660,17 @@ impl<'a> Graph<'a> {
             "used by (exact, {count} items{tests_note}{imports_note}{stale}):"
         )
         .ok();
-        for line in code.iter().chain(in_tests.iter()).take(LIST) {
+        for line in code.iter().chain(in_tests.iter()).take(list()) {
             writeln!(out, "  {line}").ok();
         }
-        if count > LIST {
-            writeln!(out, "  · {} more", count.saturating_sub(LIST)).ok();
+        if count > list() {
+            writeln!(out, "  · {} more", count.saturating_sub(list())).ok();
         }
     }
 
     /// Tests reached through exact uses of uses, and the command that runs them.
-    fn tests(&self, out: &mut String, crates: &[query::Crate], symbol: u32) {
-        let found = self.reach_tests(symbol);
+    fn tests(&self, out: &mut String, crates: &[query::Crate], symbol: u32, at: (usize, usize)) {
+        let found = self.reach_tests(symbol, at);
         report_tests(
             out,
             &found
@@ -634,15 +682,36 @@ impl<'a> Graph<'a> {
         );
     }
 
-    /// The test entry points that reach `symbol` through exact uses of uses.
-    fn reach_tests(&self, symbol: u32) -> BTreeSet<(usize, usize)> {
+    /// The test entry points that reach `symbol` (the item at `at`) through exact uses of uses;
+    /// uses the exact layer cannot see (in macro bodies, in changed files) are walked by name.
+    fn reach_tests(&self, symbol: u32, at: (usize, usize)) -> BTreeSet<(usize, usize)> {
         let mut seen_symbols: BTreeSet<u32> = BTreeSet::from([symbol]);
         let mut frontier: Vec<u32> = vec![symbol];
         let mut found: BTreeSet<(usize, usize)> = BTreeSet::new();
+        if self.item(at).is_some_and(|(_, item)| item.test_fn) {
+            found.insert(at);
+        }
+        found.extend(query::written_tests(self.view.index, at));
+        // Where the exact walk meets uses it cannot see, the by-name walk takes over.
+        let mut by_name: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let hand_over = |from: (usize, usize), by_name: &mut BTreeSet<(usize, usize)>| {
+            if let Some((_, item)) = self.item(from) {
+                by_name.extend(self.by_name_elsewhere(item));
+            }
+        };
+        hand_over(at, &mut by_name);
+        let scope = self
+            .item(at)
+            .map(|(_, item)| query::MacroScope::of(self.view.index, item));
         for _ in 0..TEST_DEPTH {
             let mut next = Vec::new();
             for current in &frontier {
-                let (holders, _) = self.holders(*current);
+                let (mut holders, _) = self.holders(*current);
+                if *current == symbol
+                    && let Some(scope) = &scope
+                {
+                    holders.retain(|at| self.in_scope(scope, *at));
+                }
                 for at in holders {
                     let Some((_, holder)) = self.item(at) else {
                         continue;
@@ -654,6 +723,7 @@ impl<'a> Graph<'a> {
                     } else if let Some(up) = self.symbol_at(at)
                         && seen_symbols.insert(up)
                     {
+                        hand_over(at, &mut by_name);
                         next.push(up);
                     }
                     // `parse` resolves to the standard library, not to `from_str`: the trait
@@ -681,6 +751,22 @@ impl<'a> Graph<'a> {
                 break;
             }
             frontier = next;
+        }
+        let start: Vec<(usize, usize)> = by_name
+            .into_iter()
+            .filter(|at| !found.contains(at))
+            .collect();
+        for at in &start {
+            if self.item(*at).is_some_and(|(_, item)| item.test_fn) {
+                found.insert(*at);
+            }
+        }
+        for level in query::reach(self.view.index, start, TEST_DEPTH) {
+            for at in level {
+                if self.item(at).is_some_and(|(_, item)| item.test_fn) {
+                    found.insert(at);
+                }
+            }
         }
         found
     }
@@ -737,7 +823,7 @@ pub(crate) fn neighbours(
         callers.remove(&at);
         return Neighbours {
             callers,
-            tests: graph.reach_tests(symbol),
+            tests: graph.reach_tests(symbol, at),
             how: EXACT,
         };
     }
@@ -787,7 +873,8 @@ pub(crate) fn report_tests(
     writeln!(out, "tests that reach it ({how}, {count}):").ok();
     for (krate, (names, selectors)) in &by_crate {
         let package = krate.clone();
-        if names.len() <= LIST {
+        // A test a macro names by its parameter (`fn $name`) has no name to filter by.
+        if names.len() <= list() && !names.iter().any(|name| name.contains('$')) {
             let filters: Vec<&str> = names.iter().map(String::as_str).collect();
             writeln!(out, "  run: cargo test{package} -- {}", filters.join(" ")).ok();
             continue;
@@ -803,7 +890,7 @@ pub(crate) fn report_tests(
             })
             .map(String::as_str)
             .collect();
-        if all || filters.len() > LIST / 2 {
+        if all || filters.len() > list() / 2 {
             writeln!(
                 out,
                 "  run: cargo test{package}   (they span most of the crate)"
@@ -897,7 +984,7 @@ fn uses(out: &mut String, index: &Index, file: &File, item: &Item) {
                 continue;
             }
             total = total.saturating_add(1);
-            if lines.len() < LIST {
+            if lines.len() < list() {
                 lines.push(format!("{} ×{} (ambiguous)", first.name, candidates.len()));
             }
             continue;
@@ -913,7 +1000,7 @@ fn uses(out: &mut String, index: &Index, file: &File, item: &Item) {
             continue;
         }
         total = total.saturating_add(1);
-        if lines.len() < LIST {
+        if lines.len() < list() {
             let short = short_path(&def_file.path, &file.path);
             lines.push(format!(
                 "{} {short}:{}-{} {}",
@@ -984,9 +1071,11 @@ fn uses_of<'a>(index: &'a Index, item: &'a Item, id: u32) -> impl Iterator<Item 
         std::collections::HashSet::new()
     };
     let own = query::qualified_by_owner(index, item);
+    let scope = query::MacroScope::of(index, item);
     postings
         .of(id)
         .chain(by_alias)
+        .filter(move |[file, _, line]| scope.sees(*file, *line))
         // `StreamMap::new()` is no use of `Db::new`: a qualified use counts where its own type
         // qualifies it.
         .filter(move |[file, _, line]| {
@@ -1036,7 +1125,12 @@ fn used_by(out: &mut String, index: &Index, item: &Item) {
             }
             total = total.saturating_add(1);
             let Some(holder) = holder else {
-                imports = imports.saturating_add(1);
+                // A macro invoked outside any item writes items there: the invocation is a use.
+                if item.kind == Kind::Macro && holders.insert((file.path.clone(), reference_line)) {
+                    code.push(format!("{}:{reference_line} invocation", file.path));
+                } else {
+                    imports = imports.saturating_add(1);
+                }
                 continue;
             };
             let at = (
@@ -1088,8 +1182,8 @@ fn used_by(out: &mut String, index: &Index, item: &Item) {
         holders.len()
     )
     .ok();
-    let shown = holders.len().min(LIST);
-    for line in code.iter().chain(in_tests.iter()).take(LIST) {
+    let shown = holders.len().min(list());
+    for line in code.iter().chain(in_tests.iter()).take(list()) {
         writeln!(out, "  {line}").ok();
     }
     if holders.len() > shown {
@@ -1107,9 +1201,10 @@ fn used_by(out: &mut String, index: &Index, item: &Item) {
 /// them.
 fn tests(out: &mut String, index: &Index, crates: &[query::Crate], file_at: usize, item_at: usize) {
     let levels = query::reach(index, vec![(file_at, item_at)], TEST_DEPTH);
-    let found: Vec<(&File, &Item)> = levels
-        .iter()
-        .flatten()
+    let written = query::written_tests(index, (file_at, item_at));
+    let found: Vec<(&File, &Item)> = std::iter::once(&(file_at, item_at))
+        .chain(written.iter())
+        .chain(levels.iter().flatten())
         .filter_map(|(f, i)| Some((index.files.get(*f)?, query::item_at_of(index, *f, *i)?)))
         .filter(|(_, item)| item.test_fn)
         .collect();

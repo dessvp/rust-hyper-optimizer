@@ -124,3 +124,40 @@ and `tokio-rs/mini-redis` (tasks, channels, timeouts and locks to the kit's asyn
 | 86 | mini-redis | A refusal blamed the rewrite for an error in a crate that depends on code broken before | fixed in the words: the answer says such errors could not be compared, and to fix the old ones first |
 | 87 | mini-redis | No view of a `select!`'s arms and their futures | fixed: `ctx` lists each `select!` arm by arm, with tokio's documented cancel safety of its future; a workspace future is judged by what its body awaits (`read_frame`: "cancel safe (its body awaits only read_buf)", the trial's own hand check) |
 | 88 | mini-redis | The trial's full gate: `GATE FAIL · … · test ok(20) · deny FAIL` on RUSTSEC-2026-0258 (h2 behind the optional `otel` feature) | won't: the owner's dependency decision; the fast gate passes |
+
+## Round four: new code, a trait change, macro-heavy code (2026-11-22)
+
+Projects: a new kit library (a rate-limited job queue, from the scaffold), `thejpster/rust-measurements`
+(a trait with 25 impls), `rust-num/num-integer` (impls and tests written by `macro_rules!`). All three
+ended `GATE PASS`. One `hydra_rewrite` changed the 15 overriding impls of the split trait method in one
+call, and an 8-rule rewrite changed a macro and its 6 invocations.
+
+| # | Project | Finding | Status |
+|---|---|---|---|
+| 89 | measurements, num-integer | Exact answers are blind inside `macro_rules!` bodies and the tests they write: "used by (exact): nothing in the workspace" for a method the `implement_display!` macro and 6 tests call; "tests that reach it (exact): none … it owes one" for one 12 generated tests call | fixed: uses inside `macro_rules!` bodies (and in changed or unloaded files) join the exact answer by name, marked `· by name, in a macro`, and the exact test walk hands over to the by-name walk there. num-integer `IterBinomial::new`: "nothing" → 2 users, 2 tests; measurements `get_appropriate_units`: "nothing" → 5 users, 3 tests |
+| 90 | measurements | `find kind=impl Measurement`: 0 items for a trait with 25 impls | fixed: `find` matches an `impl Trait for Type` by its trait (`find Measurement --kind impl`: 0 → 26) |
+| 91 | measurements | `refs Measurement::get_appropriate_units`: "1 definitions" where 15 impls override it | fixed: `refs Trait::method` counts the impls that define it: `16 (1 + 15 in impls) definitions` |
+| 92 | measurements | `ctx … all=true` still ended "· 16 more" | fixed: `all=true` lifts every list limit in `ctx` |
+| 93 | measurements | `hydra_test` failed to build the tests on lints the project had before ("37 errors", "0 passed") right after a rewrite whose tests passed with lints capped | fixed: `hydra_test` builds with lints capped, as rewrite's test run does, and says so; the gate judges the lints |
+| 94 | measurements | A rule `pub fn $a() $b` matched 0 places and said no more | fixed: a rule that starts with a statement or item keyword (`fn`, `pub`, `for`, `let`, `impl`, …) binds runs of tokens, the last hole running through the body; and a `{…}` block is an operand of its own |
+| 95 | measurements | After an edit, "your changed items: 0 problems" was followed by ~2,000 tokens of problems that were there before | open |
+| 96 | measurements | A `hydra_edit` of a documented item duplicated its first doc lines: the replaced span started below them | open |
+| 97 | jobq | `impact` with `path:line` or `module::fn` found no item; by bare name it merged two modules' `transition` | open |
+| 98 | jobq | `impact`/`ctx` left out the bench and fuzz targets that use an item | open |
+| 99 | jobq | `map` listed the scaffold's example copies under `docs/` as live code | open |
+| 100 | jobq | `check` printed "help: try" with clippy's suggestion text missing (`or_fun_call`) | open |
+| 101 | jobq | After an edit: "1 lint problems were already there" for a problem in a brand-new item | open |
+| 102 | jobq | `insert=before/after` added blank lines around one-line `mod` items | open |
+| 103 | num-integer | Items a macro writes for many types (`impl Integer for $T`, `mod $test_mod`, tests) are not found by `find`, `ctx`, `outline` or `rename` | fixed for what a `macro_rules!` writes: each arm that reads as items, `$name` standing for a name, is indexed with the macro's places (`method $T::div_floor`, `mod $test_mod [test]`, its `#[test]` fns), marked written by the macro; a macro's ctx lists its invocations and the tests it writes |
+| 104 | num-integer | `outline` showed `test_roots!(i8, u8)` as "fn i8 [test]"; invocations in `src/lib.rs` were missing | open |
+| 105 | num-integer | `ctx path:line` inside a macro answered the whole 404-line macro instead of the fn written there | fixed: `ctx path:line` inside a macro answers the item written there (`src/lib.rs:659` → `fn test_div_mod_floor [test]`) |
+| 106 | num-integer | A rename rewrote English words in doc prose ("binomial coefficients"); a type-exact rename also renamed unrelated test fns of the same name | open |
+| 107 | num-integer | A rename plan was cut with "…" and had no way to see it all | open |
+| 108 | num-integer | `check path=.`: "no deprecated problem under ." where there are 210 | fixed: `.`, `./` and an absolute path inside the repository mean what the index means |
+| 109 | num-integer, sqlparser | Shapes `×210 $a`: a shape that is only a hole cannot be used as a rule | open |
+| 110 | num-integer | `i8::max_value() ==>> i8::MAX` "left for you: matched inside a larger expression": a path cannot change what an expression means | fixed: a pattern with a call (`name(…)`) is an expression, not a type, so a method, range or comparison after it no longer looks like a path going on |
+| 111 | num-integer | An unbound `$U` in a replacement was written out as text; `$$` was undocumented | fixed: an unbound `$U` in a replacement is refused with the fix; `$$T` is the text `$T` in patterns and replacements |
+| 112 | num-integer | Statement and item patterns (`for`, `fn`) matched nothing inside macro bodies, while expressions there do | fixed with 94 (the same rule shapes, inside macro bodies too) |
+| 113 | num-integer | The gate said "lint FAIL" with 60 lint lines where the cause was E0554 (`#![feature]` on stable) | fixed: the gate's answer starts with the compile errors, placed, when there are any (`the code does not compile (n errors): the lint step stops here`) |
+| 114 | num-integer | `check` kept answering a stale `--locked` error after `Cargo.lock` changed | fixed: the clippy cache key also holds `Cargo.lock`, the toolchain file and `.cargo/config.toml`, which the tree may not track |
+| 115 | measurements | `gate fix=true`: clippy's own fix raised `neg_cmp_op_on_partial_ord` from 2 to 36 (the total fell 733 to 212) | open |

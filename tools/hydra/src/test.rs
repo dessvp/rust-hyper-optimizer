@@ -89,15 +89,15 @@ fn execute(repo: &Path, commands: &[Vec<String>], started: Instant) -> Result<St
     let mut failures: Vec<Failure> = Vec::new();
     let mut broken: Vec<String> = Vec::new();
     for args in commands {
-        let output = std::process::Command::new("cargo")
-            .current_dir(repo)
+        // Lints capped: a lint the project had before is the gate's to judge, not a reason the
+        // tests cannot run.
+        let output = crate::rewrite::lints_capped(repo)?
             .arg("test")
             .args(args.iter().take_while(|a| *a != "--"))
             // The targets the gate's test step runs, so the counts are the gate's; doc tests
             // are the gate's own step.
             .args(["--all-targets", "--no-fail-fast", "--message-format=json", "-q"])
             .args(args.iter().skip_while(|a| *a != "--"))
-            .stdin(std::process::Stdio::null())
             .output()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         broken.extend(
@@ -141,7 +141,7 @@ fn execute(repo: &Path, commands: &[Vec<String>], started: Instant) -> Result<St
     }
     writeln!(
         out,
-        "tests: {} passed, {} failed, {} ignored (all targets, as the gate counts them; doc tests run in the gate) · {} {}",
+        "tests: {} passed, {} failed, {} ignored (all targets, as the gate counts them, built with lints capped; doc tests run in the gate) · {} {}",
         total.passed,
         total.failed,
         total.ignored,

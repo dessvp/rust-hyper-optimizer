@@ -116,6 +116,10 @@ pub(crate) struct Item {
     /// The name a proc macro is invoked by when it is not the function's own:
     /// `#[proc_macro_derive(EnumTryAs)] fn enum_try_as` is used wherever `EnumTryAs` is derived.
     pub(crate) alias: String,
+    /// The `macro_rules!` whose body writes this item (`impl Integer for $T` in
+    /// `impl_integer_for_isize!`); empty for an item written by hand. rust-analyzer sees no
+    /// uses inside a macro body, so such items and their uses answer by name.
+    pub(crate) written_by: String,
 }
 
 impl Item {
@@ -1052,6 +1056,7 @@ impl Collector<'_> {
             head,
             signature,
             alias: String::new(),
+            written_by: String::new(),
         });
         at
     }
@@ -1201,6 +1206,46 @@ impl Collector<'_> {
     }
 
     /// Runs `inside` with `item` as the current item and the test flag raised if `test`.
+    /// The arms of a `macro_rules!`: each transcriber that reads as items, once its `$name`s
+    /// stand for names and its `$( … )*` for one repetition, is indexed as those items (`impl
+    /// Integer for $T { fn div_floor … }`, `mod $test_mod { #[test] fn … }`), with the places
+    /// the macro gives them; any other transcriber's identifiers are uses. Matchers name no
+    /// item and use nothing.
+    fn macro_rules_body(&mut self, stream: &TokenStream) {
+        let trees: Vec<TokenTree> = stream.clone().into_iter().collect();
+        let mut at = 0_usize;
+        while let Some(tree) = trees.get(at) {
+            let arrow = matches!(tree, TokenTree::Punct(p) if p.as_char() == '=')
+                && matches!(trees.get(at.saturating_add(1)), Some(TokenTree::Punct(p)) if p.as_char() == '>');
+            if !arrow {
+                at = at.saturating_add(1);
+                continue;
+            }
+            at = at.saturating_add(2);
+            let Some(TokenTree::Group(body)) = trees.get(at) else {
+                continue;
+            };
+            let mut params = std::collections::BTreeSet::new();
+            let substituted = substitute(&body.stream(), &mut params);
+            let first = self.items.len();
+            match syn::parse2::<syn::File>(substituted) {
+                Ok(file) if !file.items.is_empty() => {
+                    self.visit_file(&file);
+                    for item in self.items.iter_mut().skip(first) {
+                        if params.contains(&item.owner) {
+                            item.owner.insert(0, '$');
+                        }
+                        if params.contains(&item.name) {
+                            item.name.insert(0, '$');
+                        }
+                    }
+                }
+                _ => self.tokens(&body.stream()),
+            }
+            at = at.saturating_add(1);
+        }
+    }
+
     fn within(&mut self, item: u32, test: bool, inside: impl FnOnce(&mut Self)) {
         let (current, was_test) = (self.current, self.test);
         self.current = Some(item);
@@ -1510,13 +1555,29 @@ impl<'ast> Visit<'ast> for Collector<'_> {
                 ident.span(),
                 end,
             );
-            self.within(at, false, |this| this.tokens(&node.mac.tokens));
+            let first = self.items.len();
+            self.within(at, false, |this| this.macro_rules_body(&node.mac.tokens));
+            let macro_name = ident.to_string();
+            let written: Vec<(Kind, String)> = self
+                .items
+                .iter_mut()
+                .skip(first)
+                .map(|item| {
+                    item.written_by.clone_from(&macro_name);
+                    (item.kind, item.name.clone())
+                })
+                .collect();
             // A type the macro writes by a literal name (`pub enum Keyword { … }`, not
-            // `enum $name`) exists: it is an item, found where the macro defines it.
-            for (kind, name) in written_types(&node.mac.tokens) {
+            // `enum $name`) exists: it is an item, found where the macro defines it. One
+            // written in an arm that reads as items is already recorded there.
+            for (kind, name) in written_types(&node.mac.tokens)
+                .into_iter()
+                .filter(|found| !written.contains(found))
+            {
                 self.record(kind, name, String::new(), true, false, ident.span(), end);
                 if let Some(item) = self.items.last_mut() {
                     item.signature = format!("written by macro_rules! {ident}");
+                    item.written_by.clone_from(&macro_name);
                 }
             }
         } else if let Ok(inner) = syn::parse2::<syn::File>(node.mac.tokens.clone()) {
@@ -1642,6 +1703,59 @@ impl<'ast> Visit<'ast> for Collector<'_> {
 
 /// The types a `macro_rules!` body names literally: `enum Keyword`, `struct Span`, never
 /// `enum $name`.
+/// A transcriber read as code: `$name` is the name `name` (recorded in `params`), `$crate`
+/// is `crate`, and `$( … ) sep op` is its contents once. Every token keeps its place.
+fn substitute(
+    stream: &TokenStream,
+    params: &mut std::collections::BTreeSet<String>,
+) -> TokenStream {
+    let trees: Vec<TokenTree> = stream.clone().into_iter().collect();
+    let mut out: Vec<TokenTree> = Vec::with_capacity(trees.len());
+    let mut at = 0_usize;
+    while let Some(tree) = trees.get(at) {
+        let next = at.saturating_add(1);
+        match (tree, trees.get(next)) {
+            (TokenTree::Punct(dollar), Some(TokenTree::Ident(name))) if dollar.as_char() == '$' => {
+                if name != "crate" {
+                    params.insert(name.to_string());
+                }
+                out.push(TokenTree::Ident(name.clone()));
+                at = next.saturating_add(1);
+            }
+            (TokenTree::Punct(dollar), Some(TokenTree::Group(group)))
+                if dollar.as_char() == '$'
+                    && group.delimiter() == proc_macro2::Delimiter::Parenthesis =>
+            {
+                out.extend(substitute(&group.stream(), params));
+                at = next.saturating_add(1);
+                // The separator, if any, and the repetition operator.
+                for _ in 0..2 {
+                    match trees.get(at) {
+                        Some(TokenTree::Punct(op)) if matches!(op.as_char(), '*' | '+' | '?') => {
+                            at = at.saturating_add(1);
+                            break;
+                        }
+                        Some(TokenTree::Punct(_)) => at = at.saturating_add(1),
+                        _ => break,
+                    }
+                }
+            }
+            (TokenTree::Group(group), _) => {
+                let mut inner =
+                    proc_macro2::Group::new(group.delimiter(), substitute(&group.stream(), params));
+                inner.set_span(group.span());
+                out.push(TokenTree::Group(inner));
+                at = next;
+            }
+            _ => {
+                out.push(tree.clone());
+                at = next;
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
 fn written_types(stream: &TokenStream) -> Vec<(Kind, String)> {
     let mut found = Vec::new();
     let trees: Vec<TokenTree> = stream.clone().into_iter().collect();
@@ -1742,7 +1856,7 @@ impl MacroEnd for syn::Macro {
 //
 // A string is `len u32, bytes`; an item of `u32::MAX` means "outside every item".
 
-const MAGIC: &[u8; 8] = b"HYDRAIX4";
+const MAGIC: &[u8; 8] = b"HYDRAIX5";
 
 /// What the stored index was built by: a hash of this file's own source. Any change to what
 /// is parsed or how it is stored makes every stored index stale, without a version to bump.
@@ -1860,6 +1974,7 @@ fn store(
             out.text(&item.owner);
             out.text(&item.signature);
             out.text(&item.alias);
+            out.text(&item.written_by);
         }
         out.count(file.refs.len());
         for reference in file.refs.iter() {
@@ -1985,6 +2100,7 @@ fn decode_file(
             owner: input.text()?,
             signature: input.text()?,
             alias: input.text()?,
+            written_by: input.text()?,
         });
     }
     let count = input.count()?;
@@ -2159,6 +2275,38 @@ mod tests {
             .is_none()
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn items_a_macro_rules_body_writes_are_found_with_their_places() {
+        let source = "macro_rules! imp {\n    ($T:ty, $m:ident) => {\n        impl Integer for $T {\n            fn div_floor(&self) -> Self {\n                *self\n            }\n        }\n        #[cfg(test)]\n        mod $m {\n            #[test]\n            fn floors() {\n                assert_eq!(Integer::div_floor(&1), 1);\n            }\n        }\n    };\n}\n";
+        let (file, names) = parse_with_names("src/lib.rs", source, 0, 0);
+        let method = file.items.iter().find(|i| i.name == "div_floor").unwrap();
+        assert_eq!(
+            (
+                method.kind,
+                method.owner.as_str(),
+                method.start,
+                method.end,
+                method.written_by.as_str()
+            ),
+            (Kind::Method, "$T", 4, 6, "imp")
+        );
+        let module = file.items.iter().find(|i| i.kind == Kind::Mod).unwrap();
+        assert_eq!((module.name.as_str(), module.test), ("$m", true));
+        let test = file.items.iter().find(|i| i.name == "floors").unwrap();
+        assert!(test.test_fn);
+        // The call inside the written test belongs to the test.
+        let id = u32::try_from(names.iter().position(|n| n == "div_floor").unwrap()).unwrap();
+        let call = file
+            .refs
+            .iter()
+            .find(|r| r.name == id && r.line == 12)
+            .unwrap();
+        assert_eq!(
+            file.items[usize::try_from(call.item.unwrap()).unwrap()].name,
+            "floors"
+        );
     }
 
     #[test]

@@ -39,7 +39,22 @@ impl Options {
         self.path
             .as_deref()
             .map(|prefix| prefix.trim_start_matches("./"))
-            .is_none_or(|prefix| file.path.starts_with(prefix))
+            .is_none_or(|prefix| prefix == "." || file.path.starts_with(prefix))
+    }
+}
+
+/// A path as the index names files: relative to the repository, `.` and `./` the whole of it,
+/// an absolute path inside the repository made relative.
+pub(crate) fn relative(repo: &Path, path: &str) -> String {
+    let inside = Path::new(path).strip_prefix(repo).map_or_else(
+        |_| path.to_owned(),
+        |rest| rest.to_string_lossy().into_owned(),
+    );
+    let inside = inside.trim_start_matches("./").trim_start_matches('/');
+    if inside == "." {
+        String::new()
+    } else {
+        inside.to_owned()
     }
 }
 
@@ -148,6 +163,19 @@ pub(crate) fn matches(item: &Item, query: &str) -> bool {
     }
 }
 
+/// What `find` matches: [`matches`], and an `impl Trait for Type` by its trait too
+/// (`find Measurement --kind impl` lists the trait's impls; `~Measurement for` the same).
+fn found(item: &Item, query: &str) -> bool {
+    if item.kind == Kind::Impl && !item.owner.is_empty() {
+        let label = format!("{} for {}", item.owner, item.name);
+        if let Some(text) = query.strip_prefix('~') {
+            return label.to_lowercase().contains(&text.to_lowercase());
+        }
+        return item.name == query || item.owner == query || label == query;
+    }
+    matches(item, query)
+}
+
 pub(crate) fn item_line(file: &File, item: &Item) -> String {
     let visibility = if item.public { "pub " } else { "" };
     let test = if item.test { " [test]" } else { "" };
@@ -177,7 +205,7 @@ pub(crate) fn find(
     for (file, item) in index.items() {
         if options.keeps(file)
             && options.kind.is_none_or(|kind| kind == item.kind)
-            && matches(item, query)
+            && found(item, query)
         {
             count = count.saturating_add(1);
             if budget.take() {
@@ -230,6 +258,33 @@ pub(crate) fn refs(
         .items()
         .filter(|(_, item)| matches(item, query))
         .count();
+    // `Trait::method`: the impls that define it count too.
+    let in_impls = match query.rsplit_once("::") {
+        Some((owner, method)) => index
+            .files
+            .iter()
+            .enumerate()
+            .flat_map(|(file_at, file)| {
+                file.items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| {
+                        item.kind == Kind::Method && item.name == method && item.owner != owner
+                    })
+                    .map(move |(item_at, _)| (file_at, item_at))
+            })
+            .filter(|at| trait_of(&index, *at) == Some(owner))
+            .count(),
+        None => 0,
+    };
+    let definitions = if in_impls == 0 {
+        definitions.to_string()
+    } else {
+        format!(
+            "{} ({definitions} + {in_impls} in impls)",
+            definitions.saturating_add(in_impls)
+        )
+    };
     let wanted = index.id(name);
     let mut out = String::new();
     let mut budget = Budget::new(options.budget);
@@ -459,6 +514,78 @@ pub(crate) fn impact(
     Ok(out)
 }
 
+/// Where a `macro_rules!` can be invoked: one defined inside a function is that function's
+/// alone (a test's own `check!`), and a function or file with its own macro of that name
+/// invokes its own from where it is defined. Any other item is visible everywhere.
+pub(crate) struct MacroScope {
+    own: Option<(u32, u32, u32)>,
+    others: Vec<(u32, u32, u32)>,
+}
+
+impl MacroScope {
+    pub(crate) fn of(index: &Index, item: &Item) -> Self {
+        let none = Self {
+            own: None,
+            others: Vec::new(),
+        };
+        if item.kind != Kind::Macro {
+            return none;
+        }
+        let local = |file_at: usize, macro_item: &Item| -> Option<(u32, u32, u32)> {
+            let file = index.files.get(file_at)?;
+            let body = file
+                .items
+                .iter()
+                .filter(|outer| {
+                    matches!(outer.kind, Kind::Fn | Kind::Method)
+                        && outer.start <= macro_item.start
+                        && macro_item.end <= outer.end
+                })
+                .min_by_key(|outer| outer.end.saturating_sub(outer.start))?;
+            Some((u32::try_from(file_at).ok()?, macro_item.start, body.end))
+        };
+        let mut scope = none;
+        // Every macro of that name, test code's included (the definitions table leaves those out).
+        let same = index.files.iter().enumerate().flat_map(|(file_at, file)| {
+            file.items
+                .iter()
+                .filter(|other| other.kind == Kind::Macro && other.name == item.name)
+                .map(move |other| (file_at, other))
+        });
+        for (file_at, other) in same {
+            if other == item {
+                scope.own = local(file_at, other);
+            } else {
+                // Another file's or function's macro of that name is what is invoked there,
+                // from its definition on.
+                let whole = u32::try_from(file_at)
+                    .ok()
+                    .map(|file| (file, other.start, u32::MAX));
+                scope.others.extend(local(file_at, other).or(whole));
+            }
+        }
+        scope
+    }
+
+    /// Whether an item spanning `start..=end` of file `file` can invoke the macro.
+    pub(crate) fn sees_item(&self, file: u32, start: u32, end: u32) -> bool {
+        let overlaps = |&(f, from, to): &(u32, u32, u32)| f == file && start <= to && from <= end;
+        let within = |&(f, from, to): &(u32, u32, u32)| f == file && from <= start && end <= to;
+        self.own
+            .as_ref()
+            .map_or_else(|| !self.others.iter().any(within), overlaps)
+    }
+
+    /// Whether a use at `line` of file `file` can invoke the macro.
+    pub(crate) fn sees(&self, file: u32, line: u32) -> bool {
+        let line = line & !index::MARKS;
+        let inside = |&(f, start, end): &(u32, u32, u32)| f == file && start <= line && line <= end;
+        self.own
+            .as_ref()
+            .map_or_else(|| !self.others.iter().any(inside), inside)
+    }
+}
+
 /// The items that use the `start` items, and what uses those, one level per step, up to
 /// `depth` steps. Tests end a path: nothing calls a test.
 pub(crate) fn reach(
@@ -524,11 +651,13 @@ pub(crate) fn reach(
                 HashSet::new()
             };
             let own = qualified_by_owner(index, item);
+            let scope = MacroScope::of(index, item);
             let uses = postings
                 .of(id)
                 .filter(|[file, _, line]| {
                     !free || (line & index::METHOD_CALL == 0 && !shadowing.contains(file))
                 })
+                .filter(|[file, _, line]| scope.sees(*file, *line))
                 // `StreamMap::new()` is no use of `Db::new`.
                 .filter(|[file, _, line]| {
                     line & index::QUALIFIED == 0
@@ -997,6 +1126,28 @@ fn dependency_names(manifest: &str) -> BTreeSet<String> {
         }
     }
     names
+}
+
+/// The tests a `macro_rules!` writes: the test entry points inside its body.
+pub(crate) fn written_tests(
+    index: &Index,
+    (file_at, item_at): (usize, usize),
+) -> Vec<(usize, usize)> {
+    let Some(file) = index.files.get(file_at) else {
+        return Vec::new();
+    };
+    let Some(item) = file.items.get(item_at) else {
+        return Vec::new();
+    };
+    if item.kind != Kind::Macro {
+        return Vec::new();
+    }
+    file.items
+        .iter()
+        .enumerate()
+        .filter(|(_, inner)| inner.test_fn && item.start <= inner.start && inner.end <= item.end)
+        .map(|(at, _)| (file_at, at))
+        .collect()
 }
 
 #[cfg(test)]

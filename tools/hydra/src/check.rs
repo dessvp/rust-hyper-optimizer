@@ -192,7 +192,8 @@ fn scope(repo: &Path, base: Option<&str>, focus: &Focus, index: Option<&Index>) 
         }));
     }
     if let Some(path) = focus.path.as_deref() {
-        let path = path.trim_start_matches("./");
+        let path = crate::query::relative(repo, path);
+        let path = path.as_str();
         if path.contains(".rs:") {
             return Err(Error::usage(&format!(
                 "{path} is an item, not a path: check it with target={path}"
@@ -563,7 +564,26 @@ fn clippy_cached(
 ) -> Result<(String, String, bool)> {
     // RUSTFLAGS changes what clippy sees without changing a file.
     let flags = std::env::var("RUSTFLAGS").unwrap_or_default();
-    let key = format!("{tree} {} | {flags}", args.join(" "));
+    // Files cargo reads that the tree may not track (a library's ignored `Cargo.lock`).
+    let unseen: Vec<String> = [
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        "rust-toolchain",
+        ".cargo/config.toml",
+    ]
+    .iter()
+    .filter_map(|name| {
+        let meta = std::fs::metadata(repo.join(name)).ok()?;
+        let modified = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        Some(format!("{name}:{}:{modified}", meta.len()))
+    })
+    .collect();
+    let key = format!("{tree} {} | {flags} | {}", args.join(" "), unseen.join(" "));
     let name = format!(
         "clippy-{}.cache",
         blake3::hash(args.join(" ").as_bytes())

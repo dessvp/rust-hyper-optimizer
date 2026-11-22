@@ -1411,14 +1411,20 @@ fn finalize_only(stderr: &str) -> bool {
 }
 
 fn cargo(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
-    Ok(std::process::Command::new("cargo")
+    Ok(lints_capped(repo)?.args(args).output()?)
+}
+
+/// A `cargo` run in `repo` that builds with lints capped, in hydra's own target directory:
+/// whether code compiles and tests pass, not what the gate's lints say of it.
+pub(crate) fn lints_capped(repo: &Path) -> Result<std::process::Command> {
+    let mut command = std::process::Command::new("cargo");
+    command
         .current_dir(repo)
-        .args(args)
         .env("RUSTC_WORKSPACE_WRAPPER", wrapper()?)
         .env(CAP_LINTS, "1")
         .env("CARGO_TARGET_DIR", verify_dir(repo))
-        .stdin(std::process::Stdio::null())
-        .output()?)
+        .stdin(std::process::Stdio::null());
+    Ok(command)
 }
 
 /// `test <name> ... FAILED`, or under `-q` the `---- <name> stdout ----` block of a failure.
@@ -2263,7 +2269,52 @@ fn parse_rule(rule: &str) -> Result<(Vec<Pat>, String)> {
             "a pattern that is only a placeholder matches everything",
         ));
     }
-    Ok((pattern, replacement.trim().to_owned()))
+    let replacement = replacement.trim().to_owned();
+    let mut bound = std::collections::BTreeSet::new();
+    holes(&pattern, &mut bound);
+    if let Some(unbound) = placeholders(&replacement)
+        .into_iter()
+        .find(|name| !bound.contains(name))
+    {
+        return Err(Error::usage(&format!(
+            "the replacement names ${unbound}, which the pattern does not bind; write $${unbound} for the text ${unbound} (a macro's own placeholder)"
+        )));
+    }
+    Ok((pattern, replacement))
+}
+
+/// The names of a pattern's placeholders.
+fn holes(pattern: &[Pat], into: &mut std::collections::BTreeSet<String>) {
+    for part in pattern {
+        match part {
+            Pat::Hole(name) => {
+                into.insert(name.clone());
+            }
+            Pat::Group(_, inner) => holes(inner, into),
+            Pat::Word(_) | Pat::Punct(_) | Pat::Literal(_) => {}
+        }
+    }
+}
+
+/// The `$name`s of a replacement, `$$name` (the text `$name`) left out.
+fn placeholders(replacement: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut tail = replacement;
+    while let Some(at) = tail.find('$') {
+        let after = tail.get(at.saturating_add(1)..).unwrap_or("");
+        if let Some(escaped) = after.strip_prefix('$') {
+            tail = escaped;
+            continue;
+        }
+        let len = after
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        if len > 0 {
+            names.push(after.get(..len).unwrap_or("").to_owned());
+        }
+        tail = after.get(len..).unwrap_or("");
+    }
+    names
 }
 
 fn pats(stream: TokenStream) -> Vec<Pat> {
@@ -2274,6 +2325,18 @@ fn pats(stream: TokenStream) -> Vec<Pat> {
         let next = at.saturating_add(1);
         match tree {
             TokenTree::Punct(punct) if punct.as_char() == '$' => {
+                // `$$T` is the text `$T` of a macro body, not a placeholder.
+                if let Some(TokenTree::Punct(second)) = trees.get(next)
+                    && second.as_char() == '$'
+                {
+                    out.push(Pat::Punct('$'));
+                    at = next.saturating_add(1);
+                    if let Some(TokenTree::Ident(name)) = trees.get(at) {
+                        out.push(Pat::Word(name.to_string()));
+                        at = at.saturating_add(1);
+                    }
+                    continue;
+                }
                 if let Some(TokenTree::Ident(name)) = trees.get(next) {
                     out.push(Pat::Hole(name.to_string()));
                     at = next.saturating_add(1);
@@ -2332,10 +2395,14 @@ fn find_all(
             pattern,
             &mut bound,
             source,
+            is_statement(pattern),
         )
         .filter(|used| *used > 0);
         if let Some(used) = found {
-            let alone = if is_type_like(pattern) {
+            // A statement or an item is whole by its keyword; no precedence applies to it.
+            let alone = if is_statement(pattern) {
+                true
+            } else if is_type_like(pattern) {
                 stands_alone_as_type(tokens, at, used)
             } else {
                 stands_alone(tokens, at, used)
@@ -2350,12 +2417,14 @@ fn find_all(
                 let with = fill(replacement, &bound, source);
                 // The replacement must fit where the match stood: one that binds more loosely
                 // (`y * 2` becoming `y + y` in `x - y * 2`) is put in parentheses.
-                let with =
-                    if is_type_like(pattern) || fits(tokens, at, used, binding_of_text(&with)) {
-                        with
-                    } else {
-                        format!("({with})")
-                    };
+                let with = if is_statement(pattern)
+                    || is_type_like(pattern)
+                    || fits(tokens, at, used, binding_of_text(&with))
+                {
+                    with
+                } else {
+                    format!("({with})")
+                };
                 out.push((first.start, last.end, with));
                 at = at.saturating_add(used);
                 continue;
@@ -2377,15 +2446,42 @@ fn find_all(
     }
 }
 
+/// A rule that starts with a keyword of a statement or an item (`for $x in $r $b`, `pub fn
+/// $a() $b`): its holes stand for runs of tokens, not single operands.
+fn is_statement(pattern: &[Pat]) -> bool {
+    const STARTS: [&str; 21] = [
+        "for", "while", "loop", "if", "let", "fn", "pub", "impl", "struct", "enum", "trait", "mod",
+        "use", "const", "static", "type", "match", "return", "unsafe", "async", "#",
+    ];
+    match pattern.first() {
+        Some(Pat::Word(word)) => STARTS.contains(&word.as_str()),
+        Some(Pat::Punct('#')) => true,
+        _ => false,
+    }
+}
+
 /// A pattern with no operator of an expression (`JoinHandle<()>`, `Arc<Mutex<$t>>`,
 /// `std::sync::Mutex`): a type or a path. `<` and `>` there are brackets, not comparisons, so
 /// precedence does not apply, and such a rule applies inside types too.
 fn is_type_like(pattern: &[Pat]) -> bool {
-    pattern.iter().all(|part| match part {
-        Pat::Punct(c) => matches!(c, '<' | '>' | ':' | ',' | '\'' | '&'),
-        Pat::Group(_, inner) => is_type_like(inner),
-        Pat::Hole(_) | Pat::Word(_) | Pat::Literal(_) => true,
-    })
+    // `name(…)` and `name[…]` are a call and an index, never a type (but `Fn(A)` is one).
+    let call = pattern.windows(2).any(|pair| match pair {
+        [
+            Pat::Word(word),
+            Pat::Group(Delimiter::Parenthesis | Delimiter::Bracket, _),
+        ] => !matches!(word.as_str(), "Fn" | "FnMut" | "FnOnce" | "fn"),
+        [
+            Pat::Hole(_) | Pat::Group(..),
+            Pat::Group(Delimiter::Parenthesis | Delimiter::Bracket, _),
+        ] => true,
+        _ => false,
+    });
+    !call
+        && pattern.iter().all(|part| match part {
+            Pat::Punct(c) => matches!(c, '<' | '>' | ':' | ',' | '\'' | '&'),
+            Pat::Group(_, inner) => is_type_like(inner),
+            Pat::Hole(_) | Pat::Word(_) | Pat::Literal(_) => true,
+        })
 }
 
 /// A type or path match stands alone when it does not continue a path or a field before it
@@ -2687,20 +2783,45 @@ fn matches(
     pattern: &[Pat],
     bound: &mut BTreeMap<String, (usize, usize)>,
     source: &str,
+    loose: bool,
 ) -> Option<usize> {
     let Some((first, rest)) = pattern.split_first() else {
         return Some(0);
     };
     match first {
         Pat::Hole(name) => {
-            // An operand only: the run stops at the first token an operand cannot contain.
-            let longest = operand_run(tokens);
-            // At the end of the pattern the whole operand; inside it the shortest run that lets
-            // the rest match. A repeated name must match the same text.
-            let lengths: Vec<usize> = if rest.is_empty() {
-                (longest > 0).then_some(longest).into_iter().collect()
+            let lengths: Vec<usize> = if loose {
+                // A statement or item rule: a hole takes a run of tokens short of a `;` and of
+                // the first `{…}` (a body), the longest that lets the rest match; the last one
+                // runs to the `;` or through that body.
+                let to_semi = tokens
+                    .iter()
+                    .position(|tok| matches!(&tok.tree, TokenTree::Punct(p) if p.as_char() == ';'))
+                    .unwrap_or(tokens.len());
+                let body = tokens.iter().take(to_semi).position(|tok| {
+                    matches!(&tok.tree, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace)
+                });
+                if rest.is_empty() {
+                    let len = body.map_or(to_semi, |at| at.saturating_add(1));
+                    (len > 0).then_some(len).into_iter().collect()
+                } else {
+                    let longest = body.map_or(to_semi, |at| at.max(1));
+                    (1..=longest).rev().collect()
+                }
             } else {
-                (1..=longest).collect()
+                // An operand only: the run stops at the first token an operand cannot
+                // contain; a `{…}` block is an operand of its own.
+                let longest = match tokens.first().map(|tok| &tok.tree) {
+                    Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => 1,
+                    _ => operand_run(tokens),
+                };
+                // At the end of the pattern the whole operand; inside it the shortest run that
+                // lets the rest match. A repeated name must match the same text.
+                if rest.is_empty() {
+                    (longest > 0).then_some(longest).into_iter().collect()
+                } else {
+                    (1..=longest).collect()
+                }
             };
             for len in lengths {
                 let (Some(head), Some(last)) = (tokens.first(), tokens.get(len.saturating_sub(1)))
@@ -2720,6 +2841,7 @@ fn matches(
                     rest,
                     &mut tried,
                     source,
+                    loose,
                 ) {
                     *bound = tried;
                     return Some(len.saturating_add(used));
@@ -2729,10 +2851,10 @@ fn matches(
         }
         Pat::Word(_) | Pat::Punct(_) | Pat::Literal(_) | Pat::Group(..) => {
             let (tok, after) = tokens.split_first()?;
-            if !same(tok, first, bound, source) {
+            if !same(tok, first, bound, source, loose) {
                 return None;
             }
-            matches(after, rest, bound, source).map(|used| used.saturating_add(1))
+            matches(after, rest, bound, source, loose).map(|used| used.saturating_add(1))
         }
     }
 }
@@ -2788,7 +2910,13 @@ fn operand_run(tokens: &[Tok]) -> usize {
     at
 }
 
-fn same(tok: &Tok, pat: &Pat, bound: &mut BTreeMap<String, (usize, usize)>, source: &str) -> bool {
+fn same(
+    tok: &Tok,
+    pat: &Pat,
+    bound: &mut BTreeMap<String, (usize, usize)>,
+    source: &str,
+    loose: bool,
+) -> bool {
     match (&tok.tree, pat) {
         (TokenTree::Ident(ident), Pat::Word(word)) => ident == word,
         (TokenTree::Punct(punct), Pat::Punct(c)) => punct.as_char() == *c,
@@ -2810,7 +2938,7 @@ fn same(tok: &Tok, pat: &Pat, bound: &mut BTreeMap<String, (usize, usize)>, sour
                 bound.insert(name.clone(), (start, end));
                 return true;
             }
-            matches(&tok.inner, inner, bound, source) == Some(tok.inner.len())
+            matches(&tok.inner, inner, bound, source, loose) == Some(tok.inner.len())
         }
         _ => false,
     }
@@ -2850,6 +2978,12 @@ fn fill(replacement: &str, bound: &BTreeMap<String, (usize, usize)>, source: &st
     while let Some(at) = rest.find('$') {
         out.push_str(rest.get(..at).unwrap_or(""));
         let after = rest.get(at.saturating_add(1)..).unwrap_or("");
+        // `$$T` writes the text `$T`.
+        if let Some(escaped) = after.strip_prefix('$') {
+            out.push('$');
+            rest = escaped;
+            continue;
+        }
         let len = after
             .find(|c: char| !(c.is_alphanumeric() || c == '_'))
             .unwrap_or(after.len());
@@ -2907,6 +3041,44 @@ mod tests {
         }
         out.push_str(source.get(cursor..).unwrap());
         out
+    }
+
+    #[test]
+    fn statement_and_item_rules_take_runs_and_bodies() {
+        let source = "mod m {\n    pub fn a() -> u8 { 1 }\n    pub fn b() {}\n}\nfn f() { for x in 0..3 { g(x); } }\n";
+        assert_eq!(
+            apply("pub fn $a() $b ==>> fn $a() $b", source),
+            "mod m {\n    fn a() -> u8 { 1 }\n    fn b() {}\n}\nfn f() { for x in 0..3 { g(x); } }\n"
+        );
+        assert_eq!(
+            apply("for $x in $r $b ==>> for $x in ($r).rev() $b", source),
+            "mod m {\n    pub fn a() -> u8 { 1 }\n    pub fn b() {}\n}\nfn f() { for x in (0..3).rev() { g(x); } }\n"
+        );
+    }
+
+    #[test]
+    fn a_call_is_whole_before_a_method_a_range_or_a_comparison() {
+        let source = "fn f(x: i8) { let c = i8::max_value().abs(); let g = i8::max_value()..2; if i8::max_value() > x {} }\n";
+        assert_eq!(
+            apply("i8::max_value() ==>> i8::MAX", source),
+            "fn f(x: i8) { let c = i8::MAX.abs(); let g = i8::MAX..2; if i8::MAX > x {} }\n"
+        );
+    }
+
+    #[test]
+    fn a_macro_placeholder_is_written_with_two_dollars_and_an_unbound_one_is_refused() {
+        let source = "macro_rules! m { ($t:ty) => { impl X for $t {} }; }\n";
+        assert_eq!(
+            apply("impl X for $$t ==>> impl X for $$t where $$t: Copy", source),
+            "macro_rules! m { ($t:ty) => { impl X for $t where $t: Copy {} }; }\n"
+        );
+        let refused = parse_rule("impl X for $t ==>> impl X for $U")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("$U, which the pattern does not bind"),
+            "{refused}"
+        );
     }
 
     #[test]
