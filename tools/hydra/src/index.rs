@@ -156,10 +156,17 @@ pub(crate) struct Ref {
 /// No line or column reaches it.
 pub(crate) const METHOD_CALL: u32 = 1 << 31;
 
+/// The bit that marks a use qualified by a type, `Q::name`: it is `Q`'s `name`, and a combined
+/// `Q::name` use stands at the same place.
+pub(crate) const QUALIFIED: u32 = 1 << 30;
+
+/// Both marks: what to clear to read a line or a column as a number.
+pub(crate) const MARKS: u32 = METHOD_CALL | QUALIFIED;
+
 impl Ref {
     /// The column, without the method-call mark.
     pub(crate) fn col(&self) -> u32 {
-        self.column & !METHOD_CALL
+        self.column & !MARKS
     }
 }
 
@@ -429,7 +436,7 @@ impl Postings {
                     .and_then(|at| entries.get_mut(at))
                 {
                     // The posting's line carries the method-call mark in its top bit.
-                    let line = reference.line | (reference.column & METHOD_CALL);
+                    let line = reference.line | (reference.column & MARKS);
                     *slot = [file_at, reference.item.unwrap_or(NO_HOLDER), line];
                 }
                 *next = next.saturating_add(1);
@@ -1081,13 +1088,29 @@ impl Collector<'_> {
         self.reference_as(ident, METHOD_CALL);
     }
 
+    /// A use recorded under another name than its identifier's, at the identifier's place.
+    fn reference_named(&mut self, name: &str, at_ident: &proc_macro2::Ident) {
+        let at = at_ident.span().start();
+        let name = self.names.intern(name);
+        let column = u32::try_from(at.column)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1)
+            & !MARKS;
+        self.refs.push(Ref {
+            name,
+            line: u32::try_from(at.line).unwrap_or(u32::MAX),
+            column,
+            item: self.current,
+        });
+    }
+
     fn reference_as(&mut self, ident: &proc_macro2::Ident, flag: u32) {
         let at = ident.span().start();
         let name = self.names.intern(&ident.to_string());
         let column = u32::try_from(at.column)
             .unwrap_or(u32::MAX)
             .saturating_add(1)
-            & !METHOD_CALL;
+            & !MARKS;
         self.refs.push(Ref {
             name,
             line: u32::try_from(at.line).unwrap_or(u32::MAX),
@@ -1539,8 +1562,25 @@ impl<'ast> Visit<'ast> for Collector<'_> {
                 .first()
                 .is_some_and(|segment| self.is_local(&segment.ident));
         if !local {
-            for segment in &node.segments {
-                self.reference(&segment.ident);
+            let count = node.segments.len();
+            for (at, segment) in node.segments.iter().enumerate() {
+                // `Q::name` with `Q` a type: the use is `Q`'s, recorded also as `Q::name`.
+                let qualifier = at
+                    .checked_sub(1)
+                    .filter(|_| at.saturating_add(1) == count)
+                    .and_then(|before| node.segments.get(before))
+                    .map(|before| before.ident.to_string())
+                    .filter(|name| {
+                        name != "Self" && name.starts_with(|c: char| c.is_ascii_uppercase())
+                    });
+                match qualifier {
+                    Some(qualifier) => {
+                        self.reference_as(&segment.ident, QUALIFIED);
+                        let combined = format!("{qualifier}::{}", segment.ident);
+                        self.reference_named(&combined, &segment.ident);
+                    }
+                    None => self.reference(&segment.ident),
+                }
             }
         }
         syn::visit::visit_path(self, node);

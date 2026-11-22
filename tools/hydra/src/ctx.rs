@@ -856,13 +856,20 @@ fn uses_of<'a>(index: &'a Index, item: &'a Item, id: u32) -> impl Iterator<Item 
     } else {
         std::collections::HashSet::new()
     };
+    let own = query::qualified_by_owner(index, item);
     postings
         .of(id)
         .chain(by_alias)
+        // `StreamMap::new()` is no use of `Db::new`: a qualified use counts where its own type
+        // qualifies it.
+        .filter(move |[file, _, line]| {
+            line & crate::index::QUALIFIED == 0
+                || own.as_ref().is_none_or(|own| own.contains(&(*file, line & !crate::index::MARKS)))
+        })
         .filter(move |[file, _, line]| {
             !free || (line & crate::index::METHOD_CALL == 0 && !shadowing.contains(file))
         })
-        .map(|[file, holder, line]| [file, holder, line & !crate::index::METHOD_CALL])
+        .map(|[file, holder, line]| [file, holder, line & !crate::index::MARKS])
 }
 
 /// Where the item's name is used, outside the item itself: code before tests, because the

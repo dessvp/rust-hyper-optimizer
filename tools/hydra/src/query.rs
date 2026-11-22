@@ -523,9 +523,19 @@ pub(crate) fn reach(
             } else {
                 HashSet::new()
             };
-            let uses = postings.of(id).filter(|[file, _, line]| {
-                !free || (line & index::METHOD_CALL == 0 && !shadowing.contains(file))
-            });
+            let own = qualified_by_owner(index, item);
+            let uses = postings
+                .of(id)
+                .filter(|[file, _, line]| {
+                    !free || (line & index::METHOD_CALL == 0 && !shadowing.contains(file))
+                })
+                // `StreamMap::new()` is no use of `Db::new`.
+                .filter(|[file, _, line]| {
+                    line & index::QUALIFIED == 0
+                        || own
+                            .as_ref()
+                            .is_none_or(|own| own.contains(&(*file, line & !index::MARKS)))
+                });
             for user in holders(uses) {
                 if with_owner.as_ref().is_some_and(|set| !set.contains(&user)) {
                     continue;
@@ -709,6 +719,22 @@ pub(crate) fn owner_to_name(index: &Index, item: &Item) -> Option<u32> {
         }
     }
     index.id(&item.owner)
+}
+
+/// The places `(file, line)` where `Owner::name` is written: the uses of `name` qualified by
+/// its own type. A qualified use elsewhere is another type's `name`.
+pub(crate) fn qualified_by_owner(index: &Index, item: &Item) -> Option<HashSet<(u32, u32)>> {
+    if item.owner.is_empty() || !matches!(item.kind, Kind::Method | Kind::Fn) {
+        return None;
+    }
+    let combined = index.id(&format!("{}::{}", item.owner, item.name));
+    Some(
+        combined
+            .into_iter()
+            .flat_map(|id| index.postings().of(id))
+            .map(|[file, _, line]| (file, line & !index::MARKS))
+            .collect(),
+    )
 }
 
 /// The items in which a call of one of `owner_name`'s methods means that type's method: those
