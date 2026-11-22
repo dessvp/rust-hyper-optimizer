@@ -20,6 +20,63 @@ use crate::fingerprint::elapsed;
 use crate::index::{Item, Kind};
 use crate::query;
 
+/// `src/x.rs:12-14` (or `src/x.rs:12`) as `(path, first, last)`.
+fn line_range(target: &str) -> Option<(String, u32, u32)> {
+    let (path, lines) = target.rsplit_once(".rs:")?;
+    let (first, last) = lines.split_once('-').unwrap_or((lines, lines));
+    let (first, last) = (
+        first.trim().parse::<u32>().ok()?,
+        last.trim().parse::<u32>().ok()?,
+    );
+    (first >= 1 && first <= last).then(|| (format!("{path}.rs"), first, last))
+}
+
+/// Replaces lines `first..=last` of one indexed Rust file with `source`, written only when
+/// the file still parses; the answer names the items the lines sat in.
+fn replace_lines(
+    repo: &Path,
+    index: &crate::index::Index,
+    path: &str,
+    first: u32,
+    last: u32,
+    source: &str,
+    started: Instant,
+) -> Result<String> {
+    let relative = path.trim_start_matches("./");
+    let Some(file) = index.files.iter().find(|file| file.path == relative) else {
+        return Err(Error::usage(&format!(
+            "{relative} is not a Rust file the index knows"
+        )));
+    };
+    let full = repo.join(relative);
+    let original = std::fs::read_to_string(&full)?;
+    let count = u32::try_from(original.lines().count()).unwrap_or(u32::MAX);
+    if last > count {
+        return Err(Error::usage(&format!(
+            "{relative} has {count} lines: {first}-{last} is past its end"
+        )));
+    }
+    let rewritten = splice(&original, first, last, source);
+    if let Err(error) = syn::parse_file(&rewritten) {
+        let at = error.span().start();
+        return Err(Error::usage(&format!(
+            "nothing written: {relative} would not parse at line {}:{} ({error})",
+            at.line, at.column
+        )));
+    }
+    std::fs::write(&full, &rewritten)?;
+    let within = crate::ctx::innermost(file, first)
+        .and_then(|at| file.items.get(at))
+        .map_or_else(String::new, |item| {
+            format!(" in {} {}", item.kind_name(), item.qualified())
+        });
+    let new_lines = source.lines().count();
+    Ok(format!(
+        "replaced lines {first}-{last}{within} of {relative} with {new_lines} lines; the file parses {} · next: hydra_check",
+        elapsed(started)
+    ))
+}
+
 pub(crate) fn run(repo: &Path, target: &str, source: &str, started: Instant) -> Result<String> {
     if !repo.join("gate.sh").is_file() {
         return Err(Error::usage(
@@ -27,6 +84,10 @@ pub(crate) fn run(repo: &Path, target: &str, source: &str, started: Instant) -> 
         ));
     }
     let index = query::open_items(repo)?;
+    // `path.rs:12-14`: those lines, for a change smaller than an item (one field, one line).
+    if let Some((path, first, last)) = line_range(target).filter(|_| target.contains('-')) {
+        return replace_lines(repo, &index, &path, first, last, source, started);
+    }
     let options = query::Options {
         path: None,
         kind: None,
@@ -210,6 +271,22 @@ impl Insert {
 
 /// Adds `source` as new items, leaving every existing one as it is: after or before the item
 /// `target` names, or at the end of the file it names. The whole file is parse-checked first.
+/// An insert needs a gated repository and something to insert: nothing is a mistake in the
+/// call, never an edit.
+fn ready_to_insert(repo: &Path, source: &str) -> Result<()> {
+    if !repo.join("gate.sh").is_file() {
+        return Err(Error::usage(
+            "this repository is not under the gate: adopt it first (scripts/adopt.sh), then edit",
+        ));
+    }
+    if source.trim().is_empty() {
+        return Err(Error::usage(
+            "nothing to insert: the new text is empty (pass the item's text, or - for standard input)",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn insert(
     repo: &Path,
     target: &str,
@@ -217,11 +294,7 @@ pub(crate) fn insert(
     source: &str,
     started: Instant,
 ) -> Result<String> {
-    if !repo.join("gate.sh").is_file() {
-        return Err(Error::usage(
-            "this repository is not under the gate: adopt it first (scripts/adopt.sh), then edit",
-        ));
-    }
+    ready_to_insert(repo, source)?;
     let mut tight = false;
     let mut created = false;
     let (relative, original, line, near) = if at == Insert::End {

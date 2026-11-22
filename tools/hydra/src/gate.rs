@@ -371,6 +371,25 @@ struct Summary {
     verdict: Option<String>,
 }
 
+/// The lints a build stopped on because the manifest denies them (rustc's "requested on the
+/// command line with -D unreachable-pub").
+fn denied_lints(output: &str) -> Vec<(String, usize)> {
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for line in output.lines() {
+        for flag in ["with `-D ", "with `-F "] {
+            if let Some(rest) = line.split(flag).nth(1)
+                && let Some(lint) = rest.split('`').next()
+            {
+                let count = counts.entry(lint.replace('-', "_")).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+    let mut found: Vec<(String, usize)> = counts.into_iter().collect();
+    found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    found
+}
+
 fn summarise(output: &str) -> Summary {
     let mut summary = Summary {
         lines: Vec::new(),
@@ -440,6 +459,18 @@ fn summarise(output: &str) -> Summary {
             "note: deny FAIL is about the dependencies, not the code: a licence or an advisory deny.toml does not allow. Updating a crate (cargo update -p <crate>) can clear an advisory; allowing a licence or ignoring an advisory is the owner's change to deny.toml",
         ));
     }
+    // A test build that stops on lints the manifest denies (`requested on the command line with
+    // `-D unreachable-pub``): the cause, counted, and the call that fixes the mechanical ones.
+    let denied = denied_lints(output);
+    if !denied.is_empty() {
+        // rustc names a denied lint once, at its first error: the names, not counts.
+        let named: Vec<&str> = denied.iter().map(|(lint, _)| lint.as_str()).collect();
+        let first = denied.first().map_or("", |(lint, _)| lint.as_str());
+        summary.lines.push(format!(
+            "note: the build stops on lints the manifest denies ({}): fix the code; clippy's own fix for each is hydra_rewrite suggested={first}",
+            named.join(", ")
+        ));
+    }
     // A mutation step that tested nothing is no pass of the tests' strength: said so.
     if output.contains("mutants none(no domain crate)") {
         summary.lines.push(String::from(
@@ -469,6 +500,16 @@ fn summarise(output: &str) -> Summary {
 
 #[cfg(test)]
 mod advisories {
+    #[test]
+    fn the_lints_a_build_stops_on_are_named() {
+        let out = "error: unreachable `pub` item\n  = note: requested on the command line with `-D unreachable-pub`\nerror: unsafe\n  = note: requested on the command line with `-F unsafe-code`\n";
+        let names: Vec<String> = super::denied_lints(out)
+            .into_iter()
+            .map(|(lint, _)| lint)
+            .collect();
+        assert_eq!(names, vec!["unreachable_pub", "unsafe_code"]);
+    }
+
     #[test]
     fn the_updates_an_advisory_names_are_read_once_each() {
         let out = "error[vulnerability]: x\n    ├ Solution: Upgrade to >=2.5.8 (try `cargo update -p url`)\n    ├ Solution: Upgrade (try `cargo update -p rustls-webpki`)\n  (try `cargo update -p url`)";

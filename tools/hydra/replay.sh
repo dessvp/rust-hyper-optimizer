@@ -60,8 +60,8 @@ ask "bench -> parse -> parse_any -> parse_string" "$JSON" path bench/benches/par
 ask "format!, push, String::new on the string path" "$JSON" allocs JsonParser::parse_string
 ask "9 users (concrete calls too), 3 implementations, 29 tests" "$SESS" ctx SessionStore::load
 ask "10 uses exact, no AtomicBool::load" "$SESS" refs SessionStore::load
-ask "3 users through the trait, 19 tests" "$AVEC" ctx src/arrayvec.rs:790
-ask "49 compile errors (unsafe_code forbid)" "$AVEC" check
+ask "3 users through the trait; 60 tests exact + by name (Drop and Clone of every ArrayVec reach it)" "$AVEC" ctx src/arrayvec.rs:819
+ask "0 compile errors: declared audited, unsafe escapes reasoned (was 49 under forbid)" "$AVEC" check
 ask "3750 lines in 14 files" "$AVEC" count .
 ask "8 uses of the field" "$TB" refs build_method
 ask "a test's own local Foo: 1 user, its test" "$TB" ctx tests/tests.rs:361

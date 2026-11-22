@@ -130,6 +130,20 @@ pub(crate) fn run(target: &str, repo: &Path, started: Instant) -> Result<String>
             crate::fingerprint::elapsed(started)
         ));
     }
+    // No commit yet (a fresh scaffold): there is nothing to count against, and all of it is new.
+    let has_head = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "-q", "HEAD"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !has_head {
+        return Ok(format!(
+            "count: no commit yet, so all of it is new: {} · commit, then count <branch> counts a change {}",
+            size(repo),
+            crate::fingerprint::elapsed(started)
+        ));
+    }
     let mut files = per_file(target, repo)?;
     let (added, removed) = totals(&files);
     files.sort_by_key(|file| std::cmp::Reverse(file.lines()));

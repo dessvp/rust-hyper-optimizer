@@ -173,14 +173,7 @@ pub(crate) fn changed_items(
         for line in lines {
             // A doc comment or attribute line is its item's (an edited doc example changes
             // what the item's doc tests check).
-            let documented = file
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| item.head <= *line && *line < item.start)
-                .min_by_key(|(_, item)| item.start.saturating_sub(item.head))
-                .map(|(at, _)| at);
-            match documented.or_else(|| ctx::innermost(file, *line)) {
+            match ctx::attributed(file, *line).or_else(|| ctx::innermost(file, *line)) {
                 Some(item_at) if is_unit(file, item_at) => {
                     items.insert((file_at, item_at));
                 }

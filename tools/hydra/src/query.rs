@@ -361,11 +361,67 @@ fn named_symbols(exact: &crate::exact::Exact, owner: Option<&str>, name: &str) -
         .filter(|symbol| {
             let text = exact.symbol(*symbol);
             crate::exact::names(text, name)
-                && owner.is_none_or(|owner| {
-                    text.contains(&format!("{owner}#")) || text.contains(&format!("[{owner}]"))
-                })
+                && owner.is_none_or(|owner| crate::exact::owned_by(text, owner))
         })
         .collect()
+}
+
+/// A file's uses, line by line: their columns and the item holding them.
+type Uses = BTreeMap<u32, (Vec<u32>, Option<usize>)>;
+
+/// Which source answered for one file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// rust-analyzer resolved it as it is now.
+    Exact,
+    /// Changed since, or never seen by it: the syntax index, by name.
+    ByName,
+    /// Neither can search it for the name (a field: the syntax index keeps no field names):
+    /// what it holds is unknown, never nothing.
+    Nothing,
+}
+
+/// One file's uses of `symbols` (or of `name`, where only the name can answer), line by line:
+/// the columns and the item holding them, and which source gave them.
+fn uses_in_file(
+    repo: &Path,
+    exact: &crate::exact::Exact,
+    index: &Index,
+    file: &File,
+    symbols: &BTreeSet<u32>,
+    name: &str,
+) -> (Uses, Source) {
+    let mut lines: BTreeMap<u32, (Vec<u32>, Option<usize>)> = BTreeMap::new();
+    if let Some(seen) = exact
+        .file(&file.path)
+        .filter(|_| exact.fresh(repo, &file.path))
+    {
+        for occurrence in seen
+            .occurrences
+            .iter()
+            .filter(|o| !o.definition && symbols.contains(&o.symbol))
+        {
+            let holder = crate::ctx::innermost(file, occurrence.line);
+            lines
+                .entry(occurrence.line)
+                .or_insert_with(|| (Vec::new(), holder))
+                .0
+                .push(occurrence.column);
+        }
+        return (lines, Source::Exact);
+    }
+    let Some(id) = index.id(name) else {
+        return (lines, Source::Nothing);
+    };
+    for reference in file.refs.iter().filter(|r| r.name == id) {
+        let holder = reference.item.and_then(|h| usize::try_from(h).ok());
+        lines
+            .entry(reference.line)
+            .or_insert_with(|| (Vec::new(), holder))
+            .0
+            .push(reference.col());
+    }
+    (lines, Source::ByName)
 }
 
 /// `refs` from the exact index: every occurrence of the workspace symbols the query names
@@ -394,33 +450,28 @@ fn refs_exact(
     }
     let mut out = String::new();
     let mut budget = Budget::new(options.budget);
-    let (mut total, mut files, mut stale) = (0_usize, 0_usize, 0_usize);
+    let (mut total, mut files, mut stale, mut by_name, mut unsearched) =
+        (0_usize, 0_usize, 0_usize, 0_usize, 0_usize);
     let mut holders: HashSet<(usize, Option<usize>)> = HashSet::new();
     let mut places: Vec<String> = Vec::new();
     for (file_at, file) in index.files.iter().enumerate() {
         if !options.keeps(file) {
             continue;
         }
-        let Some(seen) = exact.file(&file.path) else {
-            continue;
-        };
-        if !exact.fresh(repo, &file.path) {
-            stale = stale.saturating_add(1);
-            continue;
+        let (lines, source) = uses_in_file(repo, &exact, index, file, &symbols, name);
+        match source {
+            Source::Exact => {}
+            Source::ByName => {
+                by_name = by_name.saturating_add(lines.values().map(|(c, _)| c.len()).sum());
+            }
+            Source::Nothing => unsearched = unsearched.saturating_add(1),
         }
-        let mut lines: BTreeMap<u32, (Vec<u32>, Option<usize>)> = BTreeMap::new();
-        for occurrence in seen
-            .occurrences
-            .iter()
-            .filter(|o| !o.definition && symbols.contains(&o.symbol))
-        {
-            let holder = crate::ctx::innermost(file, occurrence.line);
-            let entry = lines
-                .entry(occurrence.line)
-                .or_insert_with(|| (Vec::new(), holder));
-            entry.0.push(occurrence.column);
-            total = total.saturating_add(1);
-            holders.insert((file_at, holder));
+        if exact.file(&file.path).is_some() && source != Source::Exact {
+            stale = stale.saturating_add(1);
+        }
+        for (columns, holder) in lines.values() {
+            total = total.saturating_add(columns.len());
+            holders.insert((file_at, *holder));
         }
         if lines.is_empty() {
             continue;
@@ -451,17 +502,28 @@ fn refs_exact(
     if !places.is_empty() {
         writeln!(out, "as rewrite places: --at '{}'", places.join(" ")).ok();
     }
-    let stale_note = if stale > 0 {
+    let stale_note = if by_name > 0 || stale > 0 {
         format!(
-            " · {stale} files changed since hydra_exact are not in it (it is rebuilding in the background: ask again in seconds)"
+            " · {by_name} of the uses by name, in {stale} files changed since the exact index (it rebuilds in the background) or never in it"
         )
     } else {
         String::new()
     };
+    // A count is a fact only when every file was searched: else it is a lower bound, said so.
+    let (how, unsearched_note) = if unsearched > 0 {
+        (
+            format!("at least {total} uses"),
+            format!(
+                " · {unsearched} files neither index can search for {name} (changed since the exact index, which rebuilds in seconds, or outside rust-analyzer's workspace): hydra_grep searches their text"
+            ),
+        )
+    } else {
+        (format!("{total} uses"), String::new())
+    };
     footer(
         &mut out,
         &format!(
-            "refs {query} (exact): {total} uses in {} items, {files} files; {} symbols{stale_note}",
+            "refs {query} (exact): {how} in {} items, {files} files; {} symbols{stale_note}{unsearched_note}",
             holders.len(),
             symbols.len()
         ),
@@ -952,42 +1014,6 @@ pub(crate) fn reach(
     levels
 }
 
-/// Trait methods that std or a common crate calls under other names: (trait, method, how calls
-/// are spelled). `"42".parse::<Color>()` reaches `<Color as FromStr>::from_str`;
-/// `borsh::from_slice::<ArrayVec<…>>(…)` reaches `<ArrayVec as BorshDeserialize>::deserialize_reader`.
-const TRAIT_ENTRIES: [(&str, &str, &[&str]); 8] = [
-    ("FromStr", "from_str", &["parse"]),
-    ("From", "from", &["into"]),
-    ("TryFrom", "try_from", &["try_into"]),
-    ("Display", "fmt", &["to_string"]),
-    (
-        "BorshDeserialize",
-        "deserialize_reader",
-        &["from_slice", "try_from_slice", "from_reader", "deserialize"],
-    ),
-    (
-        "BorshSerialize",
-        "serialize",
-        &["to_vec", "to_writer", "try_to_vec"],
-    ),
-    (
-        "Deserialize",
-        "deserialize",
-        &["from_str", "from_slice", "from_value", "from_reader"],
-    ),
-    (
-        "Serialize",
-        "serialize",
-        &[
-            "to_string",
-            "to_string_pretty",
-            "to_vec",
-            "to_value",
-            "to_writer",
-        ],
-    ),
-];
-
 /// The trait an item's enclosing `impl` implements (an `impl` item's owner is its trait).
 pub(crate) fn trait_of(index: &Index, (file_at, item_at): (usize, usize)) -> Option<&str> {
     let file = index.files.get(file_at)?;
@@ -1002,9 +1028,12 @@ pub(crate) fn trait_of(index: &Index, (file_at, item_at): (usize, usize)) -> Opt
         .filter(|name| !name.is_empty())
 }
 
-/// The items that reach a standard trait method through its call-site name: they spell the
-/// name (`parse`) and name the type (`Color`), as `"x".parse::<Color>()` and
-/// `let c: Color = s.parse()` do.
+/// The items that may reach a method of an impl of a trait defined outside the workspace
+/// (`impl Iterator for Graphemes`, `impl FromStr for Color`, `impl Serialize for Order`): code
+/// no index sees (std's `collect`, `parse`, `to_string`; serde's `to_vec`) calls it on any value
+/// of the type, so every item holding such a value may reach it, one that names the type or
+/// calls a function returning it. One rule from types and signatures, no table of names; what
+/// it finds is "may reach", for choosing tests. A workspace trait resolves exactly instead.
 pub(crate) fn trait_callers(index: &Index, at: (usize, usize)) -> Vec<(usize, usize)> {
     let Some(item) = item_at_of(index, at.0, at.1) else {
         return Vec::new();
@@ -1015,39 +1044,39 @@ pub(crate) fn trait_callers(index: &Index, at: (usize, usize)) -> Vec<(usize, us
     let Some(trait_name) = trait_of(index, at) else {
         return Vec::new();
     };
-    let Some((_, _, spelled)) = TRAIT_ENTRIES
-        .iter()
-        .find(|(t, method, _)| *t == trait_name && *method == item.name)
-    else {
+    if index
+        .items()
+        .any(|(_, other)| other.kind == Kind::Trait && other.name == trait_name)
+    {
         return Vec::new();
-    };
-    let Some(owner) = index.id(&item.owner) else {
-        return Vec::new();
-    };
-    let postings = index.postings();
-    let naming_type: HashSet<(usize, usize)> = holders(postings.of(owner)).collect();
-    let mut users: Vec<(usize, usize)> = Vec::new();
-    for call in spelled.iter().filter_map(|name| index.id(name)) {
-        for user in holders(postings.of(call)).filter(|user| *user != at) {
-            if naming_type.contains(&user) {
-                users.push(user);
-                continue;
-            }
-            // A helper generic over the trait (`fn roundtrip<T: BorshDeserialize>(v: &T)`)
-            // names no type: its callers that name this one reach it through it.
-            let generic_over_trait = item_at_of(index, user.0, user.1)
-                .is_some_and(|helper| helper.signature.contains(trait_name));
-            if generic_over_trait {
-                let helper_name = item_at_of(index, user.0, user.1).map(|h| h.name.clone());
-                if let Some(helper_id) = helper_name.and_then(|name| index.id(&name)) {
-                    users.extend(
-                        holders(postings.of(helper_id))
-                            .filter(|caller| naming_type.contains(caller) && *caller != at),
-                    );
-                }
-            }
-        }
     }
+    holders_of_type(index, &item.owner, at)
+}
+
+/// The items that hold a value of type `ty`: they name it, or call a function whose return
+/// type names it (`s.graphemes(true)` returns `Graphemes`).
+fn holders_of_type(index: &Index, ty: &str, at: (usize, usize)) -> Vec<(usize, usize)> {
+    let returns = |signature: &str| {
+        signature.split("->").nth(1).is_some_and(|ret| {
+            ret.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|word| word == ty)
+        })
+    };
+    let mut names: Vec<&str> = index
+        .items()
+        .filter(|(_, item)| {
+            matches!(item.kind, Kind::Fn | Kind::Method) && returns(&item.signature)
+        })
+        .map(|(_, item)| item.name.as_str())
+        .collect();
+    names.push(ty);
+    let postings = index.postings();
+    let mut users: Vec<(usize, usize)> = names
+        .iter()
+        .filter_map(|name| index.id(name))
+        .flat_map(|id| holders(postings.of(id)).collect::<Vec<_>>())
+        .filter(|user| *user != at)
+        .collect();
     users.sort_unstable();
     users.dedup();
     users

@@ -63,6 +63,8 @@ pub(crate) struct Suggested {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) text: String,
+    /// Clippy marked it `MachineApplicable`: compiling proves it. Any other is tested too.
+    pub(crate) certain: bool,
 }
 
 enum Item {
@@ -648,6 +650,9 @@ fn shapes(
 /// The edits clippy suggests for one lint, by its exact name, at every place it fires: whole
 /// texts (no placeholder) that the kit allows.
 /// Clippy's usable suggestions for one lint, and at how many places the lint fires.
+/// Lints whose suggested fix changes behaviour, as the gate's `NEVER_FIX` lists them.
+const NEVER_FIX: [&str; 1] = ["clippy::unicode_not_nfc"];
+
 pub(crate) fn suggested_edits(repo: &Path, lint: &str) -> Result<(Vec<Suggested>, usize)> {
     let state = crate::state::dir_for(repo)?;
     let tree = crate::fingerprint::compute(repo, &state).digest;
@@ -665,6 +670,11 @@ pub(crate) fn suggested_edits(repo: &Path, lint: &str) -> Result<(Vec<Suggested>
         .iter()
         .filter(|problem| !problem.error && focus.lint_holds(problem))
         .collect();
+    // A fix that changes what the program does is never applied (the gate's NEVER_FIX):
+    // unicode_not_nfc rewrites a literal's bytes.
+    if NEVER_FIX.contains(&lint) {
+        return Ok((Vec::new(), firing.len()));
+    }
     Ok((
         firing
             .iter()
@@ -1031,17 +1041,21 @@ fn suggested(message: &Value, repo: &Path) -> Vec<Suggested> {
             continue; // the gate forbids what it would write: never offered, never accepted
         }
         // Clippy marks many whole, exact texts `Unspecified` (`Id::default()`, `Arc::clone(&x)`)
-        // or `HasPlaceholders` with none in them (`ok_or_else(|| anyhow!(…))`). A rewrite
-        // compiles, tests and rolls back what breaks, so a text is usable unless it holds a
-        // placeholder for a human to fill.
-        let confident = spans.iter().all(|span| {
+        // or `HasPlaceholders` with none in them (`ok_or_else(|| anyhow!(…))`): usable, unless it
+        // holds a placeholder for a human to fill. One clippy does not mark certain is applied
+        // only with the tests that reach it run, and rolled back if they fail.
+        let whole = spans.iter().all(|span| {
             span.get("suggested_replacement")
                 .and_then(Value::as_str)
                 .is_some_and(|text| !has_placeholder(text))
         });
-        if !confident {
+        if !whole {
             continue;
         }
+        let certain = spans.iter().all(|span| {
+            span.get("suggestion_applicability").and_then(Value::as_str)
+                == Some("MachineApplicable")
+        });
         let edits: Option<Vec<Suggested>> = spans
             .iter()
             .map(|span| {
@@ -1055,6 +1069,7 @@ fn suggested(message: &Value, repo: &Path) -> Vec<Suggested> {
                     start: usize::try_from(span.get("byte_start")?.as_u64()?).ok()?,
                     end: usize::try_from(span.get("byte_end")?.as_u64()?).ok()?,
                     text: span.get("suggested_replacement")?.as_str()?.to_owned(),
+                    certain,
                 })
             })
             .collect();
@@ -1624,9 +1639,11 @@ mod tests {
         let repo = std::path::Path::new("/r");
         let found = super::suggested(&message("Id::default()", "Unspecified"), repo);
         assert_eq!(
-            found.first().map(|edit| edit.text.as_str()),
-            Some("Id::default()")
+            found.first().map(|edit| (edit.text.as_str(), edit.certain)),
+            Some(("Id::default()", false))
         );
+        let sure = super::suggested(&message("x.len()", "MachineApplicable"), repo);
+        assert_eq!(sure.first().map(|edit| edit.certain), Some(true));
         let placeholder =
             super::suggested(&message("let x: /* Type */ = y;", "HasPlaceholders"), repo);
         assert_eq!(placeholder.first().map(|edit| edit.text.as_str()), None);

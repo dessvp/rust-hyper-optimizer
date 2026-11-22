@@ -931,6 +931,8 @@ fn parse_with_names(path: &str, source: &str, size: u64, modified_ns: u128) -> (
         };
         return (file, Vec::new());
     };
+    let mut attributes = Attributes::default();
+    attributes.visit_file(&syntax);
     let mut collector = Collector {
         lines: &lines,
         items: Vec::new(),
@@ -939,6 +941,7 @@ fn parse_with_names(path: &str, source: &str, size: u64, modified_ns: u128) -> (
         test: in_test_tree,
         names: Interner::default(),
         locals: Vec::new(),
+        attributes: attributes.0,
     };
     collector.visit_file(&syntax);
     let examples = if in_test_tree {
@@ -1062,6 +1065,23 @@ struct Collector<'s> {
     /// The names bound in each enclosing item (parameters, `let`, closure arguments, match
     /// arms): a use of one of them is a local, not a use of a workspace item.
     locals: Vec<std::collections::HashSet<String>>,
+    /// Every attribute of the file (doc comments included) as the parser spans it: its last
+    /// line to its first.
+    attributes: std::collections::BTreeMap<u32, u32>,
+}
+
+/// The attributes of a file, last line to first line, from the parser's spans.
+#[derive(Default)]
+struct Attributes(std::collections::BTreeMap<u32, u32>);
+
+impl<'ast> Visit<'ast> for Attributes {
+    fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
+        let first = line_of(node.pound_token.span);
+        let last = u32::try_from(node.bracket_token.span.close().end().line).unwrap_or(first);
+        let entry = self.0.entry(last).or_insert(first);
+        *entry = (*entry).min(first);
+        syn::visit::visit_attribute(self, node);
+    }
 }
 
 fn line_of(span: Span) -> u32 {
@@ -1201,18 +1221,19 @@ impl Collector<'_> {
     }
 
     /// The first line of the doc comments and attributes directly above `start`.
+    /// The item's first line of doc comments and attributes: from its own first line up through
+    /// every attribute (a doc comment is one) that ends on the line just above, as the parser
+    /// spans them, multi-line ones whole.
     fn head_above(&self, start: u32) -> u32 {
         let mut head = start;
-        while let Some(above) = head
-            .checked_sub(2)
-            .and_then(|at| usize::try_from(at).ok())
-            .and_then(|at| self.lines.get(at))
+        while let Some(&opened) = head
+            .checked_sub(1)
+            .and_then(|above| self.attributes.get(&above))
         {
-            let text = above.trim_start();
-            if !(text.starts_with("///") || text.starts_with("#[") || text.starts_with("/**")) {
+            if opened >= head {
                 break;
             }
-            head = head.saturating_sub(1);
+            head = opened;
         }
         head
     }
@@ -2021,7 +2042,7 @@ impl MacroEnd for syn::Macro {
 //
 // A string is `len u32, bytes`; an item of `u32::MAX` means "outside every item".
 
-const MAGIC: &[u8; 8] = b"HYDRAIX6";
+const MAGIC: &[u8; 8] = b"HYDRAIX7";
 
 /// What the stored index was built by: a hash of this file's own source. Any change to what
 /// is parsed or how it is stored makes every stored index stale, without a version to bump.
@@ -2376,6 +2397,14 @@ mod tests {
     }
 }
 "#;
+
+    #[test]
+    fn a_multi_line_attribute_belongs_to_its_item() {
+        let source = "use x::y;\n\n/// Args.\n#[derive(Parser)]\n#[command(\n    about = \"a (tool)\",\n    version\n)]\npub struct Args {\n    a: u8,\n}\n";
+        let file = parse("src/main.rs", source, 0, 0);
+        let args = file.items.iter().find(|item| item.name == "Args").unwrap();
+        assert_eq!((args.head, args.start), (3, 9));
+    }
 
     #[test]
     fn items_have_their_exact_spans_and_owners() {
