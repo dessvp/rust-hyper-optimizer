@@ -95,7 +95,14 @@ pub(crate) fn run(
             .tests
             .iter()
             .filter_map(|test| item_at(&index, *test))
-            .map(|(_, test)| test.name.as_str())
+            // An invocation that writes tests names them.
+            .flat_map(|(_, test)| {
+                if test.writes.is_empty() {
+                    vec![test.name.as_str()]
+                } else {
+                    test.writes.split(' ').collect()
+                }
+            })
             .collect();
         // The answer Claude reads, and the commands in it.
         let place = format!("{}:{}", file.path, item.start);

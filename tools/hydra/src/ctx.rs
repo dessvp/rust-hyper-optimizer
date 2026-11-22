@@ -784,7 +784,7 @@ impl<'a> Graph<'a> {
                 match attributed(file, occurrence.line).or_else(|| innermost(file, occurrence.line))
                 {
                     Some(item_at) => {
-                        holders.insert((file_at, item_at));
+                        holders.insert(query::lift(self.view.index, (file_at, item_at)));
                     }
                     None => imports = imports.saturating_add(1),
                 }
@@ -1353,7 +1353,13 @@ pub(crate) fn report_tests(
         let krate = owner.map_or_else(String::new, query::Crate::cargo_selector);
         let dir = owner.map_or("", |c| c.dir.as_str());
         let entry = by_crate.entry(krate.clone()).or_default();
-        entry.0.insert(item.name.clone());
+        // An invocation that writes tests is those tests (`$` for one whose name no arm binds:
+        // then its file, not names, selects them).
+        if item.writes.is_empty() {
+            entry.0.insert(item.name.clone());
+        } else {
+            entry.0.extend(item.writes.split(' ').map(str::to_owned));
+        }
         entry.1.insert(selector(&file.path, dir));
         // A test that exists only with a feature (`#![cfg(feature = "borsh")]`) runs only
         // with it turned on: without it the target is empty and nothing is checked.

@@ -1243,9 +1243,9 @@ pub(crate) fn located(index: &Index, keep: impl Fn(&Item) -> bool) -> Vec<(usize
     found
 }
 
-/// What a use inside an item a macro writes under a placeholder name (`fn $name` in a
-/// `test!` macro's body) reaches: the macro, whose invocations are the real items (the
-/// tests `test!(parses_cdata, …)` writes). Any other item is itself.
+/// What a use inside an item a macro writes reaches: the macro, whose invocations are the
+/// real items (the tests `route_tests!(app)` or `test!(parses_cdata, …)` writes, the impls
+/// `impl_integer_for_isize!(i8)` writes). Any other item is itself.
 pub(crate) fn lift(index: &Index, at: (usize, usize)) -> (usize, usize) {
     let Some(file) = index.files.get(at.0) else {
         return at;
@@ -1253,7 +1253,9 @@ pub(crate) fn lift(index: &Index, at: (usize, usize)) -> (usize, usize) {
     let Some(item) = file.items.get(at.1) else {
         return at;
     };
-    if item.written_by.is_empty() || !item.name.contains('$') {
+    // Code a macro writes runs where the macro is invoked: its uses are the macro's, and the
+    // macro's users (its invocations) are theirs.
+    if item.written_by.is_empty() {
         return at;
     }
     file.items

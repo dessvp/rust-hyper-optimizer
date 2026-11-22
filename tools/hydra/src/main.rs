@@ -47,6 +47,7 @@ mod features;
 mod fingerprint;
 mod gate;
 mod index;
+mod macros;
 mod map;
 mod mapped;
 mod mcp;
