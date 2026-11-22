@@ -247,7 +247,7 @@ pub(crate) fn refs(
             let entry = lines
                 .entry(reference.line)
                 .or_insert_with(|| (Vec::new(), reference.item));
-            entry.0.push(reference.column);
+            entry.0.push(reference.col());
             total = total.saturating_add(1);
             holders.insert((at, reference.item));
         }
@@ -322,7 +322,12 @@ pub(crate) fn outline(
         // folded into their enum's line.
         let mut open: Vec<u32> = Vec::new();
         for item in &file.items {
-            if item.kind == Kind::Variant || options.kind.is_some_and(|kind| kind != item.kind) {
+            // Every file opens with its `use` lines: listed only when asked for (`kind=use`).
+            let unasked_use = item.kind == Kind::Use && options.kind != Some(Kind::Use);
+            if item.kind == Kind::Variant
+                || unasked_use
+                || options.kind.is_some_and(|kind| kind != item.kind)
+            {
                 continue;
             }
             while open.last().is_some_and(|end| item.start > *end) {
@@ -503,7 +508,25 @@ pub(crate) fn reach(
             let owner = owner_to_name(index, item);
             let with_owner: Option<HashSet<(usize, usize)>> =
                 owner.map(|owner| naming_owner(index, &item.owner, owner));
-            for user in holders(postings.of(id)) {
+            // A free function is never what a method call reaches.
+            let free = item.kind == Kind::Fn;
+            // A file defining a free function of the same name calls its own.
+            let shadowing: HashSet<u32> = if free {
+                index
+                    .definitions(id)
+                    .filter(|(f, i)| (*f, *i) != (*file_at, *item_at))
+                    .filter(|(f, i)| {
+                        item_at_of(index, *f, *i).is_some_and(|other| other.kind == Kind::Fn)
+                    })
+                    .filter_map(|(f, _)| u32::try_from(f).ok())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            let uses = postings.of(id).filter(|[file, _, line]| {
+                !free || (line & index::METHOD_CALL == 0 && !shadowing.contains(file))
+            });
+            for user in holders(uses) {
                 if with_owner.as_ref().is_some_and(|set| !set.contains(&user)) {
                     continue;
                 }

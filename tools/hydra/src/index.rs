@@ -43,10 +43,12 @@ pub(crate) enum Kind {
     Static,
     Type,
     Macro,
+    /// A `use` declaration: listed and edited by its line, never called.
+    Use,
 }
 
 impl Kind {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Fn,
         Self::Method,
         Self::Struct,
@@ -60,6 +62,7 @@ impl Kind {
         Self::Static,
         Self::Type,
         Self::Macro,
+        Self::Use,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -77,6 +80,7 @@ impl Kind {
             Self::Static => "static",
             Self::Type => "type",
             Self::Macro => "macro",
+            Self::Use => "use",
         }
     }
 
@@ -86,7 +90,7 @@ impl Kind {
 
     /// Kinds whose name is called or named from other code (an `impl` or a `mod` is not).
     pub(crate) fn is_callable(self) -> bool {
-        !matches!(self, Self::Impl | Self::Mod)
+        !matches!(self, Self::Impl | Self::Mod | Self::Use)
     }
 }
 
@@ -141,9 +145,22 @@ pub(crate) struct Ref {
     /// The name, as an id into [`Index::names`] (into the file's own names while parsing).
     pub(crate) name: u32,
     pub(crate) line: u32,
+    /// 1-based; its top bit, `METHOD_CALL`, marks a use written as a method call. Read it
+    /// with [`Ref::col`].
     pub(crate) column: u32,
     /// The innermost item the use sits in, as an index into the file's items.
     pub(crate) item: Option<u32>,
+}
+
+/// The bit of a use's column (and of a posting's line) that marks a method call, `x.name()`.
+/// No line or column reaches it.
+pub(crate) const METHOD_CALL: u32 = 1 << 31;
+
+impl Ref {
+    /// The column, without the method-call mark.
+    pub(crate) fn col(&self) -> u32 {
+        self.column & !METHOD_CALL
+    }
 }
 
 /// One file of the index.
@@ -411,7 +428,9 @@ impl Postings {
                     .ok()
                     .and_then(|at| entries.get_mut(at))
                 {
-                    *slot = [file_at, reference.item.unwrap_or(NO_HOLDER), reference.line];
+                    // The posting's line carries the method-call mark in its top bit.
+                    let line = reference.line | (reference.column & METHOD_CALL);
+                    *slot = [file_at, reference.item.unwrap_or(NO_HOLDER), line];
                 }
                 *next = next.saturating_add(1);
             }
@@ -1054,14 +1073,25 @@ impl Collector<'_> {
     }
 
     fn reference(&mut self, ident: &proc_macro2::Ident) {
+        self.reference_as(ident, 0);
+    }
+
+    /// A use written as a method call, `x.name(…)`: no free function can be what it reaches.
+    fn method_reference(&mut self, ident: &proc_macro2::Ident) {
+        self.reference_as(ident, METHOD_CALL);
+    }
+
+    fn reference_as(&mut self, ident: &proc_macro2::Ident, flag: u32) {
         let at = ident.span().start();
         let name = self.names.intern(&ident.to_string());
+        let column = u32::try_from(at.column)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1)
+            & !METHOD_CALL;
         self.refs.push(Ref {
             name,
             line: u32::try_from(at.line).unwrap_or(u32::MAX),
-            column: u32::try_from(at.column)
-                .unwrap_or(u32::MAX)
-                .saturating_add(1),
+            column: column | flag,
             item: self.current,
         });
     }
@@ -1387,6 +1417,22 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         self.within(at, test, |this| syn::visit::visit_item_mod(this, node));
     }
 
+    /// A `use` is an item of its own line, so `path:line` finds it and `hydra_edit` can replace
+    /// it; the names in it stay imports of the item around it, never uses held by the `use`.
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        let name = use_tree(&node.tree);
+        self.record(
+            Kind::Use,
+            name,
+            String::new(),
+            is_public(&node.vis),
+            false,
+            node.use_token.span,
+            node.semi_token.span,
+        );
+        syn::visit::visit_item_use(self, node);
+    }
+
     fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
         let at = self.record(
             Kind::Const,
@@ -1508,7 +1554,7 @@ impl<'ast> Visit<'ast> for Collector<'_> {
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        self.reference(&node.method);
+        self.method_reference(&node.method);
         syn::visit::visit_expr_method_call(self, node);
     }
 
@@ -1543,6 +1589,20 @@ impl<'ast> Visit<'ast> for Collector<'_> {
             self.tokens(&list.tokens);
         }
         syn::visit::visit_attribute(self, node);
+    }
+}
+
+/// A use tree as it is written, without spaces: `crate::clients::{Client, Message as M}`.
+fn use_tree(tree: &syn::UseTree) -> String {
+    match tree {
+        syn::UseTree::Path(path) => format!("{}::{}", path.ident, use_tree(&path.tree)),
+        syn::UseTree::Name(name) => name.ident.to_string(),
+        syn::UseTree::Rename(rename) => format!("{} as {}", rename.ident, rename.rename),
+        syn::UseTree::Glob(_) => "*".to_owned(),
+        syn::UseTree::Group(group) => {
+            let items: Vec<String> = group.items.iter().map(use_tree).collect();
+            format!("{{{}}}", items.join(", "))
+        }
     }
 }
 
@@ -1956,7 +2016,7 @@ mod tests {
                     let holder = r
                         .item
                         .map(|at| file.items[usize::try_from(at).unwrap()].name.clone());
-                    (r.line, r.column, holder)
+                    (r.line, r.col(), holder)
                 })
                 .collect()
         };

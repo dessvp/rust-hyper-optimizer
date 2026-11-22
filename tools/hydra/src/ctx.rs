@@ -802,6 +802,38 @@ fn uses(out: &mut String, index: &Index, file: &File, item: &Item) {
     }
 }
 
+/// The postings that are uses of `item`: its name's (and a proc macro's derive name's), less
+/// the method calls when it is a free function; each line without the method-call mark.
+fn uses_of<'a>(index: &'a Index, item: &'a Item, id: u32) -> impl Iterator<Item = [u32; 3]> + 'a {
+    let postings = index.postings();
+    let alias = (!item.alias.is_empty())
+        .then(|| index.id(&item.alias))
+        .flatten();
+    let by_alias = alias.into_iter().flat_map(|alias| postings.of(alias));
+    let free = item.kind == Kind::Fn;
+    // A file that defines a free function of the same name calls its own: `run(…)` there is
+    // that file's `run`, not this one.
+    let shadowing: std::collections::HashSet<u32> = if free {
+        index
+            .definitions(id)
+            .filter(|(file_at, item_at)| {
+                query::item_at_of(index, *file_at, *item_at)
+                    .is_some_and(|other| other.kind == Kind::Fn && !std::ptr::eq(other, item))
+            })
+            .filter_map(|(file_at, _)| u32::try_from(file_at).ok())
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    postings
+        .of(id)
+        .chain(by_alias)
+        .filter(move |[file, _, line]| {
+            !free || (line & crate::index::METHOD_CALL == 0 && !shadowing.contains(file))
+        })
+        .map(|[file, holder, line]| [file, holder, line & !crate::index::METHOD_CALL])
+}
+
 /// Where the item's name is used, outside the item itself: code before tests, because the
 /// callers a change can break come first. A `use` line names the item without using it; it is
 /// counted, not listed.
@@ -819,16 +851,10 @@ fn used_by(out: &mut String, index: &Index, item: &Item) {
     let mut total = 0_usize;
     let mut imports = 0_usize;
     let mut holders: BTreeSet<(String, u32)> = BTreeSet::new();
-    let postings = index.postings();
     // The items that name the owner: one slice, read once, instead of a scan per use.
     let with_owner: Option<std::collections::HashSet<(usize, usize)>> =
         owner.map(|owner| query::naming_owner(index, &item.owner, owner));
-    // A proc macro is used where its derive name is, as well as where its own name is.
-    let alias = (!item.alias.is_empty())
-        .then(|| index.id(&item.alias))
-        .flatten();
-    let by_alias = alias.into_iter().flat_map(|alias| postings.of(alias));
-    for [file_at, holder_at, line] in postings.of(id).chain(by_alias) {
+    for [file_at, holder_at, line] in uses_of(index, item, id) {
         let Some(file) = usize::try_from(file_at)
             .ok()
             .and_then(|at| index.files.get(at))
