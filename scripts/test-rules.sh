@@ -51,13 +51,21 @@ restore() { cp "$W/domain.keep" "$DOMAIN"; cp "$W/adapters.keep" "$ADAPTERS"; cp
 expect "a clean scaffold passes" pass
 
 # ── the Machine line ─────────────────────────────────────────────────────────
-grep -v 'Machine:' "$W/domain.keep" | grep -v 'requests and its events carry no data' >"$DOMAIN"
+grep -v 'Machine:' "$W/domain.keep" | grep -v '^//! requests; 2:' | grep -v '^//! picks the data-free' >"$DOMAIN"
 expect "a state machine without a Machine line" fail "Machine:"
 restore
-sed 's/^\/\/! Machine: .*/\/\/! Machine: lifecycle table, stored./' "$W/domain.keep" | grep -v 'requests and its events carry no data' >"$DOMAIN"
+sed 's/^\/\/! Machine: .*/\/\/! Machine: lifecycle table, stored./' "$W/domain.keep" | grep -v '^//! requests; 2:' | grep -v '^//! picks the data-free' >"$DOMAIN"
 expect "a Machine line with no reason" fail "Machine:"
 restore
 expect "restored, it passes again" pass
+
+# ── a hand-written transition function is proven by Kani ─────────────────────
+ORDER=crates/domain/src/order.rs
+cp "$ORDER" "$W/order.keep"
+grep -v 'kani::proof' "$W/order.keep" >"$ORDER"
+expect "a transition function with no Kani proof" fail "no #\[kani::proof\]"
+cp "$W/order.keep" "$ORDER"
+expect "with its proof back, it passes" pass
 
 # ── unsafe: only a crate declared audited may lower the lint ─────────────────
 printf '\n#[expect(unsafe_code, reason = "raw")]\npub fn raw() {}\n' >>"$ADAPTERS"

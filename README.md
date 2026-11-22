@@ -87,6 +87,78 @@ test, and found 0 misses. But each new project surfaced cases that needed fixing
 upkeep did not pay for itself on large projects. It stays in the git history (the
 `hydra-engine` branch).
 
+## The building blocks: crates Claude is given
+
+Claude does not choose crates from memory. Every project carries `docs/rust-kit/stack.md`,
+where each line below was resolved and compiled together under the kit's lints on the pinned
+toolchain, with the versions and feature sets to copy. `AGENTS.md` makes it the source: never
+from memory, never hand-rolled. `deny.toml` holds the line on the rest (rustls only, licences,
+advisories, superseded crates banned).
+
+| Need | Crate (version) | Why this one |
+|---|---|---|
+| Async runtime, structured tasks | `tokio` 1.54, `tokio-util` 0.7.20, `futures-util` 0.3.34 | `JoinSet`, `TaskTracker`, `CancellationToken`: every task joined and cancellable |
+| CPU parallelism | `rayon` 1.12 | work over ~100µs leaves the async runtime |
+| HTTP server and middleware | `axum` 0.8.9, `hyper` 1.12, `hyper-util` 0.1.21, `tower` 0.5.3, `tower-http` 0.7.1 | limits, timeouts and the fixed middleware order of `http.md` |
+| gRPC | `tonic` 0.14.9, `tonic-prost` 0.14.9, `prost` 0.14.6 | generated code kept out of the strict lints |
+| HTTP client, retry, rate limits | `reqwest` 0.13.5 on `rustls` 0.23, `backon` 1.6, `governor` 0.10.4 | one shared client with timeouts; retries with backoff; GCRA limits, no counter maps |
+| Serialization, buffers, zero copy | `serde` 1.0, `serde_json` 1.0, `sonic-rs` 0.5.12, `bytes` 1.12, `rkyv` 0.8.18 | SIMD JSON on hot paths; zero-copy buffers and internal messages |
+| SQL | `sqlx` 0.9.1 | queries checked against the schema at compile time |
+| Lock-free and fast data | `crossbeam-channel` 0.5.17, `crossbeam-queue` 0.3.14, `crossbeam-utils` 0.8.23, `dashmap` 6.2, `parking_lot` 0.13, `arc-swap` 1.9, `smallvec` 1.16, `bumpalo` 3.20, `foldhash` 0.2 | bounded queues, padded per-core counters, short locks, read-mostly swaps, no per-call allocation, fast hashing of trusted keys |
+| Errors, validation, builders | `thiserror` 2.0, `nutype` 0.8, `bon` 3.10 | typed errors; invalid values unrepresentable; builders checked at compile time |
+| Security and crypto | `secrecy` 0.10, `zeroize` 1.9, `subtle` 2.6, `ring` 0.17.14, `argon2` 0.6 | secrets never logged, wiped and compared in constant time; vetted primitives; slow password hashing |
+| Observability | `tracing` 0.1.44, `tracing-subscriber` 0.3.23, `metrics` 0.24, `metrics-exporter-prometheus` 0.18 | structured logs and bounded-label metrics, no `println!` |
+| Allocator (one) | `mimalloc` 0.1.52 or `tikv-jemallocator` 0.7 | the system allocator falls behind under load |
+| Config, ids, time, money | `clap` 4.6, `uuid` 1.29, `jiff` 1.0, `rust_decimal` 1.43 | no `f64` for money; the clock injected, never read inside the domain |
+| State machines | `lifecycle!` (vendored in `crates/lifecycle`) | a state table in; a total machine, its tests and its Kani proof out |
+| Verification (dev) | `proptest` 1.12, `criterion` 0.8, `loom` 0.7.3 | properties over arbitrary sequences, measured hot paths, every interleaving of lock-free code |
+
+## How the code is checked and proven
+
+`./gate.sh` runs every step below, and `GATE PASS` means all of them passed. The tools are
+pinned: rustc 1.100.0 with clippy and rustfmt from `rust-toolchain.toml`; cargo-deny 0.22.0,
+sqlx-cli 0.9.1, cargo-fuzz 0.13.2, Kani 0.68.0 and cargo-mutants 27.1.0 are installed by
+`./gate.sh setup` into `~/.cargo/gate-tools`; fuzzing and miri run on nightly-2026-08-21.
+
+| Step | What it proves |
+|---|---|
+| policy | the lints, `clippy.toml`, `deny.toml`, the toolchain and the gate itself are exactly as locked |
+| arch | each crate keeps to its role; a domain state machine names its pattern and why; a hand-written `transition` has a Kani proof; only crates declared audited lower `unsafe_code` |
+| lint | clippy at the kit's levels: no panics, casts, unchecked arithmetic or `#[allow]`; every banned API named with its replacement (an adopted repository burns a ratchet down instead) |
+| test | unit, property, HTTP and race tests, and doc tests |
+| db | every query path against a real Postgres 17, and `.sqlx` refreshed from the live schema |
+| deny | licences, security advisories, banned and duplicate-source crates |
+| kani | every `#[kani::proof]`: a transition holds its invariant for every state and event, not a sample |
+| fuzz | every fuzz target, briefly: parsers and machines never panic on hostile bytes |
+| miri | undefined behaviour in audited `unsafe` code |
+| bench | every benchmark builds; Claude reports the before and after numbers for a hot path |
+| mutants | the domain crates' changed code is mutated, and every mutation must make a test fail |
+| fmt | formatting |
+
+**How a state machine is chosen.** Claude answers the five questions of
+`docs/rust-kit/design-locks.md` in order and stops at the first yes. Is the state stored,
+shared, or does it cross a request or task (then a runtime value)? Do the events carry no
+data (a `lifecycle!` table) or does data decide the next state (a payload-free enum with one
+total `transition`)? Raw bytes at a high rate (a flat transition table)? A linear flow with
+one owner (a typestate)? Linear outside, dynamic inside (a typestate around a runtime
+machine)? It writes the answers in the domain crate as `//! Machine: <pattern> because
+<question: fact>`, and repeats them in its report. The gate refuses a state machine without
+that line.
+
+**How a state machine is proven.**
+
+- **Compile time:** a typestate makes an illegal move a compile error; `bon` builders refuse
+  a missing field.
+- **Kani:** the transition holds its invariants for all inputs. `lifecycle!` writes this
+  proof; a hand-written `transition` carries its own, or the gate refuses it.
+- **proptest:** arbitrary sequences of events keep every invariant.
+- **Fuzzing:** a machine fed by bytes never panics on hostile input.
+- **Mutation testing:** proves those tests have teeth.
+- **miri:** covers any `unsafe` inside.
+
+`AGENTS.md` makes each of these owed when its case applies; Claude decides which apply and
+writes them with the change, not when asked.
+
 ## Use it
 
 **Once per machine: make Claude enforce it.** This registers the hooks that turn the
@@ -873,6 +945,16 @@ run the service under a supervisor.
 ## Verified, and not
 
 Run on macOS (Apple silicon) with Rust 1.100.0 on 2026-11-20, unless a line says otherwise:
+
+- **The lean kit** (2026-11-22): `scripts/selftest.sh` passes on the kit without hydra:
+  enforcement 192, update 72, rules 20 (with the new Kani rule: a hand-written `transition`
+  without a proof is refused, and passes once the proof is back), backstop 12, every scaffold
+  kind formatted and through the gate, the 17 reference snippets with every pin. A fresh
+  `--no-pg` scaffold passes the full gate: `GATE PASS · policy ok · arch ok · lint ok ·
+  test ok(38) · deny ok · kani ok(2) · fuzz ok(1×10s) · bench ok · mutants ok(32 caught, all)
+  · fmt ok`. `install-claude.sh` installs four hooks and the standing rule into a sandbox
+  config and `--uninstall` leaves it exactly as it was; on a real installation it also takes
+  away the old hydra MCP server.
 
 - **Full gate** on the scaffold with Postgres and on the `--no-pg` scaffold: lint, 25
   tests, 4 database tests against a real Postgres 17, `cargo deny`, the Kani proof, a fuzz

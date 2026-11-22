@@ -61,7 +61,9 @@ every project is copied from, never a place to build or run the gate):
    every input), then the code, mirroring the existing slice. Choose each state machine by the
    ordered test in `design-locks.md` and write `//! Machine: <pattern> because <reason>` in
    the domain crate docs: the gate refuses a state machine without it. Adapters and the app own
-   their data: no lifetime parameter on a public type there.
+   their data: no lifetime parameter on a public type there. Then decide what the change owes
+   from the table in `AGENTS.md` (proptest, Kani proof, fuzz target, benchmark, race test,
+   tests that kill every mutant) and write each one with the change.
 3. Take crates and feature flags from `docs/rust-kit/stack.md`, not from memory: several
    major versions are newer than most training data.
 4. Run the gate until it prints `GATE PASS`: `./gate.sh fast` while iterating, then the full

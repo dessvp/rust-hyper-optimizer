@@ -322,6 +322,13 @@ EOF
             bad="$bad
 $(basename "$domain_dir") (role domain) has a state machine but its crate docs have no '//! Machine: <pattern> because <reason>' line (docs/rust-kit/design-locks.md: how to choose)"
         fi
+        # A hand-written transition function is proven for every state and event: a Kani
+        # proof in the crate (a `lifecycle!` table writes its own; a typestate is the compiler's).
+        if grep -rqE 'fn[[:space:]]+transition[[:space:]]*[(<]' "$domain_dir/src" 2>/dev/null &&
+            ! grep -rqE 'kani::proof' "$domain_dir/src" 2>/dev/null; then
+            bad="$bad
+$(basename "$domain_dir") (role domain) has a transition function but no #[kani::proof]: prove it for every state and event in a #[cfg(kani)] module (docs/rust-kit/verification.md, 'A transition function')"
+        fi
     done <<EOF
 $(role_dirs domain)
 EOF

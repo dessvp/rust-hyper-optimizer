@@ -1,7 +1,8 @@
 //! Pure domain core: entities, validated newtypes, state machines and ports.
 //!
-//! Machine: `lifecycle!` table (`OrderState`) because an order is stored and shared across
-//! requests and its events carry no data; the quantity arithmetic stays in the aggregate.
+//! Machine: `lifecycle!` table (`OrderState`) because 1: an order is stored and shared across
+//! requests; 2: its events carry no data (the fill quantity is checked by the aggregate, which
+//! picks the data-free event and asks the table).
 //!
 //! # Design lock
 //!

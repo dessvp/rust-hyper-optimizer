@@ -12,6 +12,21 @@ pass on the first run.
    worked slice is kept untouched in `docs/rust-kit/example/` for reference. Take crates,
    versions and feature sets from `docs/rust-kit/stack.md` — never from memory, never
    hand-roll what a listed crate does.
+   **Then decide what the change owes, and write it** — not later, and not only when asked:
+
+   | The change adds | It owes | Checked by |
+   |---|---|---|
+   | an invariant | a proptest over arbitrary operation sequences | the gate's tests |
+   | a hand-written `transition` | a `#[kani::proof]` over every state and event (a `lifecycle!` table writes its own) | the gate refuses the crate without one, then runs it |
+   | a parser of untrusted bytes, or a machine fed by them | a fuzz target in `fuzz/` | the gate runs every target |
+   | a hot path, or a claim that it is faster | a criterion benchmark, run before and after the change, both numbers in the report | the gate builds every bench; the numbers are yours to show |
+   | code in a `domain` crate | tests that catch every mutation of it | the full gate mutates it and fails on a survivor |
+   | `unsafe` (declared audited) | a `// SAFETY:` invariant per block | the gate runs miri |
+   | a query path | a `#[sqlx::test]` against real Postgres | the gate's database step |
+   | something claimed atomic or concurrent | a race test (many tasks, several rounds, exact totals), loom for lock-free code | the gate's tests |
+
+   `docs/rust-kit/verification.md` says how to write each. Nothing on this list is optional
+   when its row applies, and the report names each one written.
 3. **Run `./gate.sh`** (`./gate.sh fast` while iterating). It prints one line per problem,
    and nothing until it is finished. The first run in a fresh checkout compiles every
    dependency: allow it ten minutes, in the background if your shell tool has a shorter
@@ -49,9 +64,13 @@ hook blocks you, do what it says.
   (a handshake, a builder, a transaction): a typestate that consumes `self`. Linear outside,
   dynamic inside: a typestate around a runtime machine. Never booleans or coordinated
   `Option`s, and never a typestate in shared state, a row or a request.
-  **Write the choice down** in the `domain` crate docs as
-  `//! Machine: <pattern> because <reason>`: the gate fails a domain crate that has a state
-  machine and no such line.
+  **Analyse before you choose**: answer the five questions of
+  `docs/rust-kit/design-locks.md` ("Choosing the machine") one by one, in order, for this
+  lifecycle, and stop at the first yes. **Write the choice down** in the `domain` crate docs as
+  `//! Machine: <pattern> because <reason>`, where the reason names the question that decided
+  it and the fact of this lifecycle that answered it (`because 1: the order is stored in a row;
+  2: a fill's quantity decides the next state`). The gate fails a domain crate that has a state
+  machine and no such line; your report repeats the answers.
 - **Every external input gets a hard bound** (bytes, length, count, depth) decided up front.
 - **The hot path is named** and gets a criterion benchmark before it gets optimised.
 
@@ -125,8 +144,9 @@ arithmetic: the gate relaxes exactly that family there and nowhere else.
 ## Done
 
 Done means `./gate.sh` printed `GATE PASS`. Report in ten lines or fewer: the gate's
-summary line verbatim; the design locks you added; every `#[expect]` and why; every
-`SKIPPED` step and what it would have checked. Do not restate code that is in the diff.
+summary line verbatim; the design locks you added, with each state machine's pattern and
+the ordered test's answers that chose it; how each is proven (its proptest, Kani proof,
+fuzz target); every `#[expect]` and why; every `SKIPPED` step and what it would have checked. Do not restate code that is in the diff.
 If the last word was `GATE FAIL` or `GATE BLOCKED`, say so first: the work is not done.
 
 ## Merge requests
