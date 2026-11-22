@@ -1169,6 +1169,13 @@ impl Collector<'_> {
         {
             return None;
         }
+        // A macro of this file that writes a module of tests (`mod $I { #[test] fn … }`): its
+        // call is no test of its own, only an invocation.
+        if self.items.iter().any(|item| {
+            item.written_by == macro_name && item.kind == Kind::Mod && item.name.starts_with('$')
+        }) {
+            return None;
+        }
         match tokens.first() {
             Some(TokenTree::Ident(ident)) => Some(ident.to_string()),
             _ => None,
@@ -2236,6 +2243,19 @@ mod tests {
         assert!(find("tests").test && !find("tests").test_fn);
         assert!(find("tests").test);
         assert!(!find("helper").test);
+    }
+
+    #[test]
+    fn a_call_of_a_macro_that_writes_a_test_module_is_no_test() {
+        let source = "macro_rules! test_roots {\n    ($I:ident) => {\n        mod $I {\n            #[test]\n            fn sqrt() {}\n        }\n    };\n}\ntest_roots!(i8);\n";
+        let file = parse("tests/roots.rs", source, 0, 0);
+        let call = file.items.iter().find(|item| item.start == 9).unwrap();
+        assert_eq!((call.name.as_str(), call.test_fn), ("test_roots!", false));
+        assert!(
+            file.items
+                .iter()
+                .any(|item| item.name == "sqrt" && item.test_fn)
+        );
     }
 
     #[test]

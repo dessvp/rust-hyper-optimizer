@@ -973,7 +973,17 @@ pub(crate) fn report_tests(
         // A test a macro names by its parameter (`fn $name`) has no name to filter by.
         if names.len() <= list() && !names.iter().any(|name| name.contains('$')) {
             let filters: Vec<&str> = names.iter().map(String::as_str).collect();
-            writeln!(out, "  run: cargo test{package} -- {}", filters.join(" ")).ok();
+            // Tests only in integration-test files: their `--test` targets narrow the run.
+            let targets: Vec<&str> = if selectors.iter().all(|s| s.starts_with("--test ")) {
+                selectors.iter().map(String::as_str).collect()
+            } else {
+                Vec::new()
+            };
+            let mut line = format!("  run: cargo test{package}");
+            for target in &targets {
+                write!(line, " {target}").ok();
+            }
+            writeln!(out, "{line} -- {}", filters.join(" ")).ok();
             continue;
         }
         let all = selectors.iter().any(String::is_empty);
