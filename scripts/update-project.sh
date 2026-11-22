@@ -4,10 +4,16 @@
 #   scripts/update-project.sh <project-dir>            update what is out of date
 #   scripts/update-project.sh <project-dir> --check    report only; exit 1 if out of date
 #
-# A project holds a copy of the working rules (AGENTS.md) and of the reference pages
-# (docs/rust-kit/), taken when it was scaffolded or adopted. This replaces both with the
-# kit's current ones. It never touches code, and never the gate's policy (gate.sh, lints,
-# toolchain pin, deny.toml, hooks): moving policy is a deliberate change the owner makes.
+# A project holds a copy of the working rules (AGENTS.md), of the reference pages
+# (docs/rust-kit/) and of the gate's policy files, taken when it was scaffolded or adopted.
+# This brings each up to the kit's current one. It never touches code.
+#
+#   policy files     (gate.sh, deny.toml, clippy.toml, rustfmt.toml, rust-toolchain.toml,
+#                    .cargo/config.toml, the hooks) replaced while each is still a version
+#                    the kit shipped, by the kit's git history; one the owner edited is kept.
+#                    The policy is relocked only when its lock held before the update, so a
+#                    change nobody locked is never blessed. Lint tables in Cargo.toml are
+#                    the project's and are not touched.
 #
 #   AGENTS.md        replaced while it is still a version the kit shipped. One you have
 #                    edited is kept, and the kit's is written next to it as AGENTS.md.kit
@@ -50,6 +56,83 @@ LABEL="$(sed -n '1s/^kit [^ ]* · \(.*\) · [0-9][0-9-]*$/\1/p' "$REC" 2>/dev/nu
 [ -n "$LABEL" ] || LABEL="updated"
 
 sum() { cksum <"$1" | awk '{ print $1 "-" $2 }'; }
+
+# ── policy files: the kit's, unedited, follow the kit ───────────────────────────
+POLICY_LIST="gate.sh deny.toml clippy.toml rustfmt.toml rust-toolchain.toml .cargo/config.toml .claude/settings.json .claude/hooks/rust-guard.sh .githooks/pre-push"
+# Where the kit keeps each one: the template, or (the hook) the kit's own hooks.
+kit_source() { if [ "$1" = ".claude/hooks/rust-guard.sh" ]; then echo "hooks/rust-guard.sh"; else echo "template/$1"; fi; }
+# A kit file as a project gets it: as written, or rendered with or without Postgres (the
+# scaffold and adoption strip `kit:pg-begin … kit:pg-end`), in the file named by $2.
+render() { # render <source-file> <raw|1|0> <out-file>
+    cp "$1" "$3"
+    if [ "$2" != raw ]; then strip_markers "$3" "$2"; fi
+}
+# The form ($FORM: raw, 1 or 0) in which the project's copy is byte for byte a version the
+# kit once shipped, by the kit's git history; fails when it is none of them.
+FORM=""
+shipped_file() {
+    local src commit form scratch
+    src="$(kit_source "$1")"
+    scratch="$(mktemp "${TMPDIR:-/tmp}/kit-policy.XXXXXX")"
+    # The kit's file as it is now counts too, committed or not.
+    for commit in working $(git -C "$KIT" log --format=%H -- "$src" 2>/dev/null); do
+        if [ "$commit" = working ]; then
+            cp "$KIT/$src" "$scratch.src"
+        else
+            git -C "$KIT" show "$commit:$src" >"$scratch.src" 2>/dev/null || continue
+        fi
+        for form in raw 1 0; do
+            render "$scratch.src" "$form" "$scratch"
+            if cmp -s "$scratch" "$P/$1"; then
+                FORM="$form"
+                rm -f "$scratch" "$scratch.src"
+                return 0
+            fi
+        done
+    done
+    rm -f "$scratch" "$scratch.src"
+    return 1
+}
+POLICY_SYNC=""
+POLICY_FORMS=""
+POLICY_KEPT=""
+for f in $POLICY_LIST; do
+    src="$KIT/$(kit_source "$f")"
+    [ -f "$src" ] && [ -f "$P/$f" ] || continue
+    if shipped_file "$f"; then
+        # Already the kit's current file, in the project's form: nothing to do.
+        current="$(mktemp "${TMPDIR:-/tmp}/kit-policy.XXXXXX")"
+        render "$src" "$FORM" "$current"
+        if ! cmp -s "$current" "$P/$f"; then
+            POLICY_SYNC="$POLICY_SYNC $f"
+            POLICY_FORMS="$POLICY_FORMS $f=$FORM"
+        fi
+        rm -f "$current"
+    else
+        POLICY_KEPT="$POLICY_KEPT $f"
+    fi
+done
+POLICY_SYNC="${POLICY_SYNC# }"
+POLICY_KEPT="${POLICY_KEPT# }"
+LOCK_NOTE=""
+if [ -n "$POLICY_SYNC" ] && [ "$CHECK" -eq 0 ]; then
+    # The lock held before: the policy was the owner's as locked, and what changes now is
+    # only the kit's own files moving to the kit's current ones.
+    held=0
+    if (cd "$P" && ./gate.sh arch 2>/dev/null | grep -q 'policy ok'); then held=1; fi
+    for pair in $POLICY_FORMS; do
+        f="${pair%=*}"
+        render "$KIT/$(kit_source "$f")" "${pair##*=}" "$P/$f.kit-tmp"
+        cat "$P/$f.kit-tmp" >"$P/$f" # keeps the file mode
+        rm -f "$P/$f.kit-tmp"
+    done
+    if [ "$held" -eq 1 ]; then
+        (cd "$P" && ./gate.sh relock >/dev/null)
+        LOCK_NOTE="relocked"
+    else
+        LOCK_NOTE="not relocked: the policy lock did not hold before this update, so the owner relocks"
+    fi
+fi
 KITSUM="$(sum "$T/AGENTS.md")"
 TAIL_HAVE="$(sed '1d' "$REC" 2>/dev/null || true)"
 
@@ -121,7 +204,7 @@ if [ "$PAGES" != replace ] && [ -f "$REC" ] && [ "$TAIL_HAVE" != "$TAIL_WANT" ];
 
 TODO=0
 case "$RULES" in replace | missing) TODO=1 ;; esac
-if [ "$PAGES" = replace ] || [ "$SIDE" -eq 1 ] || [ "$NOTE" -eq 1 ]; then TODO=1; fi
+if [ "$PAGES" = replace ] || [ "$SIDE" -eq 1 ] || [ "$NOTE" -eq 1 ] || [ -n "$POLICY_SYNC" ]; then TODO=1; fi
 
 say() { printf '  %-15s %s\n' "$1" "$2"; }
 would() { if [ "$CHECK" -eq 1 ]; then echo "out of date: would be $1"; else echo "$1"; fi; }
@@ -151,15 +234,23 @@ report() {
         replace) say "docs/rust-kit/" "$(would "replaced with the kit's")" ;;
         keep) say "docs/rust-kit/" "kept: this project's $OTHER is not the kit's, and the pages are verified against the kit's gate and toolchain pin" ;;
     esac
-    if [ -n "$OTHER" ]; then
-        say "gate policy" "differs from the kit's ($OTHER); this script never changes it"
-    else
-        say "gate policy" "same gate and toolchain pin as the kit; not touched"
+    if [ -n "$POLICY_SYNC" ]; then
+        if [ "$CHECK" -eq 1 ]; then
+            say "gate policy" "out of date: would be replaced with the kit's: $POLICY_SYNC"
+        else
+            say "gate policy" "replaced with the kit's: $POLICY_SYNC ($LOCK_NOTE)"
+        fi
+    fi
+    if [ -n "$POLICY_KEPT" ]; then
+        say "gate policy" "kept, edited here: $POLICY_KEPT"
+    fi
+    if [ -z "$POLICY_SYNC" ] && [ -z "$POLICY_KEPT" ]; then
+        say "gate policy" "the kit's, current"
     fi
 }
 
 if [ "$TODO" -eq 0 ]; then
-    if [ "$RULES" = current ] && [ "$PAGES" = current ]; then
+    if [ "$RULES" = current ] && [ "$PAGES" = current ] && [ -z "$POLICY_KEPT" ]; then
         echo "$P is current with kit $NOW: nothing changed."
     else
         echo "$P: nothing to update from kit $NOW."
@@ -185,7 +276,7 @@ if [ -f "$REC" ]; then
     rm -f "$REC.kit-tmp"
 fi
 
-if [ "$PAGES" = replace ] || [ "$SIDE" -eq 1 ] || [ "$RULES" = replace ] || [ "$RULES" = missing ]; then
+if [ "$PAGES" = replace ] || [ "$SIDE" -eq 1 ] || [ "$RULES" = replace ] || [ "$RULES" = missing ] || [ -n "$POLICY_SYNC" ]; then
     echo "Updated $P  (kit $WAS → $NOW)"
 else
     echo "$P: nothing to update from kit $NOW; noted in docs/rust-kit/VERSION which rules it holds."

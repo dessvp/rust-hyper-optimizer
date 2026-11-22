@@ -178,6 +178,32 @@ same "an update right after adoption changes nothing" "$before" "$(tree "$R")"
 is "and says there is nothing to update" sh -c 'printf "%s" "$1" | grep -q "nothing to update"' _ "$out"
 
 # ── the agent hooks let it run, and do not hold a turn afterwards ────────────
+# ── policy files follow the kit while nobody edited them ─────────────────────
+G="$W/policy kit"      # its deny.toml is the kit's as shipped
+H="$W/policy edited"   # its owner edited deny.toml (and relocked)
+for p in "$G" "$H"; do scaffold "$p"; done
+printf '\n# the owner allows one more\n' >>"$H/deny.toml"
+(cd "$H" && ./gate.sh relock >/dev/null 2>&1)
+# Version 3 of the kit allows one more licence.
+sed -i.bak 's/^  "Zlib",$/  "Zlib",\n  "0BSD",/' "$K/template/deny.toml" && rm -f "$K/template/deny.toml.bak"
+kgit add -A && kgit commit -qm "kit version 3: one more licence" || { echo "FAIL  could not create version 3 of the test kit"; exit 1; }
+out="$("$UPDATE" "$G" --check 2>&1)"
+is "--check names the policy file that would follow the kit" sh -c 'printf "%s" "$1" | grep -q "would be replaced with the kit.s: deny.toml"' _ "$out"
+"$UPDATE" "$G" >/dev/null 2>&1
+is "an unedited deny.toml follows the kit" cmp -s "$G/deny.toml" "$K/template/deny.toml"
+is "and the policy is relocked: its lock holds" sh -c 'cd "$1" && ./gate.sh arch 2>/dev/null | grep -q "policy ok"' _ "$G"
+before="$(policy "$H")"
+out="$("$UPDATE" "$H" 2>&1)"
+same "an edited deny.toml is kept, and nothing of the policy moves" "$before" "$(policy "$H")"
+is "and the answer says it was kept" sh -c 'printf "%s" "$1" | grep -q "kept, edited here: deny.toml"' _ "$out"
+# A lock that did not hold before is never relocked by the updater.
+I="$W/policy unlocked"
+scaffold "$I"
+git -C "$K" show HEAD~1:template/deny.toml >"$I/deny.toml" 2>/dev/null
+printf '\n' >>"$I/clippy.toml"
+"$UPDATE" "$I" >/dev/null 2>&1
+is "a lock that did not hold before stays unlocked" sh -c 'cd "$1" && ! ./gate.sh arch 2>/dev/null | grep -q "policy ok"' _ "$I"
+
 if command -v jq >/dev/null 2>&1; then
     GUARD="$KIT/hooks/rust-guard.sh"
     F="$W/hooked"
