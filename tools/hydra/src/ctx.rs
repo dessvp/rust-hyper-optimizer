@@ -1120,7 +1120,7 @@ impl<'a> Graph<'a> {
             } else {
                 String::new()
             };
-            writeln!(out, "uses (exact, {total}): {}{more}", lines.join(" · ")).ok();
+            writeln!(out, "uses (resolved, {total}): {}{more}", lines.join(" · ")).ok();
         }
     }
 
@@ -1188,10 +1188,10 @@ impl<'a> Graph<'a> {
         lines.sort();
         lines.dedup();
         if lines.is_empty() {
-            writeln!(out, "implemented by (exact): nothing in the workspace").ok();
+            writeln!(out, "implemented by (resolved): nothing in the workspace").ok();
             return;
         }
-        writeln!(out, "implemented by (exact, {}):", lines.len()).ok();
+        writeln!(out, "implemented by (resolved, {}):", lines.len()).ok();
         for line in lines.iter().take(list()) {
             writeln!(out, "  {line}").ok();
         }
@@ -1298,7 +1298,7 @@ impl<'a> Graph<'a> {
         if count == 0 {
             writeln!(
                 out,
-                "used by (exact): nothing in the workspace{imports_note}{stale}"
+                "used by (resolved): nothing in the workspace{imports_note}{stale}"
             )
             .ok();
             return;
@@ -1310,7 +1310,7 @@ impl<'a> Graph<'a> {
         };
         writeln!(
             out,
-            "used by (exact, {count} items{tests_note}{imports_note}{stale}):"
+            "used by (resolved, {count} items{tests_note}{imports_note}{stale}):"
         )
         .ok();
         for line in code.iter().chain(in_tests.iter()).take(list()) {
@@ -1334,9 +1334,9 @@ impl<'a> Graph<'a> {
             crates,
             // Some reached through macro bodies or changed files, which only names can walk.
             if by_name > 0 {
-                "exact + by name"
+                "walk by references and names, not measured"
             } else {
-                "exact"
+                "walk by references, not measured"
             },
         );
     }
@@ -1553,7 +1553,7 @@ pub(crate) fn report_tests(
     if count == 0 {
         writeln!(
             out,
-            "tests that reach it ({how}): none within {TEST_DEPTH} steps — it owes one"
+            "tests that reach it ({how}): the walk found none within {TEST_DEPTH} steps; not measured, so this is no proof none does (hydra reach measures)"
         )
         .ok();
         return;
@@ -2111,8 +2111,9 @@ mod tests {
         )
         .unwrap();
         let text = run(&dir, "Store::load", &options(), Instant::now()).unwrap();
+        // Not measured, the walk never says "none" as a fact; the doc test is named below it.
         assert!(
-            text.contains("no unit or integration test; the doc tests below call it"),
+            text.contains("the walk found none") && text.contains("no proof none does"),
             "{text}"
         );
         assert!(
@@ -2132,7 +2133,7 @@ mod tests {
         std::fs::write(dir.join("src/lib.rs"), "pub fn lonely() {}\n").unwrap();
         let text = run(&dir, "lonely", &options(), Instant::now()).unwrap();
         assert!(
-            text.contains("tests that reach it (by name): none within"),
+            text.contains("tests that reach it (by name): the walk found none within"),
             "{text}"
         );
         assert!(text.contains("used by: nothing in the workspace"), "{text}");

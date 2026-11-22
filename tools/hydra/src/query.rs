@@ -685,9 +685,9 @@ fn impact_levels(
             return (
                 levels,
                 if leaves == 0 {
-                    "exact"
+                    "resolved references; not measured: hydra test runs what is measured"
                 } else {
-                    "exact; users with no symbol of their own (impl blocks, macro calls) not followed further"
+                    "resolved references; users with no symbol of their own (impl blocks, macro calls) not followed further; not measured"
                 },
             );
         }

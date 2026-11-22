@@ -102,7 +102,7 @@ pub(crate) fn run(repo: &Path, base: Option<&str>, started: Instant) -> Result<S
 
     can_break(&mut out, &index.files, callers);
     let how = if exact_count == code.len() {
-        "exact"
+        "resolved"
     } else if exact_count == 0 {
         "by name"
     } else {
