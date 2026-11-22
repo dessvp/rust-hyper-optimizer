@@ -204,6 +204,22 @@ printf '\n' >>"$I/clippy.toml"
 "$UPDATE" "$I" >/dev/null 2>&1
 is "a lock that did not hold before stays unlocked" sh -c 'cd "$1" && ! ./gate.sh arch 2>/dev/null | grep -q "policy ok"' _ "$I"
 
+# ── lint lines follow the kit while nobody chose them ──────────────────────────
+L="$W/lints kit"       # its lint lines are the kit's
+M="$W/lints edited"    # its owner raised one
+for p in "$L" "$M"; do scaffold "$p"; done
+sed -i.bak 's/^missing_docs = "warn"$/missing_docs = "deny"/' "$M/Cargo.toml" && rm -f "$M/Cargo.toml.bak"
+(cd "$M" && ./gate.sh relock >/dev/null 2>&1)
+# Version 4 of the kit lowers a lint's level.
+sed -i.bak 's/^unreachable_pub = "deny"$/unreachable_pub = "warn"/; s/^missing_docs = "warn"$/missing_docs = "allow"/' "$K/template/Cargo.toml" && rm -f "$K/template/Cargo.toml.bak"
+kgit add -A && kgit commit -qm "kit version 4: lint levels" || { echo "FAIL  could not create version 4 of the test kit"; exit 1; }
+out="$("$UPDATE" "$L" 2>&1)"
+is "a lint line at a value the kit shipped follows the kit" grep -q '^unreachable_pub = "warn"$' "$L/Cargo.toml"
+is "and the answer says which" sh -c 'printf "%s" "$1" | grep -q "follow the kit: .*unreachable_pub"' _ "$out"
+is "and the policy is relocked" sh -c 'cd "$1" && ./gate.sh arch 2>/dev/null | grep -q "policy ok"' _ "$L"
+"$UPDATE" "$M" >/dev/null 2>&1
+is "a lint line its owner chose is kept" grep -q '^missing_docs = "deny"$' "$M/Cargo.toml"
+
 if command -v jq >/dev/null 2>&1; then
     GUARD="$KIT/hooks/rust-guard.sh"
     F="$W/hooked"

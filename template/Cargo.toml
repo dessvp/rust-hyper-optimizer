@@ -48,7 +48,10 @@ uuid = { version = "1.29", default-features = false, features = ["std"] }
 # relaxes only the panic/cast family for tests, benches and examples.
 # Escapes are `#[expect(lint, reason = "...")]` only; the gate counts and prints them.
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# Denied, not forbidden: a crate declared `[package.metadata.kit] unsafe = "audited"` may lower
+# it on the smallest item with `#[expect(unsafe_code, reason = "…")]`; the gate refuses that
+# anywhere else.
+unsafe_code = "deny"
 missing_docs = "warn"
 unreachable_pub = "deny"
 unused_must_use = "deny"

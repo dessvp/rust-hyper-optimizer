@@ -114,8 +114,43 @@ for f in $POLICY_LIST; do
 done
 POLICY_SYNC="${POLICY_SYNC# }"
 POLICY_KEPT="${POLICY_KEPT# }"
+
+# ── lint lines: the kit's, at a value the kit once shipped, follow the kit ──────────
+# `table<TAB>name<TAB>value` for every line of a file's lint tables, `workspace.` dropped
+# (an adopted single crate has `[lints.rust]` where the template has `[workspace.lints.rust]`).
+lint_lines() {
+    awk '/^\[/ { t = $0; gsub(/[\[\]]/, "", t); sub(/^workspace\./, "", t); on = (t ~ /^lints\./); next }
+         on && /^[A-Za-z_][A-Za-z0-9_-]* *=/ {
+             name = $0; sub(/ *=.*/, "", name); value = $0; sub(/^[^=]*= */, "", value)
+             print t "\t" name "\t" value }' "$1"
+}
+LINT_SYNC=""
+if [ -f "$P/Cargo.toml" ]; then
+    LINT_NOW="$(lint_lines "$T/Cargo.toml")"
+    NEW_LINTS_TMP="$(mktemp "${TMPDIR:-/tmp}/kit-lints.XXXXXX")"
+    LINT_HIST="$(for commit in $(git -C "$KIT" log --format=%H -- template/Cargo.toml 2>/dev/null); do
+        if git -C "$KIT" show "$commit:template/Cargo.toml" >"$NEW_LINTS_TMP" 2>/dev/null; then
+            lint_lines "$NEW_LINTS_TMP"
+        fi
+    done | sort -u)"
+    rm -f "$NEW_LINTS_TMP"
+    while IFS="$(printf '\t')" read -r table name value; do
+        [ -n "$name" ] || continue
+        now="$(printf '%s\n' "$LINT_NOW" | awk -F '\t' -v t="$table" -v n="$name" '$1 == t && $2 == n { print $3; exit }')"
+        [ -n "$now" ] && [ "$now" != "$value" ] || continue
+        # Still a value the kit shipped for this lint: nobody chose it here.
+        if printf '%s\n' "$LINT_HIST" | grep -qxF "$table	$name	$value"; then
+            LINT_SYNC="$LINT_SYNC
+$table	$name	$value	$now"
+        fi
+    done <<EOF
+$(lint_lines "$P/Cargo.toml")
+EOF
+fi
+LINT_NAMES="$(printf '%s\n' "$LINT_SYNC" | awk -F '\t' 'NF { printf "%s%s = %s", (n++ ? ", " : ""), $2, $4 }')"
+
 LOCK_NOTE=""
-if [ -n "$POLICY_SYNC" ] && [ "$CHECK" -eq 0 ]; then
+if { [ -n "$POLICY_SYNC" ] || [ -n "$LINT_NAMES" ]; } && [ "$CHECK" -eq 0 ]; then
     # The lock held before: the policy was the owner's as locked, and what changes now is
     # only the kit's own files moving to the kit's current ones.
     held=0
@@ -126,6 +161,20 @@ if [ -n "$POLICY_SYNC" ] && [ "$CHECK" -eq 0 ]; then
         cat "$P/$f.kit-tmp" >"$P/$f" # keeps the file mode
         rm -f "$P/$f.kit-tmp"
     done
+    if [ -n "$LINT_NAMES" ]; then
+        printf '%s\n' "$LINT_SYNC" | awk -F '\t' 'NF { print }' >"$P/.kit-lints.tmp"
+        awk -v changes="$P/.kit-lints.tmp" '
+            BEGIN { FS = "\t"; while ((getline line < changes) > 0) { split(line, f, "\t"); want[f[1] "\t" f[2] "\t" f[3]] = f[4] } FS = " " }
+            /^\[/ { t = $0; gsub(/[\[\]]/, "", t); sub(/^workspace\./, "", t); on = (t ~ /^lints\./); print; next }
+            on && /^[A-Za-z_][A-Za-z0-9_-]* *=/ {
+                name = $0; sub(/ *=.*/, "", name); value = $0; sub(/^[^=]*= */, "", value)
+                key = t "\t" name "\t" value
+                if (key in want) { print name " = " want[key]; next }
+            }
+            { print }' "$P/Cargo.toml" >"$P/Cargo.toml.kit-tmp"
+        cat "$P/Cargo.toml.kit-tmp" >"$P/Cargo.toml"
+        rm -f "$P/Cargo.toml.kit-tmp" "$P/.kit-lints.tmp"
+    fi
     if [ "$held" -eq 1 ]; then
         (cd "$P" && ./gate.sh relock >/dev/null)
         LOCK_NOTE="relocked"
@@ -204,7 +253,7 @@ if [ "$PAGES" != replace ] && [ -f "$REC" ] && [ "$TAIL_HAVE" != "$TAIL_WANT" ];
 
 TODO=0
 case "$RULES" in replace | missing) TODO=1 ;; esac
-if [ "$PAGES" = replace ] || [ "$SIDE" -eq 1 ] || [ "$NOTE" -eq 1 ] || [ -n "$POLICY_SYNC" ]; then TODO=1; fi
+if [ "$PAGES" = replace ] || [ "$SIDE" -eq 1 ] || [ "$NOTE" -eq 1 ] || [ -n "$POLICY_SYNC" ] || [ -n "$LINT_NAMES" ]; then TODO=1; fi
 
 say() { printf '  %-15s %s\n' "$1" "$2"; }
 would() { if [ "$CHECK" -eq 1 ]; then echo "out of date: would be $1"; else echo "$1"; fi; }
@@ -241,10 +290,17 @@ report() {
             say "gate policy" "replaced with the kit's: $POLICY_SYNC ($LOCK_NOTE)"
         fi
     fi
+    if [ -n "$LINT_NAMES" ]; then
+        if [ "$CHECK" -eq 1 ]; then
+            say "lints" "out of date: would follow the kit: $LINT_NAMES"
+        else
+            say "lints" "follow the kit: $LINT_NAMES ($LOCK_NOTE)"
+        fi
+    fi
     if [ -n "$POLICY_KEPT" ]; then
         say "gate policy" "kept, edited here: $POLICY_KEPT"
     fi
-    if [ -z "$POLICY_SYNC" ] && [ -z "$POLICY_KEPT" ]; then
+    if [ -z "$POLICY_SYNC" ] && [ -z "$POLICY_KEPT" ] && [ -z "$LINT_NAMES" ]; then
         say "gate policy" "the kit's, current"
     fi
 }
@@ -276,7 +332,7 @@ if [ -f "$REC" ]; then
     rm -f "$REC.kit-tmp"
 fi
 
-if [ "$PAGES" = replace ] || [ "$SIDE" -eq 1 ] || [ "$RULES" = replace ] || [ "$RULES" = missing ] || [ -n "$POLICY_SYNC" ]; then
+if [ "$PAGES" = replace ] || [ "$SIDE" -eq 1 ] || [ "$RULES" = replace ] || [ "$RULES" = missing ] || [ -n "$POLICY_SYNC" ] || [ -n "$LINT_NAMES" ]; then
     echo "Updated $P  (kit $WAS → $NOW)"
 else
     echo "$P: nothing to update from kit $NOW; noted in docs/rust-kit/VERSION which rules it holds."

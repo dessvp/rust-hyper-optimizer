@@ -66,6 +66,21 @@ expect "a Machine line with no reason fails both" fail "Machine:"
 restore
 expect "restored, both pass again" pass
 
+# ── unsafe: only a crate declared audited may lower the lint ─────────────────
+printf '\n#[expect(unsafe_code, reason = "raw")]\npub fn raw() {}\n' >>"$ADAPTERS"
+expect "lowering unsafe_code in a crate not declared audited fails both" fail "without declaring itself audited"
+restore
+printf '\n#![expect(\n    unsafe_code,\n    reason = "raw"\n)]\n' >"$W/inner.rs"
+cat "$W/inner.rs" "$W/adapters.keep" >"$ADAPTERS"
+expect "so does the multi-line inner form" fail "without declaring itself audited"
+restore
+cp crates/adapters/Cargo.toml "$W/adapters-manifest.keep"
+printf '\n[package.metadata.kit]\nunsafe = "audited"\n' >>crates/adapters/Cargo.toml
+printf '\n#[expect(unsafe_code, reason = "raw")]\npub fn raw() {}\n' >>"$ADAPTERS"
+expect "a crate declared audited may lower it" pass
+restore
+cp "$W/adapters-manifest.keep" crates/adapters/Cargo.toml
+
 # ── ownership ────────────────────────────────────────────────────────────────
 printf '\n/// A view.\npub struct View<'"'"'a>(pub &'"'"'a str);\n' >>"$ADAPTERS"
 expect "a public borrowing struct in adapters fails both" fail "lifetime parameter"

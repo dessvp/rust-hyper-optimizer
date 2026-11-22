@@ -293,6 +293,26 @@ $name must inherit the workspace lints unchanged: [lints] workspace = true"
 $(members)
 EOF
     fi
+    # Unsafe code is denied. A crate that cannot do without it (a container, FFI, SIMD)
+    # declares `[package.metadata.kit] unsafe = "audited"` in its Cargo.toml and lowers the
+    # lint on the smallest item with `#[expect(unsafe_code, reason = "…")]`; every unsafe
+    # block keeps its `// SAFETY:` comment (undocumented_unsafe_blocks) and miri runs on it.
+    # Such an attribute in any other crate fails here.
+    local audited unsafe_dir unsafe_name found
+    audited="$(jq -r '.packages[] | select(.metadata.kit.unsafe == "audited") | .name' "$TMP/meta.json")"
+    while IFS="$(printf '\t')" read -r unsafe_name unsafe_dir _role; do
+        [ -n "$unsafe_dir" ] && [ -d "$unsafe_dir/src" ] || continue
+        printf '%s\n' "$audited" | grep -qx "$unsafe_name" && continue
+        # The attribute on one line, or opening one whose next lines name the lint.
+        found="$(grep -rnE -A2 '#!?\[(allow|expect)\(' "$unsafe_dir/src" 2>/dev/null | grep -E 'unsafe_code' | head -3)"
+        if [ -n "$found" ]; then
+            bad="$bad
+$unsafe_name lowers unsafe_code without declaring itself audited: add [package.metadata.kit] unsafe = \"audited\" to its Cargo.toml when unsafe is the only way, or remove the unsafe code
+$found"
+        fi
+    done <<EOF
+$(members)
+EOF
     # Design lock: a domain crate with a state machine says which pattern and why, in its docs.
     local domain_dir
     while IFS= read -r domain_dir; do
