@@ -548,6 +548,47 @@ mod tests {
     }
 
     #[test]
+    fn a_line_range_is_replaced_only_when_the_file_still_parses() {
+        let dir = repo("edit-lines");
+        let out = run(
+            &dir,
+            "src/lib.rs:6-6",
+            "    n.saturating_add(1)\n",
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(
+            out.starts_with("replaced lines 6-6 in fn price of src/lib.rs"),
+            "{out}"
+        );
+        let text = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+        assert!(text.contains("    n.saturating_add(1)\n}"), "{text}");
+        let broken = run(
+            &dir,
+            "src/lib.rs:6-6",
+            "    n.saturating_add(\n",
+            Instant::now(),
+        );
+        assert!(broken.is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+            text
+        );
+        assert!(run(&dir, "src/lib.rs:90-91", "x\n", Instant::now()).is_err());
+    }
+
+    #[test]
+    fn an_empty_insert_is_refused() {
+        let dir = repo("edit-empty");
+        let refused = insert(&dir, "price", Insert::After, "  \n", Instant::now());
+        assert!(refused.is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+            SOURCE
+        );
+    }
+
+    #[test]
     fn comment_lines_the_new_text_restates_are_not_left_twice() {
         let dir = repo("edit-comments");
         std::fs::write(

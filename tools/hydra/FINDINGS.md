@@ -182,16 +182,20 @@ regressions the unit tests did not.
 tealdeer (`--original`, issue #367; tests pass, the gate's doc-test step failed on a binary-only
 crate before any change), an order-book matching engine scaffolded with `--kind engine`
 (GATE PASS with kani, fuzz and 56/56 mutants caught; about 39 of 45 items passed check first
-time), unicode-segmentation (performance, still running when this was written).
+time), unicode-segmentation (four scripts 4–8% faster, Hindi 9% slower; property tests found
+three real panics, now fixed; GATE PASS).
+
+The round ended in consolidation: the fixes of rounds five to seven had grown case by case, so
+three causes were taken up at the root (213–215) and their special cases deleted.
 
 | # | Project | Finding | Status |
 |---|---|---|---|
-| 193 | orderbook | `edit` replacing a struct with a multi-line attribute (`#[nutype(…)]`, `#[command(\n…\n)]`) left the old attribute above the new text and said "replaced": E0255, E0119 | fixed: an item's head takes in a multi-line attribute whole (the nearest `#[` whose brackets close on that line); index format 7; tested |
+| 193 | orderbook | `edit` replacing a struct with a multi-line attribute (`#[nutype(…)]`, `#[command(\n…\n)]`) left the old attribute above the new text and said "replaced": E0255, E0119 | fixed: an item's head comes from the parser's attribute spans (doc comments are attributes), multi-line ones whole, brackets inside strings no matter; index format 7; tested |
 | 194 | tealdeer, orderbook | `ctx` gives a read window but no source, so every item was read again by hand | fixed: `body=true` (`--body`) adds the item's numbered source, docs and attributes included, up to 150 lines; a larger item keeps its window |
 | 195 | tealdeer | The gate's doc-test step fails on a binary-only crate (`cargo test --doc`: no library) | fixed in the kit: doc tests run only when a library, rlib or proc-macro target exists; reaches projects by the updater |
 | 196 | tealdeer | A test build stopped by 56 deny-level `unreachable_pub` errors said only "test FAIL" | fixed: the gate's summary names the lints the manifest denies that stopped the build and the call that fixes them (`hydra_rewrite suggested=unreachable_pub`) |
 | 197 | tealdeer | Bare `test` ran 4 tests picked from the diff and said "4 passed" while the suite did not build | fixed: it says it ran the tests the change reaches; `target=all` runs the whole suite and the doc tests where there is a library; `target=a,b` takes several |
-| 198 | tealdeer | `features` called a crate's deliberate refusal (`compile_error!` without a TLS backend) four failures | fixed: a `compile_error!` under `cfg(not(any(feature = …)))` is read, features are expanded through what they enable, and such a combination is "refused by design … (compile_error! at src/main.rs:26)", not built: 0 fail, 4 refused |
+| 198 | tealdeer | `features` called a crate's deliberate refusal (`compile_error!` without a TLS backend) four failures | fixed: a combination whose build stops on the crate's own `compile_error!` (as the compiler reports it) is "refused by design: at least one of the features … must be enabled (src/main.rs:26)": 0 fail, 4 refused; features come from cargo metadata |
 | 199 | tealdeer | `rewrite` left a 130-column line to reflow by hand | fixed: an applied rewrite formats the files it wrote (rustfmt, the crate's edition, the project's rustfmt.toml) and says the printed lines are numbered as before |
 | 200 | tealdeer, orderbook | `map`, `count`, `edit`, `test`, `gate` answers carried no `~tokens` | fixed: every answer, command line and MCP, ends with its token cost |
 | 201 | orderbook | `edit` would not take `impl OrderId` as a name | fixed: `impl Type` and `impl Trait for Type` name an impl block, in ctx, edit and everything that resolves |
@@ -203,7 +207,16 @@ time), unicode-segmentation (performance, still running when this was written).
 | 207 | orderbook | A stale `path:line` (after an edit moved the item) silently resolves to whatever is there now | open |
 | 208 | orderbook | `ctx run` listed `transition` among its uses (by name) | open |
 | 209 | orderbook | Mutants says every survivor is a missing test, also for an equivalent mutant (`|` for `^` on disjoint bits) | open |
-| 210 | tealdeer | No field- or line-range edit: one struct field meant replacing the whole item | open |
+| 210 | tealdeer | No field- or line-range edit: one struct field meant replacing the whole item | fixed: `edit path.rs:12-14 <text>` replaces those lines, written only when the file still parses, and says which item they sat in; tested |
+| 211 | unicode-segmentation | The gate's auto-fix normalised a string literal's Unicode (e + combining accent → é) and broke a test on untouched code | fixed in the kit: fixes that change behaviour (`unicode_not_nfc`) are never auto-applied by the gate (still reported and counted), nor by `rewrite --suggested` |
+| 212 | unicode-segmentation | `mutants ok(no change)` after three commits made on master itself | fixed in the kit: on the default branch the commits are counted against its upstream; when nothing is mutated the step says `none(no change against …)`, never ok; timed-out mutants are named |
+| 213 | *self* (rounds 5–7) | An answer printed a zero, "none", "N passed" or "ok" from a source that could not see everything (`refs` on a field: "0 uses (exact)" while the file was being re-indexed) | fixed at the root for refs: each file reports which source answered (exact, by name, or none could search it), and a count with an unsearched file is "at least N", with which files and what can search them; test selection says when it ran a subset, the gate's mutants say none, not ok |
+| 214 | *self* (rounds 5–7) | Structure re-derived from text in seven places (item heads by bracket counting, three copies of "the item a doc line belongs to", `Cargo.toml` parsed by hand for features, editions, criterion, libraries and the kit's metadata, `compile_error!` guards read from source) | fixed at the root: heads come from the parser's attribute spans, one lookup for lines above an item; a `meta` module reads `cargo metadata` once (cached by the manifests' contents) for every manifest fact; refusals are read from the compiler; audit reads `unsafe_code` attributes from the parser |
+| 215 | *self* (rounds 5–7) | Semantics from name tables (`str::parse` → `from_str`, serde and borsh entry names, an iterator case, a generic-helper case) | fixed at the root: one structural rule — a method of an impl of a trait defined outside the workspace may be reached by whatever holds a value of its type (names it, or calls a function returning it); labelled by name, never exact; the table and the special cases are deleted; a workspace trait resolves exactly through the index's trait relations; tested |
+| 216 | unicode-segmentation | Run lines mixed `--test a --test b -- module::`, which filters the integration targets and leaves the library's tests out: `test_graphemes` never ran | fixed: integration targets and library modules get lines of their own (`--test a --test b`, and `--lib -- module::`): 33 → 67 tests run |
+| 217 | *self* | Uncertain clippy fixes (`Unspecified`) were kept on a successful compile alone | fixed: a suggestion clippy does not mark `MachineApplicable` is applied only with the tests that reach it run, and rolled back if they fail |
+| 218 | *self* | `refs Store::x` also matched `SessionStore#x` (owner matched as a substring) | fixed: the owner is a whole symbol descriptor; tested |
+| 219 | *self* | The updater copied the kit's working tree: a kit change still being written reached every project at its next session | fixed in the kit: projects take the kit as last committed; tested |
 
 ## Round six: unsafe code and features, a proc-macro feature, an async trait change (2026-11-22)
 
