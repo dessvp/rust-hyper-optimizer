@@ -1511,6 +1511,14 @@ impl<'ast> Visit<'ast> for Collector<'_> {
                 end,
             );
             self.within(at, false, |this| this.tokens(&node.mac.tokens));
+            // A type the macro writes by a literal name (`pub enum Keyword { … }`, not
+            // `enum $name`) exists: it is an item, found where the macro defines it.
+            for (kind, name) in written_types(&node.mac.tokens) {
+                self.record(kind, name, String::new(), true, false, ident.span(), end);
+                if let Some(item) = self.items.last_mut() {
+                    item.signature = format!("written by macro_rules! {ident}");
+                }
+            }
         } else if let Ok(inner) = syn::parse2::<syn::File>(node.mac.tokens.clone()) {
             // A macro that wraps ordinary items (`cfg_if!`, a crate's own `cfg_*!`): its items
             // are items. The tokens keep their places, so spans are exact.
@@ -1630,6 +1638,39 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         }
         syn::visit::visit_attribute(self, node);
     }
+}
+
+/// The types a `macro_rules!` body names literally: `enum Keyword`, `struct Span`, never
+/// `enum $name`.
+fn written_types(stream: &TokenStream) -> Vec<(Kind, String)> {
+    let mut found = Vec::new();
+    let trees: Vec<TokenTree> = stream.clone().into_iter().collect();
+    for (at, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Group(group) => found.extend(written_types(&group.stream())),
+            TokenTree::Ident(keyword) => {
+                let kind = match keyword.to_string().as_str() {
+                    "enum" => Kind::Enum,
+                    "struct" => Kind::Struct,
+                    "trait" => Kind::Trait,
+                    _ => continue,
+                };
+                let dollar = at
+                    .checked_sub(1)
+                    .and_then(|before| trees.get(before))
+                    .is_some_and(|tree| matches!(tree, TokenTree::Punct(p) if p.as_char() == '$'));
+                if let (false, Some(TokenTree::Ident(name))) =
+                    (dollar, trees.get(at.saturating_add(1)))
+                {
+                    found.push((kind, name.to_string()));
+                }
+            }
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+    found.dedup_by(|a, b| a.1 == b.1);
+    found
 }
 
 /// A use tree as it is written, without spaces: `crate::clients::{Client, Message as M}`.

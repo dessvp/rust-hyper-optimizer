@@ -131,7 +131,22 @@ pub(crate) fn resolve(index: &Index, target: &str, options: &Options) -> Vec<(us
                 .is_some_and(|item| !item.test && item.kind != Kind::Impl)
         })
         .collect();
-    if code.is_empty() { all } else { code }
+    let chosen = if code.is_empty() { all } else { code };
+    // A bare name is the type, not a variant of another type that happens to share it:
+    // `Keyword` is the enum, `AnalyzeFormatKind::Keyword` is asked for by its owner.
+    let unqualified = !target.contains("::") && !target.starts_with('~');
+    let types: Vec<(usize, usize)> = chosen
+        .iter()
+        .copied()
+        .filter(|(f, i)| {
+            query::item_at_of(index, *f, *i).is_some_and(|item| item.kind != Kind::Variant)
+        })
+        .collect();
+    if unqualified && !types.is_empty() && types.len() < chosen.len() {
+        types
+    } else {
+        chosen
+    }
 }
 
 /// `path:line` or `path:line:column`.
@@ -743,12 +758,7 @@ fn uses(out: &mut String, index: &Index, file: &File, item: &Item) {
         {
             continue;
         }
-        // The items that define the name, from the index's own table (built once).
-        let candidates: Vec<(&File, &Item)> = index
-            .definitions(reference.name)
-            .filter_map(|(f, i)| Some((index.files.get(f)?, index.files.get(f)?.items.get(i)?)))
-            .filter(|(def_file, def)| !(std::ptr::eq(*def_file, file) && def.start == item.start))
-            .collect();
+        let candidates = definitions_of(index, file, item, reference.name);
         if candidates.is_empty() {
             continue;
         }
@@ -830,6 +840,32 @@ fn uses(out: &mut String, index: &Index, file: &File, item: &Item) {
             String::new()
         };
         writeln!(out, "uses ({total}): {}{more}", lines.join(" · ")).ok();
+    }
+}
+
+/// The items that define a name, from the index's own table, the item itself left out. A name
+/// that is a type and a variant is the type (`ParserError` in `ParserError::ParserError(…)` is
+/// the enum; the variant is the qualified use).
+fn definitions_of<'a>(
+    index: &'a Index,
+    file: &File,
+    item: &Item,
+    name: u32,
+) -> Vec<(&'a File, &'a Item)> {
+    let candidates: Vec<(&File, &Item)> = index
+        .definitions(name)
+        .filter_map(|(f, i)| Some((index.files.get(f)?, index.files.get(f)?.items.get(i)?)))
+        .filter(|(def_file, def)| !(std::ptr::eq(*def_file, file) && def.start == item.start))
+        .collect();
+    let has_type = candidates.iter().any(|(_, d)| d.kind != Kind::Variant);
+    let has_variant = candidates.iter().any(|(_, d)| d.kind == Kind::Variant);
+    if has_type && has_variant {
+        candidates
+            .into_iter()
+            .filter(|(_, d)| d.kind != Kind::Variant)
+            .collect()
+    } else {
+        candidates
     }
 }
 
