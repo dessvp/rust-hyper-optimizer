@@ -30,14 +30,8 @@ use crate::state;
 
 const EXACT_FILE: &str = "exact.index";
 const SCIP_FILE: &str = "index.scip";
-/// Held by the process that is rebuilding the index: its pid.
-const BUILDING_FILE: &str = "exact.building";
-/// Why the last build failed, and the tree it failed on.
-const FAILED_FILE: &str = "exact.failed";
 /// rust-analyzer's configuration for the run: every feature on.
 const CONFIG_FILE: &str = "rust-analyzer.json";
-/// A rebuild older than this has died without saying so; another may start.
-const BUILD_MINUTES: u64 = 15;
 const MAGIC: &[u8; 8] = b"HYDRAEX1";
 /// SCIP's role bit for a definition.
 const DEFINITION: i32 = 1;
@@ -112,78 +106,9 @@ pub(crate) fn load(repo: &Path) -> Option<std::rc::Rc<Exact>> {
             .any(|file| !exact.fresh(repo, &file.path))
     });
     if stale {
-        refresh(repo);
+        crate::background::EXACT.start(repo);
     }
     found
-}
-
-/// Whether a rebuild of the exact index is running now.
-pub(crate) fn rebuilding(repo: &Path) -> bool {
-    state::dir_for(repo).is_ok_and(|dir| alive(&dir.join(BUILDING_FILE)))
-}
-
-/// Whether the rebuild that holds `building` is still running: its pid answers, and it began
-/// less than [`BUILD_MINUTES`] ago.
-fn alive(building: &Path) -> bool {
-    let Ok(pid) = std::fs::read_to_string(building) else {
-        return false;
-    };
-    let recent = std::fs::metadata(building)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|at| at.elapsed().ok())
-        .is_some_and(|age| age.as_secs() < BUILD_MINUTES.saturating_mul(60));
-    recent
-        && Command::new("kill")
-            .args(["-0", pid.trim()])
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-}
-
-/// Starts `hydra exact` on `repo` in a process of its own, unless one is running, under
-/// `cargo test`, or with `HYDRA_NO_REFRESH` set. It outlives this process.
-fn refresh(repo: &Path) {
-    if cfg!(test) || std::env::var_os("HYDRA_NO_REFRESH").is_some() {
-        return;
-    }
-    let Ok(dir) = state::dir_for(repo) else {
-        return;
-    };
-    let building = dir.join(BUILDING_FILE);
-    if alive(&building) || failure(repo).is_some() {
-        return;
-    }
-    let (Ok(exe), Ok(log)) = (
-        std::env::current_exe(),
-        std::fs::File::create(dir.join("exact.log")),
-    ) else {
-        return;
-    };
-    // Claimed before the child starts, so two queries at once start one rebuild.
-    if std::fs::write(&building, std::process::id().to_string()).is_err() {
-        return;
-    }
-    let mut command = Command::new(exe);
-    command
-        .arg("exact")
-        .arg(repo)
-        .env("HYDRA_NO_REFRESH", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
-    if let Ok(err) = log.try_clone() {
-        command.stderr(err);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0);
-    }
-    match command.spawn() {
-        // The child's pid, so the claim lives as long as the rebuild, not this query.
-        Ok(child) => drop(std::fs::write(&building, child.id().to_string())),
-        Err(_) => drop(std::fs::remove_file(&building)),
-    }
 }
 
 /// The stored exact index of `repo`, if one was built.
@@ -219,35 +144,19 @@ pub(crate) fn build(repo: &Path, started: Instant) -> Result<String> {
     let run_started = now_ns();
     let config = dir.join(CONFIG_FILE);
     std::fs::write(&config, r#"{"cargo":{"features":"all"}}"#)?;
-    // This process is the one rebuilding: a query meanwhile starts no second one.
-    let building = dir.join(BUILDING_FILE);
-    std::fs::write(&building, std::process::id().to_string())?;
-    let result = build_with(repo, &dir, &scip, &config, run_started, started);
-    drop(std::fs::remove_file(&building));
-    record(repo, &dir, result.as_ref().err().map(ToString::to_string));
-    result
-}
-
-/// Keeps a failed build's reason with the tree it failed on, or clears it after a success:
-/// answers say why they are by name, and no rebuild is tried until the code changes.
-fn record(repo: &Path, dir: &Path, failed: Option<String>) {
-    let path = dir.join(FAILED_FILE);
-    match failed {
-        None => drop(std::fs::remove_file(&path)),
-        Some(reason) => {
-            let tree = crate::fingerprint::compute(repo, dir).digest;
-            let reason = reason.replace('\n', " ");
-            drop(std::fs::write(&path, format!("{tree}\n{reason}")));
-        }
-    }
+    // As the background job: an answer meanwhile starts no second build, a failure is kept.
+    crate::background::EXACT.run(repo, || {
+        build_with(repo, &dir, &scip, &config, run_started, started)
+    })
 }
 
 /// Where the exact index of `repo` stands, for an answer that is by name because of it: being
 /// built, failed for the code as it is (and why), or to be rebuilt by the next question.
 pub(crate) fn condition(repo: &Path) -> String {
-    if rebuilding(repo) {
+    let job = crate::background::EXACT;
+    if job.running(repo) {
         "the exact index is being built in the background: ask again in seconds".to_owned()
-    } else if let Some(reason) = failure(repo) {
+    } else if let Some(reason) = job.failure(repo) {
         format!(
             "the exact index could not be built for this code, so these answers are by name; it is tried again when the code changes ({reason})"
         )
@@ -256,17 +165,9 @@ pub(crate) fn condition(repo: &Path) -> String {
     }
 }
 
-/// Why the exact index could not be built for the code as it is now, if it could not.
-pub(crate) fn failure(repo: &Path) -> Option<String> {
-    let dir = state::dir_for(repo).ok()?;
-    let text = std::fs::read_to_string(dir.join(FAILED_FILE)).ok()?;
-    let (tree, reason) = text.split_once('\n')?;
-    (tree == crate::fingerprint::compute(repo, &dir).digest).then(|| reason.trim().to_owned())
-}
-
 /// The toolchain hydra itself is pinned to (its `rust-toolchain.toml`), which carries a
 /// rust-analyzer wherever hydra was built.
-fn own_toolchain() -> &'static str {
+pub(crate) fn own_toolchain() -> &'static str {
     include_str!("../rust-toolchain.toml")
         .lines()
         .find_map(|line| {
@@ -759,22 +660,18 @@ mod tests {
     use super::{Exact, ExactFile, Occurrence, decode, names, store, with_paths};
 
     #[test]
-    fn a_failed_build_is_reported_until_the_code_changes() -> crate::error::Result<()> {
-        let repo = std::env::temp_dir().join(format!("hydra-exact-failed-{}", std::process::id()));
+    fn a_failed_build_is_said_in_the_answers() -> crate::error::Result<()> {
+        let repo = crate::testutil::temp_dir("exact-failed");
         std::fs::create_dir_all(repo.join("src"))?;
         std::fs::write(repo.join("src/lib.rs"), "pub fn a() {}\n")?;
-        let dir = crate::state::dir_for(&repo)?;
-        super::record(&repo, &dir, Some("no analyzer\nfor this".to_owned()));
-        assert_eq!(
-            super::failure(&repo).as_deref(),
-            Some("no analyzer for this")
+        let failed: crate::error::Result<()> = crate::background::EXACT
+            .run(&repo, || Err(crate::error::Error::external("no analyzer")));
+        assert!(failed.is_err());
+        assert!(
+            super::condition(&repo).contains("could not be built"),
+            "{}",
+            super::condition(&repo)
         );
-        assert!(super::condition(&repo).contains("could not be built"));
-        std::fs::write(repo.join("src/lib.rs"), "pub fn b() {}\n")?;
-        assert_eq!(super::failure(&repo), None);
-        super::record(&repo, &dir, None);
-        assert!(!dir.join(super::FAILED_FILE).exists());
-        drop(std::fs::remove_dir_all(&repo));
         Ok(())
     }
 

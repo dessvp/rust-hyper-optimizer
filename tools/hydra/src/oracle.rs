@@ -25,6 +25,9 @@ use crate::index::{File, Index, Item, Kind};
 /// Functions checked when no `--sample` is given.
 pub(crate) const DEFAULT_SAMPLE: usize = 12;
 
+/// Among the caught tests: one of hydra's commands failed to build with the body broken.
+const BUILD_STOPPED: &str = "(build stopped by the break)";
+
 /// What one sampled function's check found.
 enum Verdict {
     /// hydra's commands catch every failing test and its answer names them all.
@@ -44,7 +47,23 @@ enum Verdict {
     Skipped(String),
 }
 
+/// One oracle at a time per repository: they share its copy.
 pub(crate) fn run(
+    repo: &Path,
+    sample: usize,
+    target: Option<&str>,
+    started: Instant,
+) -> Result<String> {
+    let job = crate::background::ORACLE;
+    if job.running(repo) {
+        return Err(Error::usage(
+            "oracle: another oracle is running on this repository (they share its copy); ask again when it is done",
+        ));
+    }
+    job.run(repo, || run_claimed(repo, sample, target, started))
+}
+
+fn run_claimed(
     repo: &Path,
     sample: usize,
     target: Option<&str>,
@@ -58,6 +77,11 @@ pub(crate) fn run(
     }
     let index = crate::query::open(repo)?;
     let exact = crate::exact::load(repo);
+    // And with the tests measured on this tree, as the answers are given.
+    if !crate::reach::load(repo).is_some_and(|(_, fresh)| fresh) {
+        crate::reach::build(repo, started)?;
+    }
+    let reach = crate::reach::load(repo).map(|(reach, _)| reach);
     let chosen = choose(repo, &index, sample, target);
     if chosen.is_empty() {
         return Err(Error::usage(&match target {
@@ -66,14 +90,17 @@ pub(crate) fn run(
         }));
     }
     let tree = copy_of(repo)?;
-    let baseline = crate::rewrite::test_binaries(&tree)?;
+    let clean = Instant::now();
+    let baseline = suite(&tree, 300)?;
+    // A broken copy whose tests run five times longer than the clean suite has one that hangs.
+    let limit = clean.elapsed().as_secs().saturating_mul(5).max(30);
     if baseline
         .failed
         .iter()
-        .any(|name| name.starts_with("(no test named)"))
+        .any(|name| name.starts_with("(no test named)") || name.starts_with("(timed out)"))
     {
         return Err(Error::external(&format!(
-            "oracle: the tests do not build and run unchanged, so nothing can be measured: {}",
+            "oracle: the tests do not build, run and finish unchanged, so nothing can be measured: {}",
             baseline.failed.join("; ")
         )));
     }
@@ -91,19 +118,32 @@ pub(crate) fn run(
             continue;
         };
         let neighbours = crate::ctx::neighbours(repo, &index, exact.as_deref(), *at);
-        let named: Vec<&str> = neighbours
-            .tests
-            .iter()
-            .filter_map(|test| item_at(&index, *test))
-            // An invocation that writes tests names them.
-            .flat_map(|(_, test)| {
-                if test.writes.is_empty() {
-                    vec![test.name.as_str()]
-                } else {
-                    test.writes.split(' ').collect()
-                }
-            })
-            .collect();
+        // The tests the answer names: measured ones when its code was measured, else the walk's.
+        let measured: Option<Vec<String>> = reach.as_ref().and_then(|reach| {
+            let ids = reach.measured(&file.path, item.start, item.end)?;
+            Some(
+                ids.iter()
+                    .filter_map(|id| reach.test(*id))
+                    .map(|test| test.name.clone())
+                    .collect(),
+            )
+        });
+        let named: Vec<&str> = match &measured {
+            Some(names) => names.iter().map(String::as_str).collect(),
+            None => neighbours
+                .tests
+                .iter()
+                .filter_map(|test| item_at(&index, *test))
+                // An invocation that writes tests names them.
+                .flat_map(|(_, test)| {
+                    if test.writes.is_empty() {
+                        vec![test.name.as_str()]
+                    } else {
+                        test.writes.split(' ').collect()
+                    }
+                })
+                .collect(),
+        };
         // The answer Claude reads, and the commands in it.
         let place = format!("{}:{}", file.path, item.start);
         let answer = crate::ctx::run(repo, &place, &options, started)?;
@@ -112,6 +152,7 @@ pub(crate) fn run(
             named: &named,
             commands: &commands,
             already: &already,
+            limit,
         };
         let verdict = check(&tree, file, item, &judged)?;
         tally.add(&verdict);
@@ -177,6 +218,8 @@ struct Judged<'a> {
     commands: &'a [Vec<String>],
     /// Tests that fail with nothing changed: not the function's.
     already: &'a BTreeSet<&'a str>,
+    /// Seconds a broken copy's test binary may run before it is taken to hang.
+    limit: u64,
 }
 
 #[derive(Default)]
@@ -263,8 +306,12 @@ fn copy_of(repo: &Path) -> Result<PathBuf> {
     let mut source = repo.as_os_str().to_owned();
     source.push("/");
     let status = std::process::Command::new("rsync")
+        // By content, and with the time of copying (no `-t`): a file put back after a run that
+        // died broken is newer than the binary built from it, so cargo rebuilds it; a file
+        // already equal is left alone, its build kept.
         .args([
-            "-a",
+            "-rlpD",
+            "--checksum",
             "--delete",
             "--exclude",
             "/target",
@@ -279,7 +326,22 @@ fn copy_of(repo: &Path) -> Result<PathBuf> {
             "oracle: rsync could not copy the repository into hydra's state directory",
         ));
     }
+    // A run that died with a body broken left its file named: put back by content above, it is
+    // written once more so its time is now and cargo rebuilds what was built broken.
+    let marker = broken_marker(&tree);
+    if let Ok(relative) = std::fs::read_to_string(&marker) {
+        let path = tree.join(relative.trim());
+        if let Ok(text) = std::fs::read(&path) {
+            std::fs::write(&path, text)?;
+        }
+        std::fs::remove_file(&marker)?;
+    }
     Ok(tree)
+}
+
+/// Names the copy's file whose body is broken while a check runs.
+fn broken_marker(tree: &Path) -> PathBuf {
+    tree.with_extension("broken")
 }
 
 /// Replaces the function's body by a panic in the copy, runs the whole suite and then hydra's
@@ -292,14 +354,25 @@ fn check(tree: &Path, file: &File, item: &Item, judged: &Judged<'_>) -> Result<V
     };
     let mut changed = original.clone();
     changed.replace_range(open..close, "{ ::core::panic!(\"hydra oracle\") }");
+    // Named before the body breaks, cleared once it is back: a run that dies between leaves it.
+    let marker = broken_marker(tree);
+    std::fs::write(&marker, &file.path)?;
     std::fs::write(&path, &changed)?;
-    let outcome = run_broken(tree, judged.commands);
+    let outcome = run_broken(tree, judged.commands, judged.limit);
     std::fs::write(&path, &original)?;
+    std::fs::remove_file(&marker)?;
     let (suite, caught) = outcome?;
     if suite.iter().any(|name| name.starts_with("(no test named)")) {
         return Ok(Verdict::Skipped(
             "it does not compile with its body replaced by a panic".to_owned(),
         ));
+    }
+    // A test hangs (a loop retrying what now panics): it reaches the function, but which test
+    // it is no output says, so nothing can be judged.
+    if let Some(hung) = suite.iter().find(|name| name.starts_with("(timed out)")) {
+        return Ok(Verdict::Skipped(format!(
+            "with its body replaced by a panic a test hangs ({hung}), so which tests reach it is not measured"
+        )));
     }
     let failing: Vec<&String> = suite
         .iter()
@@ -307,7 +380,7 @@ fn check(tree: &Path, file: &File, item: &Item, judged: &Judged<'_>) -> Result<V
         .collect();
     let missed: Vec<String> = failing
         .iter()
-        .filter(|name| !caught.contains(name.as_str()))
+        .filter(|name| !caught.contains(BUILD_STOPPED) && !caught.contains(name.as_str()))
         .map(|name| (*name).clone())
         .collect();
     if !missed.is_empty() {
@@ -323,7 +396,7 @@ fn check(tree: &Path, file: &File, item: &Item, judged: &Judged<'_>) -> Result<V
             !judged
                 .named
                 .iter()
-                .any(|test| name.split("::").any(|part| part == *test))
+                .any(|test| *name == test || name.split("::").any(|part| part == *test))
         })
         .map(|name| (*name).clone())
         .collect();
@@ -341,21 +414,51 @@ fn check(tree: &Path, file: &File, item: &Item, judged: &Judged<'_>) -> Result<V
 
 /// On the broken copy: the tests of the whole suite that fail, and those that fail under
 /// hydra's commands.
-fn run_broken(tree: &Path, commands: &[Vec<String>]) -> Result<(Vec<String>, BTreeSet<String>)> {
-    let suite = crate::rewrite::test_binaries(tree)?.failed;
+fn run_broken(
+    tree: &Path,
+    commands: &[Vec<String>],
+    limit: u64,
+) -> Result<(Vec<String>, BTreeSet<String>)> {
+    let suite = suite(tree, limit)?.failed;
     let mut caught = BTreeSet::new();
     let failing_any = suite
         .iter()
         .any(|name| !name.starts_with("(no test named)"));
     if failing_any {
         for args in commands {
-            let output = crate::test::cargo_test(tree, args)?;
-            caught.extend(crate::rewrite::failed_tests(&String::from_utf8_lossy(
-                &output.stdout,
-            )));
+            let output = crate::test::cargo_test(tree, args, limit)?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            // A command whose build the break stops (examples using a broken proc macro) runs
+            // no test, but fails in front of whoever runs it: the break is caught.
+            if !output.success && !stdout.contains("test result:") && !output.timed_out {
+                caught.insert(BUILD_STOPPED.to_owned());
+            }
+            caught.extend(crate::rewrite::failed_tests(&stdout));
         }
     }
     Ok((suite, caught))
+}
+
+/// The whole suite's failing tests: every test binary, and the doc tests where there is a
+/// library (a doc test is a test too: `src/lib.rs - Error::position (line 45)`).
+struct Suite {
+    failed: Vec<String>,
+}
+
+fn suite(tree: &Path, limit: u64) -> Result<Suite> {
+    let mut failed = crate::rewrite::test_binaries_within(tree, limit)?.failed;
+    let library = crate::meta::of(tree).is_some_and(|meta| meta.has_library());
+    let built = !failed
+        .iter()
+        .any(|name| name.starts_with("(no test named)"));
+    if library && built {
+        let args = ["--workspace", "--all-features", "--doc"].map(str::to_owned);
+        let output = crate::test::cargo_test(tree, &args, limit)?;
+        failed.extend(crate::rewrite::failed_tests(&String::from_utf8_lossy(
+            &output.stdout,
+        )));
+    }
+    Ok(Suite { failed })
 }
 
 /// The byte range of the function's body block, braces included: the function of the item's

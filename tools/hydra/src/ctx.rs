@@ -677,7 +677,9 @@ fn describe(
         graph.uses(out, file, item);
         graph.used_by(out, symbol, item);
         graph.implemented_by(out, symbol);
-        graph.tests(out, crates, symbol, (file_at, item_at));
+        if !measured_tests(out, view.repo, index, file, item) {
+            graph.tests(out, crates, symbol, (file_at, item_at));
+        }
         report_doc_tests(out, view.repo, index, crates, item);
         return;
     }
@@ -695,8 +697,134 @@ fn describe(
     writeln!(out, "resolved by name ({why})").ok();
     uses(out, index, file, item);
     used_by(out, index, item);
-    tests(out, view.repo, index, crates, file_at, item_at);
+    if !measured_tests(out, view.repo, index, file, item) {
+        tests(out, view.repo, index, crates, file_at, item_at);
+    }
     report_doc_tests(out, view.repo, index, crates, item);
+}
+
+/// The tests that run a function, as `hydra reach` measured them, when its code was
+/// instrumented: answered, and true. Code that was not (a proc macro rewrote it, cfg left it
+/// out, a generic never instantiated) is the static walk's, which says so.
+fn measured_tests(out: &mut String, repo: &Path, index: &Index, file: &File, item: &Item) -> bool {
+    if !matches!(item.kind, Kind::Fn | Kind::Method) || item.test_fn {
+        return false;
+    }
+    // A proc macro's code runs inside the compiler, wherever its macros are expanded: no run of
+    // a test binary measures it. Every build that expands them reaches it, so all of those
+    // run: the crate's own tests and doc tests, and the tests of each package that uses it.
+    if let Some(meta) = crate::meta::of(repo)
+        && let Some(package) = meta.owner_of(&file.path)
+        && package.kinds.contains("proc-macro")
+        && !item.test
+    {
+        writeln!(
+            out,
+            "tests that run it: not measurable (a proc-macro crate's code runs at compile time, wherever its macros expand); everything that expands them:"
+        )
+        .ok();
+        writeln!(out, "  run: cargo test -p {} --all-features", package.name).ok();
+        writeln!(
+            out,
+            "  run: cargo test -p {} --all-features --doc",
+            package.name
+        )
+        .ok();
+        for user in meta.packages.iter().filter(|other| {
+            other.name != package.name && other.dependencies.contains(&package.name)
+        }) {
+            writeln!(out, "  run: cargo test -p {} --all-features", user.name).ok();
+        }
+        return true;
+    }
+    let Some((reach, fresh)) = crate::reach::load(repo) else {
+        writeln!(
+            out,
+            "not measured yet: {}; the tests below are by the walk",
+            crate::reach::condition(repo)
+        )
+        .ok();
+        return false;
+    };
+    let Some(ids) = reach.measured(&file.path, item.start, item.end) else {
+        writeln!(
+            out,
+            "not measured: no test build holds its code (written by a proc macro, left out by cfg, or a generic never instantiated); the tests below are by the walk"
+        )
+        .ok();
+        return false;
+    };
+    let when = if fresh {
+        String::new()
+    } else {
+        ", before the latest change; re-measuring in the background".to_owned()
+    };
+    let features = if reach.features == "all" {
+        " --all-features"
+    } else {
+        ""
+    };
+    // Doc tests are not measured (each is its own program, built by rustdoc): where the crate
+    // has doc examples, they are run with the measured tests, never left out of a "none".
+    let doc = crate::meta::of(repo).and_then(|meta| {
+        let package = meta.owner_of(&file.path)?;
+        let examples = index.files.iter().any(|other| {
+            !other.examples.is_empty()
+                && (package.dir.is_empty() || other.path.starts_with(&format!("{}/", package.dir)))
+        });
+        (package.has_library() && examples).then(|| {
+            format!(
+                "  run: cargo test -p {}{features} --doc   (its doc tests: not measured, so all of them)",
+                package.name
+            )
+        })
+    });
+    if ids.is_empty() {
+        match &doc {
+            Some(doc) => writeln!(
+                out,
+                "tests that run it (measured{when}): no unit or integration test, with {} features; its crate's doc tests are not measured:\n{doc}",
+                reach.features
+            ),
+            None => writeln!(
+                out,
+                "tests that run it (measured{when}): none, with {} features — it owes one",
+                reach.features
+            ),
+        }
+        .ok();
+        return true;
+    }
+    let mut by_target: std::collections::BTreeMap<&str, Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for test in ids.iter().filter_map(|id| reach.test(*id)) {
+        by_target
+            .entry(test.target.as_str())
+            .or_default()
+            .push(test.name.as_str());
+    }
+    writeln!(out, "tests that run it (measured{when}, {}):", ids.len()).ok();
+    for (target, names) in &by_target {
+        if names.len() <= list() {
+            writeln!(
+                out,
+                "  run: cargo test {target}{features} -- --exact {}",
+                names.join(" ")
+            )
+            .ok();
+        } else {
+            writeln!(
+                out,
+                "  run: cargo test {target}{features}   ({} of its tests)",
+                names.len()
+            )
+            .ok();
+        }
+    }
+    if let Some(doc) = doc {
+        writeln!(out, "{doc}").ok();
+    }
+    true
 }
 
 /// The symbol rust-analyzer defines at the item's name: the definition occurrence on the
