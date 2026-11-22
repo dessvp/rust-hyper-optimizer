@@ -515,7 +515,7 @@ fn refs_exact(
         (
             format!("at least {total} uses"),
             format!(
-                " · {unsearched} files neither index can search for {name} (changed since the exact index or outside rust-analyzer's workspace; {}): hydra_grep searches their text",
+                " · {unsearched} files neither index can search for {name} (changed since the exact index or outside rust-analyzer's workspace; {}): a text search finds them",
                 crate::exact::condition(repo)
             ),
         )
