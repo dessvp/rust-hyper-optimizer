@@ -923,13 +923,40 @@ pub(crate) fn reach(
     levels
 }
 
-/// Trait methods the standard library calls under another name: (trait, method, how calls are
-/// spelled). `"42".parse::<Color>()` reaches `<Color as FromStr>::from_str`.
-const TRAIT_ENTRIES: [(&str, &str, &str); 4] = [
-    ("FromStr", "from_str", "parse"),
-    ("From", "from", "into"),
-    ("TryFrom", "try_from", "try_into"),
-    ("Display", "fmt", "to_string"),
+/// Trait methods that std or a common crate calls under other names: (trait, method, how calls
+/// are spelled). `"42".parse::<Color>()` reaches `<Color as FromStr>::from_str`;
+/// `borsh::from_slice::<ArrayVec<…>>(…)` reaches `<ArrayVec as BorshDeserialize>::deserialize_reader`.
+const TRAIT_ENTRIES: [(&str, &str, &[&str]); 8] = [
+    ("FromStr", "from_str", &["parse"]),
+    ("From", "from", &["into"]),
+    ("TryFrom", "try_from", &["try_into"]),
+    ("Display", "fmt", &["to_string"]),
+    (
+        "BorshDeserialize",
+        "deserialize_reader",
+        &["from_slice", "try_from_slice", "from_reader", "deserialize"],
+    ),
+    (
+        "BorshSerialize",
+        "serialize",
+        &["to_vec", "to_writer", "try_to_vec"],
+    ),
+    (
+        "Deserialize",
+        "deserialize",
+        &["from_str", "from_slice", "from_value", "from_reader"],
+    ),
+    (
+        "Serialize",
+        "serialize",
+        &[
+            "to_string",
+            "to_string_pretty",
+            "to_vec",
+            "to_value",
+            "to_writer",
+        ],
+    ),
 ];
 
 /// The trait an item's enclosing `impl` implements (an `impl` item's owner is its trait).
@@ -965,14 +992,33 @@ pub(crate) fn trait_callers(index: &Index, at: (usize, usize)) -> Vec<(usize, us
     else {
         return Vec::new();
     };
-    let (Some(call), Some(owner)) = (index.id(spelled), index.id(&item.owner)) else {
+    let Some(owner) = index.id(&item.owner) else {
         return Vec::new();
     };
     let postings = index.postings();
     let naming_type: HashSet<(usize, usize)> = holders(postings.of(owner)).collect();
-    let mut users: Vec<(usize, usize)> = holders(postings.of(call))
-        .filter(|user| naming_type.contains(user) && *user != at)
-        .collect();
+    let mut users: Vec<(usize, usize)> = Vec::new();
+    for call in spelled.iter().filter_map(|name| index.id(name)) {
+        for user in holders(postings.of(call)).filter(|user| *user != at) {
+            if naming_type.contains(&user) {
+                users.push(user);
+                continue;
+            }
+            // A helper generic over the trait (`fn roundtrip<T: BorshDeserialize>(v: &T)`)
+            // names no type: its callers that name this one reach it through it.
+            let generic_over_trait = item_at_of(index, user.0, user.1)
+                .is_some_and(|helper| helper.signature.contains(trait_name));
+            if generic_over_trait {
+                let helper_name = item_at_of(index, user.0, user.1).map(|h| h.name.clone());
+                if let Some(helper_id) = helper_name.and_then(|name| index.id(&name)) {
+                    users.extend(
+                        holders(postings.of(helper_id))
+                            .filter(|caller| naming_type.contains(caller) && *caller != at),
+                    );
+                }
+            }
+        }
+    }
     users.sort_unstable();
     users.dedup();
     users

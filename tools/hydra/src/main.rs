@@ -43,6 +43,7 @@ mod ctx;
 mod edit;
 mod error;
 mod exact;
+mod features;
 mod fingerprint;
 mod gate;
 mod index;
@@ -105,7 +106,7 @@ fn main() -> ExitCode {
 const USAGE: &str = "usage: hydra fp [repo] | map [repo] [--path P] [--grep T] [--budget N] | audit [repo] | count <target> [repo] | \
 check [repo] [--target ITEM] [--path P] [--lint L [--shapes]] [--new] [--budget N] [--base <branch>] | split <target> [repo] [--files] | gate [repo] [--fast] [--no-fix] | \
 brief [repo] [--base B] | ctx <name|path:line> [repo] | index [repo] | find <name> [repo] | refs <name> [repo] | outline <file|dir> [repo] | impact <name> [repo] [--depth N] | \
-graph [repo] | grep <pattern> [repo] [-i] [--rs] [-F] | exact [repo] | edit <item|file.rs> <file|-> [repo] [--insert after|before|end] | edit <item> --delete [repo] | mcp | rename <item> <new> [repo] [--apply] [--all] | rewrite '<pattern> ==>> <replacement>' [repo] [--path P] [--at 'F:L,L …'] [--expect 'places=N … tests'] [--accept 'E0689 …'|all] [--repeat] [--apply] | rewrite --suggested <lint> [repo] [--path P] [--expect …] [--apply] | rewrite --restore [repo] | mutants [repo] | path <from> <to> [repo] | allocs <item> [repo] [--depth N] | bench [repo] [--bench B] [--filter F] [--save NAME] [--against NAME] | test [repo] [--target ITEM] [--base B] | wish <what you wanted> [--instead <what you did>] | wishes  (query options: --path P --kind K --budget N)";
+graph [repo] | grep <pattern> [repo] [-i] [--rs] [-F] | exact [repo] | edit <item|file.rs> <file|-> [repo] [--insert after|before|end] | edit <item> --delete [repo] | mcp | rename <item> <new> [repo] [--apply] [--all] | rewrite '<pattern> ==>> <replacement>' [repo] [--path P] [--at 'F:L,L …'] [--expect 'places=N … tests'] [--accept 'E0689 …'|all] [--repeat] [--apply] | rewrite --suggested <lint> [repo] [--path P] [--expect …] [--apply] | rewrite --restore [repo] | mutants [repo] | path <from> <to> [repo] | allocs <item> [repo] [--depth N] | bench [repo] [--bench B] [--filter F] [--save NAME] [--against NAME] | test [repo] [--target ITEM] [--base B] | features [repo] [--test] | wish <what you wanted> [--instead <what you did>] | wishes  (query options: --path P --kind K --budget N)";
 
 /// `hydra <command> --help`: that command's usage, from the one list of them.
 fn help(command: &str) -> Result<Report> {
@@ -129,9 +130,9 @@ const ENGINE: [&str; 10] = [
     "ctx", "find", "refs", "outline", "impact", "graph", "index", "grep", "path", "allocs",
 ];
 /// The commands `act` runs: tools, the gate, edits.
-const ACT: [&str; 11] = [
+const ACT: [&str; 12] = [
     "check", "split", "gate", "mutants", "brief", "edit", "rename", "rewrite", "exact", "test",
-    "bench",
+    "bench", "features",
 ];
 
 fn run(args: &[String], started: Instant) -> Result<Report> {
@@ -259,23 +260,35 @@ fn engine<'a>(
 }
 
 /// The commands that run tools or write: the gate, the lint passes, edits and renames.
+/// `features` and `bench`: the builds beyond the one `check` and `test` make.
+fn builds<'a>(
+    command: &str,
+    it: impl Iterator<Item = &'a str>,
+    started: Instant,
+) -> Result<Report> {
+    if command == "features" {
+        let parsed = Parsed::read(it, &[], &["--test"])?;
+        let repo = repo_arg(parsed.positional.first().copied())?;
+        return features::run(&repo, parsed.flag("--test"), started).map(Report::ok);
+    }
+    let parsed = Parsed::read(it, &["--bench", "--filter", "--save", "--against"], &[])?;
+    let repo = repo_arg(parsed.positional.first().copied())?;
+    let how = perf::BenchOptions {
+        bench: parsed.value("--bench"),
+        filter: parsed.value("--filter"),
+        save: parsed.value("--save"),
+        against: parsed.value("--against"),
+    };
+    perf::bench(&repo, &how, started).map(Report::ok)
+}
+
 fn act<'a>(
     command: &str,
     mut it: impl Iterator<Item = &'a str>,
     started: Instant,
 ) -> Result<Report> {
     match command {
-        "bench" => {
-            let parsed = Parsed::read(it, &["--bench", "--filter", "--save", "--against"], &[])?;
-            let repo = repo_arg(parsed.positional.first().copied())?;
-            let how = perf::BenchOptions {
-                bench: parsed.value("--bench"),
-                filter: parsed.value("--filter"),
-                save: parsed.value("--save"),
-                against: parsed.value("--against"),
-            };
-            perf::bench(&repo, &how, started).map(Report::ok)
-        }
+        "features" | "bench" => builds(command, it, started),
         "check" => {
             let parsed = Parsed::read(
                 it,

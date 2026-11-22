@@ -112,7 +112,7 @@ pub(crate) fn run(repo: &Path, base: Option<&str>, started: Instant) -> Result<S
         .iter()
         .filter_map(|at| pair(&index.files, *at))
         .collect();
-    ctx::report_tests(&mut out, &found, &crates, how);
+    ctx::report_tests(&mut out, repo, &found, &crates, how);
     if outside > 0 {
         writeln!(
             out,

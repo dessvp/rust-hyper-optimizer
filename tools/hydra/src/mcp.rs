@@ -38,7 +38,7 @@ Pick the tool by what you want, never cat/grep/sed/cargo by hand on Rust code:\n
 - change one item: hydra_edit (replace; insert=after|before|end to add; delete=true to remove)\n\
 - the same change at many places: hydra_check lint= shapes=true, then one hydra_rewrite with several rules and expect='places=N tests' (accept=<code> takes the compiler's fix, repeat for nested places)\n\
 - rename: hydra_exact once, then hydra_rename\n\
-- is it right: hydra_check (compile and lint, placed), hydra_test target= (failures placed), hydra_mutants, then hydra_gate until GATE PASS\n\
+- is it right: hydra_check (compile and lint, placed), hydra_test target= (failures placed), hydra_features (every Cargo feature combination builds), hydra_mutants, then hydra_gate until GATE PASS\n\
 - is it fast: hydra_path from=<bench> to=<hot fn>, hydra_allocs target= (what allocates on the way), hydra_bench save=/against= (results, change, noise)\n\
 - hydra cannot do it: hydra_wish wanted= instead=\n\
 Every tool takes repo= for another repository. Answers say exact (rust-analyzer) or by name.";
@@ -132,7 +132,7 @@ struct Tool {
     args: &'static [(&'static str, &'static str, bool, &'static str)],
 }
 
-const TOOLS: [Tool; 25] = [
+const TOOLS: [Tool; 26] = [
     Tool {
         name: "hydra_ctx",
         about: "Everything before changing one Rust item: exact span and read window, what it uses, who uses it, tests that reach it and the cargo test line.",
@@ -426,6 +426,16 @@ const TOOLS: [Tool; 25] = [
         ],
     },
     Tool {
+        name: "hydra_features",
+        about: "Builds every Cargo feature combination of each crate that has features — none, the default, each feature alone, all — one line each with the first errors placed. hydra_check and hydra_test build with every feature on; a path only one feature turns on is checked here.",
+        args: &[(
+            "test",
+            "boolean",
+            false,
+            "run the tests of each combination too, not only build it",
+        )],
+    },
+    Tool {
         name: "hydra_allocs",
         about: "The lines that allocate or copy (Vec::new, format!, clone, collect, to_string, Box::new, push …) in an item and in what it calls, by name, depth by depth: where to look on a hot path. A guide to read, not a profile.",
         args: &[
@@ -703,7 +713,8 @@ fn asked(args: &Value) -> String {
 /// The tools that report on the repository as a whole: blast radius, crates, surface, design
 /// rules, mutation, change size, the wish list. `None` for a name that is none of them.
 fn more(name: &str, args: &Value, repo: &Path, started: Instant) -> Option<Result<String>> {
-    const MORE: [&str; 11] = [
+    const MORE: [&str; 12] = [
+        "hydra_features",
         "hydra_impact",
         "hydra_path",
         "hydra_allocs",
@@ -722,6 +733,7 @@ fn more(name: &str, args: &Value, repo: &Path, started: Instant) -> Option<Resul
 
 fn whole_repository(name: &str, args: &Value, repo: &Path, started: Instant) -> Result<String> {
     match name {
+        "hydra_features" => crate::features::run(repo, flag(args, "test"), started),
         "hydra_impact" => query::impact(repo, needed(args, "target")?, &options(args)?, started),
         "hydra_path" => {
             crate::perf::path(repo, needed(args, "from")?, needed(args, "to")?, started)

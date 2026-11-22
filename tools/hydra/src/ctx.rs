@@ -342,6 +342,69 @@ fn in_module(item: &Item, file: &File, target: &str) -> bool {
     !wanted.is_empty() && parts.ends_with(&wanted)
 }
 
+/// The `cfg` conditions on Cargo features that gate an item: its own attributes, those of the
+/// impl, module or trait around it, and a file-wide `#![cfg(…)]`, joined with `and`. Empty
+/// when no feature gates it.
+fn feature_gate(repo: &Path, file: &File, item: &Item) -> String {
+    let Ok(source) = std::fs::read_to_string(repo.join(&file.path)) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = source.lines().collect();
+    let attributes = |from: u32, to: u32| -> Vec<String> {
+        let first = usize::try_from(from.saturating_sub(1)).unwrap_or(0);
+        let last = usize::try_from(to).unwrap_or(0);
+        lines
+            .get(first..last.min(lines.len()))
+            .unwrap_or_default()
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| line.starts_with("#[cfg(") || line.starts_with("#![cfg("))
+            .filter(|line| line.contains("feature"))
+            .map(|line| {
+                line.trim_start_matches("#![cfg(")
+                    .trim_start_matches("#[cfg(")
+                    .trim_end_matches(']')
+                    .trim_end_matches(')')
+                    .to_owned()
+            })
+            .collect()
+    };
+    let mut gates: Vec<String> = Vec::new();
+    // A file-wide gate sits in the first lines, before any item.
+    let first_item = file.items.iter().map(|i| i.head).min().unwrap_or(1);
+    gates.extend(attributes(1, first_item.saturating_sub(1)));
+    for outer in file.items.iter().filter(|outer| {
+        matches!(outer.kind, Kind::Impl | Kind::Mod | Kind::Trait)
+            && outer.start <= item.start
+            && item.end <= outer.end
+            && !std::ptr::eq(*outer, item)
+    }) {
+        gates.extend(attributes(outer.head, outer.start));
+    }
+    gates.extend(attributes(item.head, item.start));
+    gates.dedup();
+    gates.join(" and ")
+}
+
+/// The features a gate needs on, when it is plain (`feature = "a"`, `all(feature = "a",
+/// feature = "b")`): a `not(…)` or an `any(…)` names no single set to turn on.
+fn simple_features(gate: &str) -> Vec<String> {
+    if gate.is_empty() || gate.contains("not(") || gate.contains("any(") {
+        return Vec::new();
+    }
+    gate.split("feature")
+        .skip(1)
+        .filter_map(|rest| {
+            let rest = rest
+                .trim_start()
+                .strip_prefix('=')?
+                .trim_start()
+                .strip_prefix('"')?;
+            rest.split('"').next().map(str::to_owned)
+        })
+        .collect()
+}
+
 /// An item a `macro_rules!` body writes, or the macro itself: rust-analyzer sees no uses
 /// inside it.
 pub(crate) fn in_a_macro(item: &Item) -> bool {
@@ -427,9 +490,15 @@ fn describe(
             format!(" · in {label} {}-{}", outer.start, outer.end)
         });
     let owner = query::owner_of(crates, &file.path);
+    let gate = feature_gate(view.repo, file, item);
     let krate = owner.map_or_else(String::new, |c| {
         format!(" · crate {} [{}]", c.name, c.role.name())
     });
+    let krate = if gate.is_empty() {
+        krate
+    } else {
+        format!("{krate} · only with {gate}")
+    };
     writeln!(
         out,
         "  {}{around}{krate} · file {} lines",
@@ -454,12 +523,15 @@ fn describe(
         _ if in_a_macro(item) => written.as_str(),
         None => "no exact index: hydra exact",
         Some(exact) if !exact.fresh(view.repo, &file.path) => "file changed since hydra exact",
+        Some(_) if !gate.is_empty() => {
+            "rust-analyzer has no symbol for it: it indexes the default features, and this is built only with them off or others on"
+        }
         Some(_) => "rust-analyzer has no symbol for it",
     };
     writeln!(out, "resolved by name ({why})").ok();
     uses(out, index, file, item);
     used_by(out, index, item);
-    tests(out, index, crates, file_at, item_at);
+    tests(out, view.repo, index, crates, file_at, item_at);
 }
 
 /// The symbol rust-analyzer defines at the item's name: the definition occurrence on the
@@ -872,6 +944,7 @@ impl<'a> Graph<'a> {
         let (found, by_name) = self.reach_tests(symbol, at);
         report_tests(
             out,
+            self.view.repo,
             &found
                 .iter()
                 .filter_map(|at| self.item(*at))
@@ -1089,20 +1162,28 @@ pub(crate) fn neighbours(
 
 pub(crate) fn report_tests(
     out: &mut String,
+    repo: &Path,
     tests: &[(&File, &Item)],
     crates: &[query::Crate],
     how: &str,
 ) {
     let mut by_crate: std::collections::BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
         std::collections::BTreeMap::new();
+    let mut features: std::collections::BTreeMap<String, BTreeSet<String>> =
+        std::collections::BTreeMap::new();
     for (file, item) in tests {
         let owner = query::owner_of(crates, &file.path);
         // The key is how cargo names the crate from the root: `-p name`, or its manifest.
         let krate = owner.map_or_else(String::new, query::Crate::cargo_selector);
         let dir = owner.map_or("", |c| c.dir.as_str());
-        let entry = by_crate.entry(krate).or_default();
+        let entry = by_crate.entry(krate.clone()).or_default();
         entry.0.insert(item.name.clone());
         entry.1.insert(selector(&file.path, dir));
+        // A test that exists only with a feature (`#![cfg(feature = "borsh")]`) runs only
+        // with it turned on: without it the target is empty and nothing is checked.
+        for feature in simple_features(&feature_gate(repo, file, item)) {
+            features.entry(krate.clone()).or_default().insert(feature);
+        }
     }
     let count: usize = by_crate.values().map(|(names, _)| names.len()).sum();
     if count == 0 {
@@ -1115,7 +1196,13 @@ pub(crate) fn report_tests(
     }
     writeln!(out, "tests that reach it ({how}, {count}):").ok();
     for (krate, (names, selectors)) in &by_crate {
-        let package = krate.clone();
+        let package = match features.get(krate) {
+            Some(wanted) if !wanted.is_empty() => {
+                let list: Vec<&str> = wanted.iter().map(String::as_str).collect();
+                format!("{krate} --features {}", list.join(","))
+            }
+            _ => krate.clone(),
+        };
         // A test a macro names by its parameter (`fn $name`) has no name to filter by.
         if names.len() <= list() && !names.iter().any(|name| name.contains('$')) {
             let filters: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -1482,7 +1569,14 @@ fn used_by(out: &mut String, index: &Index, item: &Item) {
 
 /// The tests that reach the item through uses of uses, and the command that runs exactly
 /// them.
-fn tests(out: &mut String, index: &Index, crates: &[query::Crate], file_at: usize, item_at: usize) {
+fn tests(
+    out: &mut String,
+    repo: &Path,
+    index: &Index,
+    crates: &[query::Crate],
+    file_at: usize,
+    item_at: usize,
+) {
     let levels = query::reach(index, vec![(file_at, item_at)], TEST_DEPTH);
     let written = query::written_tests(index, (file_at, item_at));
     let found: Vec<(&File, &Item)> = std::iter::once(&(file_at, item_at))
@@ -1491,7 +1585,7 @@ fn tests(out: &mut String, index: &Index, crates: &[query::Crate], file_at: usiz
         .filter_map(|(f, i)| Some((index.files.get(*f)?, query::item_at_of(index, *f, *i)?)))
         .filter(|(_, item)| item.test_fn)
         .collect();
-    report_tests(out, &found, crates, "by name");
+    report_tests(out, repo, &found, crates, "by name");
 }
 
 /// What selects a file's tests in `cargo test -- <filter>`: its module path inside the crate
