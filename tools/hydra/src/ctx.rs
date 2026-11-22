@@ -445,6 +445,7 @@ fn describe(
         let graph = Graph::new(view, exact);
         graph.uses(out, file, item);
         graph.used_by(out, symbol, item);
+        graph.implemented_by(out, symbol);
         graph.tests(out, crates, symbol, (file_at, item_at));
         return;
     }
@@ -670,8 +671,116 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn used_by(&self, out: &mut String, symbol: u32, item: &Item) {
+    /// The holders of a symbol's uses, a trait method's taking in the calls of each of its
+    /// implementations (`store.load(…)` on a `MemoryStore` calls `SessionStore::load`).
+    fn holders_of_method(&self, symbol: u32) -> (BTreeSet<(usize, usize)>, usize) {
         let (mut holders, imports) = self.holders(symbol);
+        if let exact::Related::Trait(impls) = self.exact.related(symbol) {
+            for implementation in impls {
+                holders.extend(self.holders(implementation).0);
+            }
+        }
+        (holders, imports)
+    }
+
+    /// For an impl's method, the callers of the trait method it implements: through `dyn` or a
+    /// generic bound, each of them may run it.
+    fn through_trait(&self, symbol: u32) -> BTreeSet<(usize, usize)> {
+        match self.exact.related(symbol) {
+            exact::Related::Impl(trait_method) => self.holders(trait_method).0,
+            exact::Related::Trait(_) | exact::Related::None => BTreeSet::new(),
+        }
+    }
+
+    /// A trait method's implementations, each where it is defined.
+    fn implemented_by(&self, out: &mut String, symbol: u32) {
+        let exact::Related::Trait(impls) = self.exact.related(symbol) else {
+            return;
+        };
+        let mut lines: Vec<String> = Vec::new();
+        for implementation in impls {
+            let before = lines.len();
+            for seen in &self.exact.files {
+                let Some(&file_at) = self.files.get(seen.path.as_str()) else {
+                    continue;
+                };
+                let Some(file) = self.view.index.files.get(file_at) else {
+                    continue;
+                };
+                for occurrence in seen
+                    .occurrences
+                    .iter()
+                    .filter(|o| o.symbol == implementation && o.definition)
+                {
+                    if let Some(def) =
+                        innermost(file, occurrence.line).and_then(|at| file.items.get(at))
+                    {
+                        let shown = shown_holder(file, def);
+                        lines.push(format!(
+                            "{}:{}-{} {}{}",
+                            file.path,
+                            shown.start,
+                            shown.end,
+                            shown.qualified(),
+                            if shown.test { " [test]" } else { "" }
+                        ));
+                    }
+                }
+            }
+            // An impl a macro writes (`mock!`) has a symbol but no place of definition.
+            if lines.len() == before {
+                lines.push(exact::impl_label(self.exact.symbol(implementation)));
+            }
+        }
+        lines.sort();
+        lines.dedup();
+        if lines.is_empty() {
+            writeln!(out, "implemented by (exact): nothing in the workspace").ok();
+            return;
+        }
+        writeln!(out, "implemented by (exact, {}):", lines.len()).ok();
+        for line in lines.iter().take(list()) {
+            writeln!(out, "  {line}").ok();
+        }
+        if lines.len() > list() {
+            writeln!(out, "  · {} more", lines.len().saturating_sub(list())).ok();
+        }
+    }
+
+    /// What of the answer is by name, and why: files changed since `hydra exact`, files
+    /// rust-analyzer did not load.
+    fn stale_note(&self) -> String {
+        let mut stale = String::new();
+        if !self.stale.is_empty() {
+            write!(
+            stale,
+            ", {} files changed since hydra_exact answer by name (run hydra_exact again for exact)",
+            self.stale.len()
+        )
+        .ok();
+        }
+        if !self.unseen.is_empty() {
+            let named: Vec<&str> = self.unseen.iter().take(3).map(String::as_str).collect();
+            let more = self.unseen.len().saturating_sub(named.len());
+            write!(
+                stale,
+                ", {} files rust-analyzer did not load answer by name ({}{})",
+                self.unseen.len(),
+                named.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            )
+            .ok();
+        }
+        stale
+    }
+
+    fn used_by(&self, out: &mut String, symbol: u32, item: &Item) {
+        let (mut holders, imports) = self.holders_of_method(symbol);
+        let through = self.through_trait(symbol);
         // rust-analyzer gives two functions' own `check!` macros one symbol: each is its own.
         let scope = query::MacroScope::of(self.view.index, item);
         holders.retain(|at| self.in_scope(&scope, *at));
@@ -680,16 +789,28 @@ impl<'a> Graph<'a> {
         // Files changed since hydra_exact, or never loaded by rust-analyzer, answer by name
         // rather than not at all.
         let by_name = self.by_name_elsewhere(item);
-        let tagged = holders.iter().map(|at| (*at, "")).chain(
-            by_name.iter().filter(|at| !holders.contains(at)).map(|at| {
-                let how = if self.item(*at).is_some_and(|(_, holder)| in_a_macro(holder)) {
-                    " · by name, in a macro"
-                } else {
-                    " · by name"
-                };
-                (*at, how)
-            }),
-        );
+        let tagged = holders
+            .iter()
+            .map(|at| (*at, ""))
+            .chain(
+                through
+                    .iter()
+                    .filter(|at| !holders.contains(at))
+                    .map(|at| (*at, " · through the trait (dyn or generic)")),
+            )
+            .chain(
+                by_name
+                    .iter()
+                    .filter(|at| !holders.contains(at) && !through.contains(at))
+                    .map(|at| {
+                        let how = if self.item(*at).is_some_and(|(_, holder)| in_a_macro(holder)) {
+                            " · by name, in a macro"
+                        } else {
+                            " · by name"
+                        };
+                        (*at, how)
+                    }),
+            );
         for (at, how) in tagged {
             let at = &at;
             let Some((file, holder)) = self.item(*at) else {
@@ -713,31 +834,7 @@ impl<'a> Graph<'a> {
                 code.push(line);
             }
         }
-        let mut stale = String::new();
-        if !self.stale.is_empty() {
-            write!(
-                stale,
-                ", {} files changed since hydra_exact answer by name (run hydra_exact again for exact)",
-                self.stale.len()
-            )
-            .ok();
-        }
-        if !self.unseen.is_empty() {
-            let named: Vec<&str> = self.unseen.iter().take(3).map(String::as_str).collect();
-            let more = self.unseen.len().saturating_sub(named.len());
-            write!(
-                stale,
-                ", {} files rust-analyzer did not load answer by name ({}{})",
-                self.unseen.len(),
-                named.join(", "),
-                if more > 0 {
-                    format!(" and {more} more")
-                } else {
-                    String::new()
-                }
-            )
-            .ok();
-        }
+        let stale = self.stale_note();
         let imports_note = match imports {
             0 => String::new(),
             n if item.kind == Kind::Macro => format!(", invoked {n} times outside items"),
@@ -790,10 +887,26 @@ impl<'a> Graph<'a> {
     }
 
     /// The test entry points that reach `symbol` (the item at `at`) through exact uses of uses;
+    /// Where a walk to the tests starts: the symbol, and a trait method's implementations
+    /// (their callers reach it) or an impl's trait method (dyn or generic calls may run it).
+    fn start_symbols(&self, symbol: u32) -> Vec<u32> {
+        let mut start = vec![symbol];
+        match self.exact.related(symbol) {
+            exact::Related::Trait(impls) => {
+                start.extend(impls.into_iter().filter(|s| *s != symbol));
+            }
+            exact::Related::Impl(trait_method) if trait_method != symbol => {
+                start.push(trait_method);
+            }
+            exact::Related::Impl(_) | exact::Related::None => {}
+        }
+        start
+    }
+
     /// uses the exact layer cannot see (in macro bodies, in changed files) are walked by name.
     fn reach_tests(&self, symbol: u32, at: (usize, usize)) -> (BTreeSet<(usize, usize)>, usize) {
-        let mut seen_symbols: BTreeSet<u32> = BTreeSet::from([symbol]);
-        let mut frontier: Vec<u32> = vec![symbol];
+        let mut frontier: Vec<u32> = self.start_symbols(symbol);
+        let mut seen_symbols: BTreeSet<u32> = frontier.iter().copied().collect();
         let mut found: BTreeSet<(usize, usize)> = BTreeSet::new();
         if self.item(at).is_some_and(|(_, item)| item.test_fn) {
             found.insert(at);
@@ -946,7 +1059,10 @@ pub(crate) fn neighbours(
         && let Some(symbol) = symbol_of(exact, file, item)
     {
         let graph = Graph::new(&view, exact);
-        let (mut callers, _) = graph.holders(symbol);
+        // A trait method's callers take in its implementations'; an impl's method's, the
+        // trait method's (dyn and generic calls may run it).
+        let (mut callers, _) = graph.holders_of_method(symbol);
+        callers.extend(graph.through_trait(symbol));
         callers.remove(&at);
         return Neighbours {
             callers,

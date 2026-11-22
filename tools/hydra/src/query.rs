@@ -252,6 +252,10 @@ pub(crate) fn refs(
     started: Instant,
 ) -> Result<String> {
     let index = open(repo)?;
+    // Exact when rust-analyzer resolved the files: its symbols, not the name's every use.
+    if let Some(answer) = refs_exact(repo, &index, query, options, started) {
+        return Ok(answer);
+    }
     // `Owner::name` narrows uses to the name; the owner is shown in the definitions line.
     let name = query.rsplit("::").next().unwrap_or(query);
     let definitions = index
@@ -339,6 +343,130 @@ pub(crate) fn refs(
         started,
     );
     Ok(out)
+}
+
+/// The workspace's own symbols (defined in its files) whose last descriptor is `name`, with
+/// `owner` in them when one is given (`Owner#name`, an impl's `[Owner]`).
+fn named_symbols(exact: &crate::exact::Exact, owner: Option<&str>, name: &str) -> BTreeSet<u32> {
+    let defined_here: HashSet<u32> = exact
+        .files
+        .iter()
+        .flat_map(|file| file.occurrences.iter())
+        .filter(|o| o.definition)
+        .map(|o| o.symbol)
+        .collect();
+    defined_here
+        .iter()
+        .copied()
+        .filter(|symbol| {
+            let text = exact.symbol(*symbol);
+            crate::exact::names(text, name)
+                && owner.is_none_or(|owner| {
+                    text.contains(&format!("{owner}#")) || text.contains(&format!("[{owner}]"))
+                })
+        })
+        .collect()
+}
+
+/// `refs` from the exact index: every occurrence of the workspace symbols the query names
+/// (`Owner::name` the one, a bare name every one the workspace defines, fields too), a trait
+/// method's implementations with it. `None` when there is no fresh exact index or no symbol.
+fn refs_exact(
+    repo: &Path,
+    index: &Index,
+    query: &str,
+    options: &Options,
+    started: Instant,
+) -> Option<String> {
+    let exact = crate::exact::load(repo)?;
+    let (owner, name) = match query.rsplit_once("::") {
+        Some((owner, name)) => (Some(owner.rsplit("::").next().unwrap_or(owner)), name),
+        None => (None, query),
+    };
+    let mut symbols = named_symbols(&exact, owner, name);
+    if symbols.is_empty() {
+        return None;
+    }
+    for symbol in symbols.clone() {
+        if let crate::exact::Related::Trait(impls) = exact.related(symbol) {
+            symbols.extend(impls);
+        }
+    }
+    let mut out = String::new();
+    let mut budget = Budget::new(options.budget);
+    let (mut total, mut files, mut stale) = (0_usize, 0_usize, 0_usize);
+    let mut holders: HashSet<(usize, Option<usize>)> = HashSet::new();
+    let mut places: Vec<String> = Vec::new();
+    for (file_at, file) in index.files.iter().enumerate() {
+        if !options.keeps(file) {
+            continue;
+        }
+        let Some(seen) = exact.file(&file.path) else {
+            continue;
+        };
+        if !exact.fresh(repo, &file.path) {
+            stale = stale.saturating_add(1);
+            continue;
+        }
+        let mut lines: BTreeMap<u32, (Vec<u32>, Option<usize>)> = BTreeMap::new();
+        for occurrence in seen
+            .occurrences
+            .iter()
+            .filter(|o| !o.definition && symbols.contains(&o.symbol))
+        {
+            let holder = crate::ctx::innermost(file, occurrence.line);
+            let entry = lines
+                .entry(occurrence.line)
+                .or_insert_with(|| (Vec::new(), holder));
+            entry.0.push(occurrence.column);
+            total = total.saturating_add(1);
+            holders.insert((file_at, holder));
+        }
+        if lines.is_empty() {
+            continue;
+        }
+        files = files.saturating_add(1);
+        let at_lines: Vec<String> = lines.keys().map(u32::to_string).collect();
+        places.push(format!("{}:{}", file.path, at_lines.join(",")));
+        if budget.take() {
+            writeln!(out, "{}", file.path).ok();
+        }
+        for (line, (columns, holder)) in &lines {
+            if !budget.take() {
+                continue;
+            }
+            let columns: Vec<String> = columns.iter().map(u32::to_string).collect();
+            let within = holder
+                .and_then(|h| file.items.get(h))
+                .map_or_else(String::new, |item| {
+                    let test = if item.test { " [test]" } else { "" };
+                    format!(" in {} {}{test}", item.kind_name(), item.qualified())
+                });
+            writeln!(out, "  L{line}:{}{within}", columns.join(",")).ok();
+        }
+    }
+    budget.note(&mut out, "narrow with --path <dir>");
+    // The same places as a rewrite takes them: a method rule (`$s.load($id)`) kept to exactly
+    // these calls, never another type's method of that name.
+    if !places.is_empty() {
+        writeln!(out, "as rewrite places: --at '{}'", places.join(" ")).ok();
+    }
+    let stale_note = if stale > 0 {
+        format!(" · {stale} files changed since hydra_exact are not in it (run hydra_exact again)")
+    } else {
+        String::new()
+    };
+    footer(
+        &mut out,
+        &format!(
+            "refs {query} (exact): {total} uses in {} items, {files} files; {} symbols{stale_note}",
+            holders.len(),
+            symbols.len()
+        ),
+        index,
+        started,
+    );
+    Some(out)
 }
 
 // ── outline ──────────────────────────────────────────────────────────────────

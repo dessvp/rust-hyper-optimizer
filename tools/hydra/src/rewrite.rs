@@ -90,7 +90,26 @@ struct Rule {
 /// Edits per file, in the original's bytes.
 type Edits = std::collections::HashMap<String, Vec<(usize, usize, String)>>;
 
-/// Lines per file: the rewrite touches only places that start on them.
+/// Whether a match on lines `first..=last` is among the places a rewrite is scoped to: it
+/// starts on a named line, or it is short and holds one no other match starts on.
+fn scoped(
+    only: Option<&std::collections::BTreeSet<usize>>,
+    starts: &std::collections::BTreeSet<usize>,
+    first: usize,
+    last: usize,
+) -> bool {
+    only.is_none_or(|lines| {
+        lines.contains(&first)
+            || (last.saturating_sub(first) <= CHAIN_LINES
+                && (first..=last).any(|line| lines.contains(&line) && !starts.contains(&line)))
+    })
+}
+
+/// How many lines a match may span and still be scoped by a line inside it (a call chain's).
+const CHAIN_LINES: usize = 4;
+
+/// Lines per file: the rewrite touches only places that start on them (or, for a short
+/// match, hold them).
 type At = std::collections::HashMap<String, std::collections::BTreeSet<usize>>;
 
 /// Which places a plan may take.
@@ -2034,6 +2053,11 @@ fn rewrite_file(
         }
     };
     let line_of = |at: usize| line_at(source, at);
+    // A named line inside a short match (a call chain: `store\n    .load(…)`, named where
+    // `load` is) scopes that match, unless another match starts on the named line itself.
+    let starts: std::collections::BTreeSet<usize> =
+        found.iter().map(|(start, _, _)| line_of(*start)).collect();
+    let in_scope = |start: usize, end: usize| scoped(only, &starts, line_of(start), line_of(end));
     let left = left_alone(source, skipped, only);
     // The rules' places and the accepted suggestions, in source order; at one offset a
     // suggestion (often an insertion) goes first.
@@ -2073,10 +2097,7 @@ fn rewrite_file(
             continue;
         };
         let line = line_of(*start);
-        if *start < cursor
-            || exclude.contains(start)
-            || only.is_some_and(|lines| !lines.contains(&line))
-        {
+        if *start < cursor || exclude.contains(start) || !in_scope(*start, *end) {
             // overlapping (the earlier edit wins), handed back after the compiler, or not
             // among the places this rewrite was scoped to
             continue;
@@ -2470,7 +2491,13 @@ fn find_all(
             source,
             hole_mode(pattern),
         )
-        .filter(|used| *used > 0);
+        .filter(|used| *used > 0)
+        // A rule that opens with a hole starts at an operand, never at a prefix before one
+        // (`$a += 1` is not `*count += 1`): the prefix is the larger expression's.
+        .filter(|_| {
+            !matches!(pattern.first(), Some(Pat::Hole(_)))
+                || !matches!(tokens.get(at).map(|tok| &tok.tree), Some(TokenTree::Punct(_)))
+        });
         if let Some(used) = found {
             // One name or literal for another (`req1 ==>> first_request`) means the same in
             // every place an operand stands; after `.` or `::` the word is another thing's
@@ -3115,11 +3142,36 @@ fn operand_part(tok: &Tok) -> bool {
 /// the neighbours: `..` is a range, not two field accesses (`i + 1..` holds the operand `1`),
 /// and a lone `:` is a field or a type, while `::` is a path.
 fn operand_run(tokens: &[Tok]) -> usize {
-    // An operand starts with a name, a literal or a bracket, never with `.`, `:`, `?` or `!`.
-    if matches!(
-        tokens.first().map(|tok| &tok.tree),
-        Some(TokenTree::Punct(_))
-    ) {
+    // An operand starts with a name, a literal or a bracket, never with `.`, `:`, `?` or `!`;
+    // a path from the crate root (`::time::now()`) starts with its joint `::`.
+    let rooted = matches!(
+        (tokens.first().map(|tok| &tok.tree), tokens.get(1).map(|tok| &tok.tree)),
+        (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b)))
+            if a.as_char() == ':' && a.spacing() == proc_macro2::Spacing::Joint && b.as_char() == ':'
+    );
+    // A prefix (`&x`, `&mut x`, `*x`, `-x`, `!x`) belongs to the operand it stands before.
+    if let Some(TokenTree::Punct(prefix)) = tokens.first().map(|tok| &tok.tree)
+        && matches!(prefix.as_char(), '&' | '*' | '-' | '!')
+        && !(prefix.as_char() == '&' && prefix.spacing() == proc_macro2::Spacing::Joint)
+    {
+        let rest = tokens.get(1..).unwrap_or_default();
+        let skip_mut = usize::from(
+            prefix.as_char() == '&'
+                && matches!(rest.first().map(|tok| &tok.tree), Some(TokenTree::Ident(i)) if i == "mut"),
+        );
+        let inner = operand_run(rest.get(skip_mut..).unwrap_or_default());
+        return if inner == 0 {
+            0
+        } else {
+            inner.saturating_add(1).saturating_add(skip_mut)
+        };
+    }
+    if !rooted
+        && matches!(
+            tokens.first().map(|tok| &tok.tree),
+            Some(TokenTree::Punct(_))
+        )
+    {
         return 0;
     }
     let mut at = 0_usize;
@@ -3172,7 +3224,14 @@ fn same(
                 bound.insert(name.clone(), (start, end));
                 return true;
             }
-            matches(&tok.inner, inner, bound, source, mode) == Some(tok.inner.len())
+            let used = matches(&tok.inner, inner, bound, source, mode);
+            // A trailing `,` the rule does not write (`f(\n    a,\n    b,\n)`) is the same list.
+            let trailing_comma = matches!(
+                tok.inner.last().map(|last| &last.tree),
+                Some(TokenTree::Punct(p)) if p.as_char() == ','
+            ) && !matches!(inner.last(), Some(Pat::Punct(',')));
+            used == Some(tok.inner.len())
+                || (trailing_comma && used == Some(tok.inner.len().saturating_sub(1)))
         }
         _ => false,
     }
@@ -3354,6 +3413,15 @@ mod tests {
         assert_eq!(
             apply("req1 ==>> first", source),
             "fn f() { let first = g(); h(&first, first.len(), x.req1); }\n"
+        );
+    }
+
+    #[test]
+    fn an_argument_hole_takes_a_prefix_a_root_path_and_a_trailing_comma() {
+        let source = "fn f() {\n    let r = store\n        .load(\n            &record.id,\n            ::time::now(),\n        );\n    let a = flag.load(Ordering::Acquire);\n}\n";
+        assert_eq!(
+            apply("$s.load($id, $n) ==>> $s.fetch($id, $n)", source),
+            "fn f() {\n    let r = store.fetch(&record.id, ::time::now());\n    let a = flag.load(Ordering::Acquire);\n}\n"
         );
     }
 

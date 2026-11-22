@@ -19,10 +19,13 @@ MEAS=$SCRATCH/8be05576-27b6-4722-ac51-535cfd15f6b2/scratchpad/measurements
 R5=$SCRATCH/763a63b9-e980-40fa-bdfb-0485455545d8/scratchpad
 NUM5=$R5/r5-macros/num-integer
 JSON=$R5/r5-perf/tinyjson
+SESS=$R5/r6-async/tower-sessions
+AVEC=$R5/r6-unsafe/arrayvec
+TB=$R5/r6-proc/rust-typed-builder
 
 # The lines of an answer that carry its counts: users, tests, places, the footer.
 summary() {
-    grep -E '^(used by|tests that reach|plan:|depth|impact|[0-9]+ items match|def |path |hydra: )|^ctx |places in|lines in' |
+    grep -E '^(used by|implemented by|tests that reach|plan:|depth|impact|[0-9]+ items match|def |path |hydra: |refs |count |check: )|^ctx |places in|lines in' |
         sed -E 's/^(def [^ ]+).*/\1/' | cut -c1-160
 }
 
@@ -55,3 +58,9 @@ ask "the blanket impl average.rs:56 included" "$NUM5" rename Average::average_fl
 ask "the method impl_integer_for_isize! writes" "$NUM5" ctx i8::div_floor
 ask "bench -> parse -> parse_any -> parse_string" "$JSON" path bench/benches/parse.rs:6 JsonParser::parse_string
 ask "format!, push, String::new on the string path" "$JSON" allocs JsonParser::parse_string
+ask "9 users (concrete calls too), 3 implementations, 29 tests" "$SESS" ctx SessionStore::load
+ask "10 uses exact, no AtomicBool::load" "$SESS" refs SessionStore::load
+ask "3 users through the trait, 19 tests" "$AVEC" ctx src/arrayvec.rs:790
+ask "49 compile errors (unsafe_code forbid)" "$AVEC" check
+ask "3750 lines in 14 files" "$AVEC" count .
+ask "8 uses of the field" "$TB" refs build_method

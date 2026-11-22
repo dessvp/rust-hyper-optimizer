@@ -304,6 +304,70 @@ fn decode(bytes: &[u8]) -> Option<Exact> {
     Some(with_paths(files, symbols, started_ns))
 }
 
+/// A trait method's symbol as `(trait, method)`: `… session_store/SessionStore#load().`.
+fn trait_method(symbol: &str) -> Option<(&str, &str)> {
+    let body = symbol.strip_suffix("().")?;
+    let last = body.rsplit(['/', ' ']).next()?;
+    let (owner, method) = last.split_once('#')?;
+    (!owner.is_empty() && !owner.contains(['[', ']', '`']) && !owner.starts_with("impl"))
+        .then_some((owner, method))
+}
+
+/// An impl's method symbol as `(trait, method)` when the impl is of a trait:
+/// `… impl#[MemoryStore][SessionStore]load().`.
+fn impl_method(symbol: &str) -> Option<(&str, &str)> {
+    let body = symbol.strip_suffix("().")?;
+    let (before, method) = body.rsplit_once(']')?;
+    let (before, trait_name) = before.rsplit_once('[')?;
+    (before.ends_with(']') && !method.contains(['/', '#', '['])).then_some((trait_name, method))
+}
+
+/// An impl's method named from its symbol alone, for one written by a macro:
+/// `MockStore::load (in session_store/tests, written by a macro: rust-analyzer gives no place)`.
+pub(crate) fn impl_label(symbol: &str) -> String {
+    let body = symbol.strip_suffix("().").unwrap_or(symbol);
+    let path = body.rsplit(' ').next().unwrap_or(body);
+    let (module, rest) = path.split_once("impl#[").unwrap_or(("", path));
+    let ty = rest.split(']').next().unwrap_or(rest).trim_matches('`');
+    let method = rest.rsplit(']').next().unwrap_or("");
+    format!(
+        "{ty}::{method} (in {}, written by a macro: rust-analyzer gives no place)",
+        module.trim_end_matches('/')
+    )
+}
+
+impl Exact {
+    /// The implementations of a trait method (`impl#[T][Trait]m().` for `Trait#m().`), or
+    /// for an impl's method the trait method it implements, by rust-analyzer's own names.
+    pub(crate) fn related(&self, symbol: u32) -> Related {
+        let text = self.symbol(symbol);
+        if let Some((trait_name, method)) = trait_method(text) {
+            let impls = (0..self.symbols.len())
+                .filter_map(|at| u32::try_from(at).ok())
+                .filter(|other| impl_method(self.symbol(*other)) == Some((trait_name, method)))
+                .collect();
+            return Related::Trait(impls);
+        }
+        if let Some(of) = impl_method(text) {
+            let found = (0..self.symbols.len())
+                .filter_map(|at| u32::try_from(at).ok())
+                .find(|other| trait_method(self.symbol(*other)) == Some(of));
+            if let Some(found) = found {
+                return Related::Impl(found);
+            }
+        }
+        Related::None
+    }
+}
+
+/// How a method's symbol relates to a trait: a trait method and its implementations, or an
+/// impl's method and the trait method it implements.
+pub(crate) enum Related {
+    Trait(Vec<u32>),
+    Impl(u32),
+    None,
+}
+
 /// Whether a SCIP symbol's last descriptor is `name`: `… MyersSearch#with_mode().` names
 /// `with_mode`, `… order/Order#` names `Order`.
 pub(crate) fn names(symbol: &str, name: &str) -> bool {
@@ -318,6 +382,37 @@ pub(crate) fn names(symbol: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Exact, ExactFile, Occurrence, decode, names, store, with_paths};
+
+    #[test]
+    fn a_trait_method_and_its_impls_are_known_by_their_symbols() {
+        assert_eq!(
+            super::trait_method(
+                "rust-analyzer cargo core 0.15.0 session_store/SessionStore#load()."
+            ),
+            Some(("SessionStore", "load"))
+        );
+        assert_eq!(
+            super::impl_method(
+                "rust-analyzer cargo m 0.15.0 impl#[MemoryStore][SessionStore]load()."
+            ),
+            Some(("SessionStore", "load"))
+        );
+        assert_eq!(
+            super::impl_method(
+                "rust-analyzer cargo core 0.15.0 session_store/impl#[`CachingSessionStore<Cache, Store>`][SessionStore]load()."
+            ),
+            Some(("SessionStore", "load"))
+        );
+        // An inherent method is no trait's.
+        assert_eq!(
+            super::impl_method("rust-analyzer cargo core 0.15.0 session/impl#[Session]load()."),
+            None
+        );
+        assert_eq!(
+            super::trait_method("rust-analyzer cargo core 0.15.0 session/impl#[Session]load()."),
+            None
+        );
+    }
 
     #[test]
     fn a_symbol_names_its_last_descriptor() {
