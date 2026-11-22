@@ -529,6 +529,22 @@ fn decode(bytes: &[u8]) -> Option<Exact> {
     Some(with_paths(files, symbols, started_ns))
 }
 
+/// Whether a symbol belongs to `owner` as a whole descriptor: `…/SessionStore#load().` and
+/// `impl#[MemoryStore][SessionStore]load().` belong to `SessionStore`; `…/Store#` does not.
+pub(crate) fn owned_by(symbol: &str, owner: &str) -> bool {
+    let type_descriptor = |at: usize| {
+        at == 0
+            || symbol
+                .get(..at)
+                .is_some_and(|head| head.ends_with(['/', ' ']))
+    };
+    symbol
+        .match_indices(&format!("{owner}#"))
+        .any(|(at, _)| type_descriptor(at))
+        || symbol.contains(&format!("[{owner}]"))
+        || symbol.contains(&format!("[`{owner}<"))
+}
+
 /// A trait method's symbol as `(trait, method)`: `… session_store/SessionStore#load().`.
 fn trait_method(symbol: &str) -> Option<(&str, &str)> {
     let body = symbol.strip_suffix("().")?;
@@ -662,6 +678,21 @@ pub(crate) fn names(symbol: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Exact, ExactFile, Occurrence, decode, names, store, with_paths};
+
+    #[test]
+    fn an_owner_is_a_whole_descriptor_never_a_suffix() {
+        let trait_method = "rust-analyzer cargo core 0.15.0 session_store/SessionStore#load().";
+        assert!(super::owned_by(trait_method, "SessionStore"));
+        assert!(!super::owned_by(trait_method, "Store"));
+        assert!(super::owned_by(
+            "rust-analyzer cargo m 0.15.0 impl#[MemoryStore][SessionStore]load().",
+            "MemoryStore"
+        ));
+        assert!(super::owned_by(
+            "rust-analyzer cargo core 0.15.0 session_store/impl#[`CachingSessionStore<Cache, Store>`][SessionStore]load().",
+            "CachingSessionStore"
+        ));
+    }
 
     #[test]
     fn a_trait_method_and_its_impls_are_known_by_their_symbols() {

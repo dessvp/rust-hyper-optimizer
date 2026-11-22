@@ -85,6 +85,9 @@ struct Rule {
     rules: Vec<(Vec<Pat>, String)>,
     /// Instead of rules, the edits a lint's own suggestions make, per file: `(start, end, text)`.
     edits: Option<Edits>,
+    /// Some of those edits clippy did not mark certain (`MachineApplicable`): compiling proves
+    /// too little, so the tests that reach them run before anything is kept.
+    uncertain: bool,
 }
 
 /// Edits per file, in the original's bytes.
@@ -132,6 +135,7 @@ pub(crate) fn run(
     let rule = Rule {
         rules: parse_rules(rule)?,
         edits: None,
+        uncertain: false,
     };
     run_rule(repo, &rule, options, started)
 }
@@ -157,6 +161,7 @@ pub(crate) fn run_suggested(
     }
     let mut edits = Edits::new();
     let (suggested, firing) = crate::check::suggested_edits(repo, lint)?;
+    let uncertain = suggested.iter().any(|edit| !edit.certain);
     for edit in suggested {
         edits
             .entry(edit.file)
@@ -168,7 +173,7 @@ pub(crate) fn run_suggested(
             format!("{lint} fires nowhere (hydra_check lint={lint} shows where the gate sees it)")
         } else {
             format!(
-                "{lint} fires at {firing} places, and clippy's suggestion at none is one to apply: there is none, it is not marked applicable, it holds a placeholder, or it writes what the gate forbids (an unwrap, a cast, a `let _`). Write a rule from hydra_check lint={lint} shapes=true"
+                "{lint} fires at {firing} places, and clippy's suggestion at none is one to apply: there is none, it holds a placeholder, it writes what the gate forbids (an unwrap, a cast, a `let _`), or it changes what the program does (unicode_not_nfc rewrites a literal's bytes). Write a rule from hydra_check lint={lint} shapes=true"
             )
         };
         return Ok(format!("{why} {}", elapsed(started)));
@@ -176,6 +181,7 @@ pub(crate) fn run_suggested(
     let rule = Rule {
         rules: Vec::new(),
         edits: Some(edits),
+        uncertain,
     };
     run_rule(repo, &rule, options, started)
 }
@@ -197,7 +203,7 @@ fn run_rule(repo: &Path, rule: &Rule, options: &Options<'_>, started: Instant) -
     if let Some(answer) = before_writing(repo, &plan, expect.as_ref(), options.apply, started)? {
         return Ok(answer);
     }
-    let tests = expect.as_ref().is_some_and(|expect| expect.tests);
+    let tests = rule.uncertain || expect.as_ref().is_some_and(|expect| expect.tests);
     let handed = expect.as_ref().and_then(|expect| expect.handed);
     let planned = Planned {
         places: plan.total,

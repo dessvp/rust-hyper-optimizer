@@ -931,6 +931,8 @@ fn parse_with_names(path: &str, source: &str, size: u64, modified_ns: u128) -> (
         };
         return (file, Vec::new());
     };
+    let mut attributes = Attributes::default();
+    attributes.visit_file(&syntax);
     let mut collector = Collector {
         lines: &lines,
         items: Vec::new(),
@@ -939,6 +941,7 @@ fn parse_with_names(path: &str, source: &str, size: u64, modified_ns: u128) -> (
         test: in_test_tree,
         names: Interner::default(),
         locals: Vec::new(),
+        attributes: attributes.0,
     };
     collector.visit_file(&syntax);
     let examples = if in_test_tree {
@@ -1052,42 +1055,6 @@ fn example_of(line: u32, module: bool, documented: String, code: &str) -> Exampl
     }
 }
 
-/// The line (0-based) that opens a multi-line attribute ending on line `last`: the nearest
-/// `#[` above whose brackets close exactly at the end of `last`, and not before. `None` when
-/// `last` ends no attribute.
-fn attribute_ending_at(lines: &[&str], last: usize) -> Option<usize> {
-    // An attribute longer than this is not looked for.
-    const SPAN: usize = 60;
-    if !lines.get(last)?.trim_end().ends_with(']') {
-        return None;
-    }
-    let opened = (last.saturating_sub(SPAN)..last).rev().find(|at| {
-        lines
-            .get(*at)
-            .is_some_and(|line| line.trim_start().starts_with("#["))
-    })?;
-    let mut depth = 0_i64;
-    for (at, line) in lines
-        .iter()
-        .enumerate()
-        .take(last.saturating_add(1))
-        .skip(opened)
-    {
-        for c in line.chars() {
-            match c {
-                '[' | '(' | '{' => depth = depth.saturating_add(1),
-                ']' | ')' | '}' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-        // Closed before the end: `last` is not this attribute's last line.
-        if depth <= 0 && at < last {
-            return None;
-        }
-    }
-    (depth == 0).then_some(opened)
-}
-
 struct Collector<'s> {
     lines: &'s [&'s str],
     items: Vec<Item>,
@@ -1098,6 +1065,23 @@ struct Collector<'s> {
     /// The names bound in each enclosing item (parameters, `let`, closure arguments, match
     /// arms): a use of one of them is a local, not a use of a workspace item.
     locals: Vec<std::collections::HashSet<String>>,
+    /// Every attribute of the file (doc comments included) as the parser spans it: its last
+    /// line to its first.
+    attributes: std::collections::BTreeMap<u32, u32>,
+}
+
+/// The attributes of a file, last line to first line, from the parser's spans.
+#[derive(Default)]
+struct Attributes(std::collections::BTreeMap<u32, u32>);
+
+impl<'ast> Visit<'ast> for Attributes {
+    fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
+        let first = line_of(node.pound_token.span);
+        let last = u32::try_from(node.bracket_token.span.close().end().line).unwrap_or(first);
+        let entry = self.0.entry(last).or_insert(first);
+        *entry = (*entry).min(first);
+        syn::visit::visit_attribute(self, node);
+    }
 }
 
 fn line_of(span: Span) -> u32 {
@@ -1237,23 +1221,19 @@ impl Collector<'_> {
     }
 
     /// The first line of the doc comments and attributes directly above `start`.
+    /// The item's first line of doc comments and attributes: from its own first line up through
+    /// every attribute (a doc comment is one) that ends on the line just above, as the parser
+    /// spans them, multi-line ones whole.
     fn head_above(&self, start: u32) -> u32 {
         let mut head = start;
-        while let Some(at) = head.checked_sub(2).and_then(|at| usize::try_from(at).ok()) {
-            let Some(above) = self.lines.get(at) else {
+        while let Some(&opened) = head
+            .checked_sub(1)
+            .and_then(|above| self.attributes.get(&above))
+        {
+            if opened >= head {
                 break;
-            };
-            let text = above.trim_start();
-            if text.starts_with("///") || text.starts_with("#[") || text.starts_with("/**") {
-                head = head.saturating_sub(1);
-                continue;
             }
-            // The last line of a multi-line attribute (`#[command(\n    about = "…",\n)]`):
-            // the whole attribute is the item's, from its `#[` down.
-            match attribute_ending_at(self.lines, at) {
-                Some(opened) => head = u32::try_from(opened).unwrap_or(0).saturating_add(1),
-                None => break,
-            }
+            head = opened;
         }
         head
     }

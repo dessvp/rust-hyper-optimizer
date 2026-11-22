@@ -253,7 +253,7 @@ pub(crate) fn resolve(index: &Index, target: &str, options: &Options) -> Vec<(us
             .enumerate()
             .filter(|(_, file)| file.path == path)
             .filter_map(|(file_at, file)| {
-                documented(file, line)
+                attributed(file, line)
                     .or_else(|| innermost(file, line))
                     .map(|item_at| (file_at, item_at))
             })
@@ -586,32 +586,6 @@ fn simple_features(gate: &str) -> Vec<String> {
 /// inside it.
 pub(crate) fn in_a_macro(item: &Item) -> bool {
     item.kind == Kind::Macro || !item.written_by.is_empty()
-}
-
-/// The item a line just above documents: a line in the gap before an item, inside a module, an
-/// impl or a trait (or the file), holds its doc comment or attributes, so it names that item
-/// rather than the impl around it.
-fn documented(file: &File, line: u32) -> Option<usize> {
-    let around = innermost(file, line).and_then(|at| file.items.get(at));
-    if around.is_some_and(|item| !matches!(item.kind, Kind::Impl | Kind::Trait | Kind::Mod)) {
-        return None;
-    }
-    let (first, last) = around.map_or((0, u32::MAX), |item| (item.start, item.end));
-    // The container's own first line is the container.
-    if around.is_some() && line <= first {
-        return None;
-    }
-    let (next_at, next) = file
-        .items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| item.kind != Kind::Variant && item.start > line && item.start <= last)
-        .min_by_key(|(_, item)| item.start)?;
-    // Nothing of the container's own ends in the gap: it is the next item's, not the last's.
-    let gap_holds_code = file.items.iter().any(|item| {
-        item.start > first && item.end >= line && item.end < next.start && item.start < line
-    });
-    (!gap_holds_code && next.start.saturating_sub(line) <= 60).then_some(next_at)
 }
 
 /// The item whose doc comments or attributes hold `line` (between its `head` and its first
@@ -1206,23 +1180,10 @@ impl<'a> Graph<'a> {
             }
         };
         hand_over(at, &mut by_name);
-        // `"…".parse::<JsonValue>()` resolves to the standard library, not to `from_str`: the
-        // start's callers by that name and type are its users too.
-        for caller in query::trait_callers(self.view.index, at) {
-            match self.item(caller) {
-                Some((_, c)) if c.test_fn => {
-                    found.insert(caller);
-                }
-                Some(_) => {
-                    if let Some(up) = self.symbol_at(caller)
-                        && seen_symbols.insert(up)
-                    {
-                        frontier.push(up);
-                    }
-                }
-                None => {}
-            }
-        }
+        // A method of an impl of an outside trait is called from code no index sees (std's
+        // `parse`, `collect`): who holds a value of its type may reach it. That is no exact
+        // fact, so it goes to the by-name part of the walk, and the answer says so.
+        by_name.extend(query::trait_callers(self.view.index, at));
         let scope = self
             .item(at)
             .map(|(_, item)| query::MacroScope::of(self.view.index, item));
@@ -1253,24 +1214,9 @@ impl<'a> Graph<'a> {
                         // an impl block): the walk goes on from it by name, not nowhere.
                         by_name.insert(at);
                     }
-                    // `parse` resolves to the standard library, not to `from_str`: the trait
-                    // entry is followed by its call-site name.
+                    // The same for a holder on the way: its outside-trait reachers are by name.
                     if !holder.test_fn {
-                        for caller in query::trait_callers(self.view.index, at) {
-                            match self.item(caller) {
-                                Some((_, c)) if c.test_fn => {
-                                    found.insert(caller);
-                                }
-                                Some(_) => {
-                                    if let Some(up) = self.symbol_at(caller)
-                                        && seen_symbols.insert(up)
-                                    {
-                                        next.push(up);
-                                    }
-                                }
-                                None => {}
-                            }
-                        }
+                        by_name.extend(query::trait_callers(self.view.index, at));
                     }
                 }
             }
@@ -1458,14 +1404,25 @@ pub(crate) fn report_tests(
             let (targets, modules): (Vec<&str>, Vec<&str>) = filters
                 .iter()
                 .partition(|filter| filter.starts_with("--test "));
-            let mut line = format!("  run: cargo test{package}");
-            for target in &targets {
-                write!(line, " {target}").ok();
+            // One line for whole integration-test targets, one for the library's modules: a
+            // module filter after `--test a` would filter those targets too, and `--test` alone
+            // leaves the library's own tests out.
+            if !targets.is_empty() {
+                let mut line = format!("  run: cargo test{package}");
+                for target in &targets {
+                    write!(line, " {target}").ok();
+                }
+                writeln!(out, "{line}").ok();
             }
             if !modules.is_empty() {
-                write!(line, " -- {}", modules.join(" ")).ok();
+                let lib = if targets.is_empty() { "" } else { " --lib" };
+                writeln!(
+                    out,
+                    "  run: cargo test{package}{lib} -- {}",
+                    modules.join(" ")
+                )
+                .ok();
             }
-            writeln!(out, "{line}").ok();
         }
     }
 }
