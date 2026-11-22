@@ -412,6 +412,15 @@ fn promote_build_breaking(repo: &Path, parsed: &mut Parsed) {
                     0,
                     format!("note: {lint} = \"{level}\" in the manifest: cargo build and the gate's test step stop on it"),
                 );
+                // The way out when there is no safe shape (a container's raw memory, FFI).
+                if lint == "unsafe_code" && level == "deny" {
+                    problem.detail.insert(
+                        1,
+                        String::from(
+                            "help: a safe shape first; if none exists, [package.metadata.kit] unsafe = \"audited\" in the crate's Cargo.toml, #[expect(unsafe_code, reason = \"…\")] on the smallest item, and // SAFETY: on every block",
+                        ),
+                    );
+                }
             }
             problem
         })

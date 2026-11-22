@@ -8,6 +8,8 @@
 //! - **Ownership:** `adapters` and `app` own their data. A public struct, enum, trait or
 //!   type alias there has no lifetime parameter, unless a `kit:borrow <reason>` comment sits
 //!   directly above it.
+//! - **Unsafe:** `unsafe_code` is lowered (`#[allow]`, `#[expect]`) only in a crate that
+//!   declares `[package.metadata.kit] unsafe = "audited"`.
 
 use std::fmt::Write as _;
 use std::path::{Component, Path};
@@ -46,6 +48,7 @@ pub(crate) fn run(repo: &Path, started: Instant) -> Report {
         .collect();
 
     let mut problems: Vec<String> = Vec::new();
+    problems.extend(unaudited_unsafe(repo, &files));
     problems.extend(machine_problem(&sources));
     for (layer, name, text) in &sources {
         if *layer != Layer::Domain {
@@ -63,7 +66,10 @@ pub(crate) fn run(repo: &Path, started: Instant) -> Report {
         out,
         "audit {} design-rule problem(s) in {} files (the rules clippy cannot check; lints are hydra_check's) {}",
         problems.len(),
-        sources.len(),
+        files
+            .iter()
+            .filter(|relative| !relative.starts_with("docs") && !relative.starts_with(".claude"))
+            .count(),
         elapsed(started)
     )
     .ok();
@@ -96,6 +102,73 @@ fn layer_of(repo: &Path, relative: &Path) -> Option<Layer> {
         crate::roles::Role::App => Some(Layer::App),
         crate::roles::Role::Other => None,
     }
+}
+
+/// `#[allow(unsafe_code)]` or `#[expect(unsafe_code, …)]` in a crate that does not declare
+/// `[package.metadata.kit] unsafe = "audited"`: unsafe is denied, and only a crate that says
+/// it cannot do without it may lower the lint.
+fn unaudited_unsafe(repo: &Path, files: &[std::path::PathBuf]) -> Vec<String> {
+    files
+        .par_iter()
+        .filter(|relative| !relative.starts_with("docs") && !relative.starts_with(".claude"))
+        .filter_map(|relative| {
+            let parts: Vec<&std::ffi::OsStr> = relative.iter().collect();
+            let at = parts.iter().position(|part| *part == "src")?;
+            let crate_dir: std::path::PathBuf = parts.iter().take(at).collect();
+            let text = std::fs::read_to_string(repo.join(relative)).ok()?;
+            let lines: Vec<&str> = text.lines().collect();
+            let found: Vec<usize> = (0..lines.len())
+                .filter(|at| lowers_unsafe(&lines, *at))
+                .map(|at| at.saturating_add(1))
+                .collect();
+            if found.is_empty() {
+                return None;
+            }
+            let manifest =
+                std::fs::read_to_string(repo.join(&crate_dir).join("Cargo.toml")).unwrap_or_default();
+            (!declares_audited(&manifest)).then(|| {
+                found
+                    .iter()
+                    .map(|line| {
+                        format!(
+                            "{}:{line}: lowers unsafe_code without declaring itself audited: add [package.metadata.kit] unsafe = \"audited\" to its Cargo.toml when unsafe is the only way, or remove the unsafe code",
+                            relative.display()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .flatten()
+        .collect()
+}
+
+/// Whether line `at` opens an attribute that lowers `unsafe_code`: `#[allow(` or
+/// `#![expect(` naming it on that line or the next two (as the gate reads it).
+fn lowers_unsafe(lines: &[&str], at: usize) -> bool {
+    let Some(line) = lines.get(at).map(|line| line.trim_start()) else {
+        return false;
+    };
+    let opens = (line.starts_with("#[") || line.starts_with("#!["))
+        && (line.contains("allow(") || line.contains("expect("));
+    opens
+        && lines
+            .iter()
+            .skip(at)
+            .take(3)
+            .any(|next| next.contains("unsafe_code"))
+}
+
+/// `[package.metadata.kit]` says `unsafe = "audited"`.
+fn declares_audited(manifest: &str) -> bool {
+    let mut in_kit = false;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_kit = line == "[package.metadata.kit]";
+        } else if in_kit && line.replace(' ', "") == "unsafe=\"audited\"" {
+            return true;
+        }
+    }
+    false
 }
 
 /// A domain crate with a state machine but no `Machine: … because …` line in its docs.
