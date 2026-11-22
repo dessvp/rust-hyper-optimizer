@@ -122,5 +122,5 @@ and `tokio-rs/mini-redis` (tasks, channels, timeouts and locks to the kit's asyn
 | 84 | mini-redis | `hydra_test` without a target left out the tests the change itself edited | fixed: an edited test function is always run |
 | 85 | mini-redis | A long expression got an `item: … { … }` shape | fixed: only a span that starts like an item is shown as one |
 | 86 | mini-redis | A refusal blamed the rewrite for an error in a crate that depends on code broken before | fixed in the words: the answer says such errors could not be compared, and to fix the old ones first |
-| 87 | mini-redis | No view of a `select!`'s arms and their futures | open |
+| 87 | mini-redis | No view of a `select!`'s arms and their futures | fixed: `ctx` lists each `select!` arm by arm, with tokio's documented cancel safety of its future; a workspace future is judged by what its body awaits (`read_frame`: "cancel safe (its body awaits only read_buf)", the trial's own hand check) |
 | 88 | mini-redis | The trial's full gate: `GATE FAIL · … · test ok(20) · deny FAIL` on RUSTSEC-2026-0258 (h2 behind the optional `otel` feature) | won't: the owner's dependency decision; the fast gate passes |

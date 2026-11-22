@@ -55,6 +55,12 @@ pub(crate) fn run(
                 exact: exact.as_deref(),
             };
             describe(&mut out, &view, &crates, *file_at, *item_at);
+            if let (Some(file), Some(item)) = (
+                index.files.get(*file_at),
+                query::item_at_of(&index, *file_at, *item_at),
+            ) {
+                select_arms(&mut out, repo, file, item);
+            }
         }
         many => {
             // Ambiguous: list the candidates, so the next call is exact.
@@ -83,6 +89,91 @@ pub(crate) fn run(
     }
     query::footer(&mut out, &format!("ctx {target}"), &index, started);
     Ok(out)
+}
+
+/// Each `select!` in the item, arm by arm, with what tokio says of each arm's future: a
+/// `select!` drops every arm but the winner.
+fn select_arms(out: &mut String, repo: &Path, file: &File, item: &Item) {
+    let Ok(source) = std::fs::read_to_string(repo.join(&file.path)) else {
+        return;
+    };
+    if !source.contains("select!") {
+        return;
+    }
+    let first = usize::try_from(item.start).unwrap_or(1);
+    let text: String = source
+        .lines()
+        .skip(first.saturating_sub(1))
+        .take(
+            usize::try_from(item.end.saturating_sub(item.start))
+                .unwrap_or(0)
+                .saturating_add(1),
+        )
+        .collect::<Vec<_>>()
+        .join("\n");
+    let index = query::open_items(repo).ok();
+    for (line, mut arms) in crate::select::arms(&text, first) {
+        // An unknown future that is a workspace function: judged by what its body awaits.
+        for arm in &mut arms {
+            let Some(name) = arm
+                .verdict
+                .strip_prefix("unknown: check that `")
+                .and_then(|rest| rest.split('`').next())
+            else {
+                continue;
+            };
+            let body = index.as_ref().and_then(|index| body_of(repo, index, name));
+            if let Some(verdict) = body.as_deref().and_then(crate::select::body_verdict) {
+                arm.verdict = verdict;
+            }
+        }
+        let unsafe_arms = arms
+            .iter()
+            .filter(|arm| arm.verdict.starts_with("NOT"))
+            .count();
+        let summary = if unsafe_arms == 0 {
+            String::new()
+        } else {
+            format!(", {unsafe_arms} NOT cancel safe")
+        };
+        writeln!(out, "select! at {line} ({} arms{summary}):", arms.len()).ok();
+        for arm in &arms {
+            writeln!(
+                out,
+                "  {}: {} = {} · {}",
+                arm.line, arm.pattern, arm.future, arm.verdict
+            )
+            .ok();
+        }
+    }
+}
+
+/// The source of the one function or method of that name in the workspace, if it is one.
+fn body_of(repo: &Path, index: &Index, name: &str) -> Option<String> {
+    let id = index.id(name)?;
+    let mut definitions = index.definitions(id).filter(|(f, i)| {
+        query::item_at_of(index, *f, *i)
+            .is_some_and(|item| matches!(item.kind, Kind::Fn | Kind::Method))
+    });
+    let (file_at, item_at) = definitions.next()?;
+    if definitions.next().is_some() {
+        return None; // several of that name: not knowable by name
+    }
+    let file = index.files.get(file_at)?;
+    let item = file.items.get(item_at)?;
+    let source = std::fs::read_to_string(repo.join(&file.path)).ok()?;
+    Some(
+        source
+            .lines()
+            .skip(usize::try_from(item.start).ok()?.saturating_sub(1))
+            .take(
+                usize::try_from(item.end.saturating_sub(item.start))
+                    .ok()?
+                    .saturating_add(1),
+            )
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 /// The items a target names. Tests are left out unless nothing else matches; `--path` and

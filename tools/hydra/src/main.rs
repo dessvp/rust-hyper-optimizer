@@ -54,6 +54,7 @@ mod rename;
 mod rewrite;
 mod roles;
 mod search;
+mod select;
 mod shape;
 mod split;
 mod state;
