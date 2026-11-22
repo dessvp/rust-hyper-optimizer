@@ -20,7 +20,7 @@
 //! `crates/adapters/src/http/`, with its re-exports and its dependency). Then, in the
 //! entity's routes:
 //!
-//! ```ignore
+//! ```text
 //! // Events without data: the store fires them, and every route comes with it.
 //! .merge(transition_routes::<PaymentStore, AppState<R>>("/payments", Arc::clone(&payments)))
 //!

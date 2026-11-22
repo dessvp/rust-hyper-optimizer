@@ -10,7 +10,7 @@
 //! This is a brick: not scaffolded, added by `scripts/add-brick.sh grpc <repo>` in the kit.
 //! Then, in `app`, serve it on its own listener beside the HTTP one:
 //!
-//! ```ignore
+//! ```text
 //! let listener = tokio::net::TcpListener::bind(config.grpc_addr).await?;
 //! tasks.spawn(adapters::grpc::serve(
 //!     listener,
