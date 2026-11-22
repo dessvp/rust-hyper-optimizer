@@ -322,6 +322,28 @@ impl<'a> Graph<'a> {
         (holders, imports)
     }
 
+    /// The users of `item` found by name in the files the exact layer cannot answer for: those
+    /// changed since it was built, and those rust-analyzer did not load.
+    fn by_name_elsewhere(&self, item: &Item) -> BTreeSet<(usize, usize)> {
+        let index = self.view.index;
+        let Some(id) = index.id(&item.name) else {
+            return BTreeSet::new();
+        };
+        let owner = query::owner_to_name(index, item);
+        let with_owner = owner.map(|owner| query::naming_owner(index, &item.owner, owner));
+        uses_of(index, item, id)
+            .filter_map(|[file_at, holder_at, _]| {
+                let file_at = usize::try_from(file_at).ok()?;
+                let path = index.files.get(file_at)?.path.as_str();
+                let elsewhere =
+                    self.stale.contains(path) || self.unseen.iter().any(|unseen| unseen == path);
+                (elsewhere && holder_at != crate::index::NO_HOLDER)
+                    .then_some((file_at, usize::try_from(holder_at).ok()?))
+            })
+            .filter(|at| with_owner.as_ref().is_none_or(|set| set.contains(at)))
+            .collect()
+    }
+
     fn item(&self, (file_at, item_at): (usize, usize)) -> Option<(&'a File, &'a Item)> {
         let file = self.view.index.files.get(file_at)?;
         Some((file, file.items.get(item_at)?))
@@ -406,7 +428,15 @@ impl<'a> Graph<'a> {
         let (holders, imports) = self.holders(symbol);
         let mut code: Vec<String> = Vec::new();
         let mut in_tests: Vec<String> = Vec::new();
-        for at in &holders {
+        // Files changed since hydra_exact, or never loaded by rust-analyzer, answer by name
+        // rather than not at all.
+        let by_name = self.by_name_elsewhere(item);
+        let tagged = holders
+            .iter()
+            .map(|at| (*at, ""))
+            .chain(by_name.iter().map(|at| (*at, " · by name")));
+        for (at, how) in tagged {
+            let at = &at;
             let Some((file, holder)) = self.item(*at) else {
                 continue;
             };
@@ -414,7 +444,7 @@ impl<'a> Graph<'a> {
                 continue;
             }
             let line = format!(
-                "{}:{}-{} {} {}",
+                "{}:{}-{} {} {}{how}",
                 file.path,
                 holder.start,
                 holder.end,
@@ -431,7 +461,7 @@ impl<'a> Graph<'a> {
         if !self.stale.is_empty() {
             write!(
                 stale,
-                ", {} files changed since hydra_exact are not in this answer: run hydra_exact again",
+                ", {} files changed since hydra_exact answer by name (run hydra_exact again for exact)",
                 self.stale.len()
             )
             .ok();
@@ -441,7 +471,7 @@ impl<'a> Graph<'a> {
             let more = self.unseen.len().saturating_sub(named.len());
             write!(
                 stale,
-                ", uses in {} files rust-analyzer did not load are not in this answer ({}{})",
+                ", {} files rust-analyzer did not load answer by name ({}{})",
                 self.unseen.len(),
                 named.join(", "),
                 if more > 0 {
@@ -511,17 +541,18 @@ impl<'a> Graph<'a> {
                     let Some((_, holder)) = self.item(at) else {
                         continue;
                     };
+                    // A test entry point ends the walk; a helper in test code (`start_server`)
+                    // is walked through to the tests that call it.
                     if holder.test_fn {
                         found.insert(at);
-                    } else if !holder.test
-                        && let Some(up) = self.symbol_at(at)
+                    } else if let Some(up) = self.symbol_at(at)
                         && seen_symbols.insert(up)
                     {
                         next.push(up);
                     }
                     // `parse` resolves to the standard library, not to `from_str`: the trait
                     // entry is followed by its call-site name.
-                    if !holder.test {
+                    if !holder.test_fn {
                         for caller in query::trait_callers(self.view.index, at) {
                             match self.item(caller) {
                                 Some((_, c)) if c.test_fn => {
