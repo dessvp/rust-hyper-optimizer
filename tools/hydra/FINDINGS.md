@@ -176,3 +176,23 @@ regressions the unit tests did not.
 | 119 | *self* | `ctx all=true` could leave the next answer of the resident server unlimited | fixed: the limit is set back when each answer ends |
 | 120 | *self* | Tests reached partly by name were labelled exact; `impact` listed fixtures and bench groups as tests | fixed: `exact + by name`; benches and fuzz targets listed apart |
 | 121 | *self* (num-integer) | Replay of 113: the E0554 lines were shown, the headline still "lint: 463 problem(s)" | fixed: the headline says the code does not compile and the counts are partial |
+
+## Round five: an error migration, performance work, and a re-run (2026-11-22)
+
+Run as background agents over the command line (the app allowed no new sessions on that turn).
+The re-run repeated round four's num-integer macro trial on a fresh clone: the four
+hand-written items now answer right on every count (found, users, tests, runnable test line,
+rename); the macro-written ones are found but not yet named by their types.
+
+| # | Project | Finding | Status |
+|---|---|---|---|
+| 122 | num-integer (re-run) | `rename Average::average_floor` misses the blanket impl's method (`impl<I: Integer> Average for I`, average.rs:56): applied, it breaks the build | open |
+| 123 | num-integer (re-run) | A macro-written method is `$T::div_floor`; `ctx i8::div_floor` says "nothing matches" | open |
+| 124 | num-integer (re-run) | `rename` says "0 items match" for test fns and refuses `path:line`, despite its own hint | open |
+| 125 | num-integer (re-run) | `check` counts one place per macro expansion (210) where rewrite counts source places (39); the shape `$a()` ×42 is too vague for a rule | open |
+| 126 | num-integer (re-run) | A rewrite said "compiling, tests pass" while it added 8 `incompatible_msrv` problems (`Self::MIN` on a 1.31 crate) | open |
+| 127 | num-integer (re-run) | Places in bench files that never compile on stable were counted as kept | open |
+| 128 | num-integer (re-run) | A multi-line replacement kept the rule's own indentation | open |
+| 129 | num-integer (re-run) | The command line has no `wish` | open |
+| 130 | num-integer (re-run) | The test line for `test_roots!(i8, u8)` is `-- i8`, where `--test roots -- i8:: u8::` selects exactly its tests; `ctx test_roots` counts 14 for 13 | open |
+| 131 | num-integer (re-run) | By-name users inside a test's local macro show as `macro check_binomial`, not the test that holds it | open |
