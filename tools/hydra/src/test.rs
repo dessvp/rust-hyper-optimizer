@@ -156,7 +156,7 @@ fn execute(repo: &Path, commands: &[Vec<String>], started: Instant) -> Result<St
     }
     writeln!(
         out,
-        "tests: {} passed, {} failed, {} ignored (the selected tests in every target, built with lints capped; doc tests are not run here) · {} {}",
+        "tests: {} passed, {} failed, {} ignored (the selected tests, built with lints capped; doc tests where a --doc line names them) · {} {}",
         total.passed,
         total.failed,
         total.ignored,
@@ -218,15 +218,13 @@ fn run_selected(
 /// had before is the gate's to judge, not a reason the tests cannot run), every target but doc
 /// tests, every failure.
 fn cargo_test(repo: &Path, args: &[String]) -> Result<std::process::Output> {
+    // `--doc` runs the doc tests alone; every other line runs every target but them.
+    let doc = args.iter().any(|a| a == "--doc");
     Ok(crate::rewrite::lints_capped(repo)?
         .arg("test")
         .args(args.iter().take_while(|a| *a != "--"))
-        .args([
-            "--all-targets",
-            "--no-fail-fast",
-            "--message-format=json",
-            "-q",
-        ])
+        .args(if doc { &[][..] } else { &["--all-targets"][..] })
+        .args(["--no-fail-fast", "--message-format=json", "-q"])
         .args(args.iter().skip_while(|a| *a != "--"))
         .output()?)
 }

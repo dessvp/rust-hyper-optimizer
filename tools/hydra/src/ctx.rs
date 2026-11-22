@@ -386,6 +386,185 @@ fn feature_gate(repo: &Path, file: &File, item: &Item) -> String {
     gates.join(" and ")
 }
 
+/// Whether a doc example's code calls `item`: a method on a value or by path in code that names
+/// its type, a function called (not defined: `fn load(` in an example impl), any other item by
+/// its word.
+fn example_names(code: &str, item: &Item) -> bool {
+    let name = item.name.as_str();
+    let word = |word: &str| {
+        code.match_indices(word).any(|(at, _)| {
+            let before = code.get(..at).and_then(|head| head.chars().next_back());
+            let after = code
+                .get(at.saturating_add(word.len())..)
+                .and_then(|tail| tail.chars().next());
+            !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+        })
+    };
+    match item.kind {
+        Kind::Method if !item.owner.is_empty() => {
+            (code.contains(&format!(".{name}(")) || code.contains(&format!("::{name}(")))
+                && word(&item.owner)
+        }
+        Kind::Fn | Kind::Method => code.match_indices(&format!("{name}(")).any(|(at, _)| {
+            let head = code.get(..at).unwrap_or("");
+            !head.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                && !head.trim_end().ends_with("fn")
+        }),
+        Kind::Struct
+        | Kind::Enum
+        | Kind::Variant
+        | Kind::Union
+        | Kind::Trait
+        | Kind::Impl
+        | Kind::Mod
+        | Kind::Const
+        | Kind::Static
+        | Kind::Type
+        | Kind::Macro
+        | Kind::Use => word(name),
+    }
+}
+
+/// What rustdoc's test names hold for an example that starts on line `start`: the documented
+/// item's path, or for a module's `//!` docs its file within the crate.
+fn documented_label(repo: &Path, file: &File, start: u32, module_doc: bool) -> String {
+    if module_doc {
+        let crates = query::crates(repo);
+        let dir = query::owner_of(&crates, &file.path).map_or("", |krate| krate.dir.as_str());
+        return file
+            .path
+            .strip_prefix(dir)
+            .unwrap_or(&file.path)
+            .trim_start_matches('/')
+            .to_owned();
+    }
+    file.items
+        .iter()
+        .filter(|i| i.head <= start && start < i.start)
+        .min_by_key(|i| i.start.saturating_sub(i.head))
+        .map_or_else(|| file.path.clone(), Item::qualified)
+}
+
+/// The doc examples that name `item` (`.load(`, `Session::load`, `load(`, a type by its
+/// word), as `(file, the documented item's name, line)`: code blocks in `///` and `//!`
+/// comments of library sources that rustdoc runs (not `ignore`, `text` or another language).
+fn doc_tests(repo: &Path, index: &Index, item: &Item) -> Vec<(String, String, u32)> {
+    let mut found: Vec<(String, String, u32)> = Vec::new();
+    for file in &index.files {
+        let library = !file
+            .path
+            .split('/')
+            .any(|part| matches!(part, "tests" | "benches" | "examples" | "fuzz"));
+        if !library {
+            continue;
+        }
+        let Ok(source) = std::fs::read_to_string(repo.join(&file.path)) else {
+            continue;
+        };
+        if !source.contains("```") {
+            continue;
+        }
+        let mut in_block = false;
+        let mut runs = false;
+        let mut start = 0_u32;
+        let mut code = String::new();
+        for (at, line) in source.lines().enumerate() {
+            let number = u32::try_from(at).unwrap_or(u32::MAX).saturating_add(1);
+            let trimmed = line.trim_start();
+            let Some(doc) = trimmed
+                .strip_prefix("///")
+                .or_else(|| trimmed.strip_prefix("//!"))
+            else {
+                in_block = false;
+                continue;
+            };
+            let doc = doc.trim_start();
+            if let Some(fence) = doc.strip_prefix("```") {
+                if in_block {
+                    in_block = false;
+                    if runs && example_names(&code, item) {
+                        let documented =
+                            documented_label(repo, file, start, trimmed.starts_with("//!"));
+                        found.push((file.path.clone(), documented, start));
+                    }
+                } else {
+                    in_block = true;
+                    start = number;
+                    code.clear();
+                    let lang = fence.trim();
+                    runs = !lang.split(',').any(|word| {
+                        matches!(
+                            word.trim(),
+                            "ignore"
+                                | "text"
+                                | "toml"
+                                | "sh"
+                                | "bash"
+                                | "json"
+                                | "console"
+                                | "yaml"
+                        )
+                    });
+                }
+                continue;
+            }
+            if in_block {
+                // `# use x;` lines are hidden in the docs but compiled.
+                code.push_str(doc.trim_start_matches("# "));
+                code.push('\n');
+            }
+        }
+    }
+    found
+}
+
+/// The doc examples that call the item, and the command that runs exactly them. When some
+/// exist, a "none … it owes one" above is corrected: they are tests too.
+fn report_doc_tests(
+    out: &mut String,
+    repo: &Path,
+    index: &Index,
+    crates: &[query::Crate],
+    item: &Item,
+) {
+    let found = doc_tests(repo, index, item);
+    if found.is_empty() {
+        return;
+    }
+    if out.contains("it owes one") {
+        *out = out.replace(
+            "— it owes one",
+            "— no unit or integration test; the doc tests below call it",
+        );
+    }
+    let mut by_crate: std::collections::BTreeMap<String, BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    let mut places: Vec<String> = Vec::new();
+    for (path, documented, line) in &found {
+        let krate =
+            query::owner_of(crates, path).map_or_else(String::new, query::Crate::cargo_selector);
+        by_crate
+            .entry(krate)
+            .or_default()
+            .insert(documented.clone());
+        places.push(format!("{path}:{line} {documented}"));
+    }
+    writeln!(out, "doc tests that call it (by name, {}):", found.len()).ok();
+    for place in places.iter().take(list()) {
+        writeln!(out, "  {place}").ok();
+    }
+    for (krate, filters) in &by_crate {
+        let filters: Vec<&str> = filters.iter().map(String::as_str).collect();
+        writeln!(
+            out,
+            "  run: cargo test{krate} --doc -- {}",
+            filters.join(" ")
+        )
+        .ok();
+    }
+}
+
 /// The features a gate needs on, when it is plain (`feature = "a"`, `all(feature = "a",
 /// feature = "b")`): a `not(…)` or an `any(…)` names no single set to turn on.
 fn simple_features(gate: &str) -> Vec<String> {
@@ -516,6 +695,7 @@ fn describe(
         graph.used_by(out, symbol, item);
         graph.implemented_by(out, symbol);
         graph.tests(out, crates, symbol, (file_at, item_at));
+        report_doc_tests(out, view.repo, index, crates, item);
         return;
     }
     let written = format!("written by macro_rules! {}", item.written_by);
@@ -532,6 +712,7 @@ fn describe(
     uses(out, index, file, item);
     used_by(out, index, item);
     tests(out, view.repo, index, crates, file_at, item_at);
+    report_doc_tests(out, view.repo, index, crates, item);
 }
 
 /// The symbol rust-analyzer defines at the item's name: the definition occurrence on the
@@ -959,7 +1140,6 @@ impl<'a> Graph<'a> {
         );
     }
 
-    /// The test entry points that reach `symbol` (the item at `at`) through exact uses of uses;
     /// Where a walk to the tests starts: the symbol, and a trait method's implementations
     /// (their callers reach it) or an impl's trait method (dyn or generic calls may run it).
     fn start_symbols(&self, symbol: u32) -> Vec<u32> {
@@ -976,6 +1156,7 @@ impl<'a> Graph<'a> {
         start
     }
 
+    /// The test entry points that reach `symbol` (the item at `at`) through exact uses of uses;
     /// uses the exact layer cannot see (in macro bodies, in changed files) are walked by name.
     fn reach_tests(&self, symbol: u32, at: (usize, usize)) -> (BTreeSet<(usize, usize)>, usize) {
         let mut frontier: Vec<u32> = self.start_symbols(symbol);
@@ -1763,6 +1944,30 @@ mod tests {
         let text = run(&repo, "~o", &options(), Instant::now()).unwrap();
         assert!(
             text.contains("items match ~o; ask again with one of:"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_doc_example_that_calls_an_item_is_its_test() {
+        let dir = crate::testutil::temp_dir("ctx-doctest");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "pub struct Store;\n\nimpl Store {\n    /// Loads it.\n    ///\n    /// ```\n    /// let s = x::Store;\n    /// s.load();\n    /// ```\n    pub fn load(&self) {}\n\n    /// ```text\n    /// s.load()\n    /// ```\n    pub fn other(&self) {}\n}\n\n/// ```\n/// impl Thing for Y { fn load(&self) {} }\n/// ```\npub trait Thing {}\n",
+        )
+        .unwrap();
+        let text = run(&dir, "Store::load", &options(), Instant::now()).unwrap();
+        assert!(
+            text.contains("no unit or integration test; the doc tests below call it"),
+            "{text}"
+        );
+        assert!(
+            text.contains("doc tests that call it (by name, 1):\n  src/lib.rs:6 Store::load"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  run: cargo test --doc -- Store::load"),
             "{text}"
         );
     }
