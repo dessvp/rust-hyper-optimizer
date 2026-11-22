@@ -310,3 +310,28 @@ rename); the macro-written ones are found but not yet named by their types.
 | 147 | cpc (errors) | `audit: 0 problem(s)` with 646 lint problems open: audit checks the design rules, and did not say so | fixed: "audit 0 design-rule problem(s) … (the rules clippy cannot check; lints are hydra_check's)" |
 | 148 | cpc (errors) | The gate's `deny FAIL` (licences, advisories) is dependency policy, not the change; nothing said whether a failing step fails on the base commit too | fixed in hydra's answer: the gate's summary says deny is about the dependencies, what can clear an advisory, and that deny.toml is the owner's; a run on the base commit is left to the owner |
 | 149 | crafting-interpreters (errors) | `ctx`/`test`: "no test reaches Interpreter::interpret" where 49 do (the project has no library target; its tests are in the binary) | won't: not reproduced, the clone was removed; a binary-only project's tests sit in the binary and are walked like any others |
+
+## Round eight: async, trait-heavy and workspace trials, then the oracle (2026-11-22)
+
+backon (retry, async; GATE PASS), serde-xml-rs (error positions, issue #113; GATE PASS),
+rust-phf (`get_index` returns `usize`, across 10 crates; GATE PASS). The trials found answers
+that were labelled exact and were wrong; rather than fix them one by one, `hydra oracle` now
+measures them: each sampled function's body is replaced by a panic in a copy of the
+repository, the suite runs, then the commands hydra printed run on the same broken copy.
+
+| # | Project | Finding | Status |
+|---|---|---|---|
+| 220 | backon | The background exact build failed for an hour (the project's toolchain has no rust-analyzer) while every answer said "being built" | fixed: a failed build records its reason with the tree it failed on; answers say "could not be built … (reason)" and it is not retried until the code changes; a toolchain without rust-analyzer builds through the kit's pinned one |
+| 221 | serde-xml-rs | `RootReader::next`, called only through `Reader<R>`'s default methods: "none (exact) — it owes one" where 210 tests fail | fixed: SCIP symbols are read by their grammar in one module (`symbol.rs`); a generic trait (`` `Reader<R>` ``) links its impls; 30 tests and the crate's run line |
+| 222 | serde-xml-rs | rstest fixtures (`fn text`) reached by no test | fixed: a test-code function with parameters and an attribute macro is a test its macro feeds; each parameter is a use (`SUPPLIED`) of the item of that name in the test's own module or imported into it; the oracle's wrong "none" answers went to 0 |
+| 223 | tower-sessions | Tests written by `route_tests!(app)` (defined in tests/common/mod.rs) were not linked to `app`: a run line missed 12 failing tests, counts were short (24 of 36) | fixed: `macro_rules!` invocations are what their macro writes: a matcher (`macros.rs`) binds the invocation's tokens to the macro's arms over the whole index; an invocation of a macro that writes tests is those tests, run in its own target; code a macro writes lifts to its macro in both walks. Replaces the guess that a test-named macro's first argument names a test |
+| 224 | backon | `trybuild_suite` compiles case files named in strings; no answer includes it | open: the rust-analyzer spike decides whether any static source can see it |
+| 225 | rust-phf | `refs get_index` merges four same-named functions and says exact; `impact` misses `Map::get` (cfg variants of `get_entry`) | open: the rust-analyzer spike measures both |
+| 226 | serde-xml-rs | `test --target` missed a method's own doc test and a doc test in an included `lib.md`; the gate's cache ignored `include_str!` files | open |
+| 227 | all | Every command is listed three times (dispatcher, `ACT`, usage); each by-name walk had its own copy of the use filters | half: the walks read uses through one `query::uses_of`; the command lists remain |
+| 228 | self | 0.2 ms slower refs after the symbol parser, from parsing every symbol twice | fixed: each method symbol read once; replay timings match the baseline |
+
+Oracle, 8 repositories, 12 functions each, before these fixes: 2 wrong "none" (fixtures),
+14 functions whose tests hydra's commands did not all run (tower-sessions, backon), 7 short
+counts. After: serde-xml-rs 12/12 held; tower-sessions and backon are re-measured with the
+spike.
