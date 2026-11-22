@@ -326,40 +326,27 @@ do_prompt() {
 }
 
 # ── PreToolUse ───────────────────────────────────────────────────────────────
-RE_RELOCK='gate\.sh["'"'"']?[[:space:]]+(relock|baseline)([[:space:];&|]|$)'
-# Work the local speed tool does in milliseconds, which the model would otherwise do with
-# many shell steps and read back as pages of text.
-RE_GIT_COUNT='git[[:space:]]([^|;&]*[[:space:]])?diff[[:space:]][^|;&]*--(shortstat|numstat|stat)'
-# Only where gate.sh is the command being run: at the start or after a separator, after a
-# shell or wrapper (with its flags), after variable assignments. A command that merely names
-# the file (grep, sed, an editor, a copy) is not a gate run.
-RE_GATE_RUN='(^|[;&|(]|(bash|sh|zsh|time|nohup|exec)([[:space:]]+-[A-Za-z]+)*[[:space:]])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*("[^"]*gate\.sh"|'"'"'[^'"'"']*gate\.sh'"'"'|[^[:space:];&|"'"'"']*gate\.sh)([[:space:]]+(fast|mutants))?[[:space:]]*($|[;&|<>]|[0-9]>)'
-RE_CLIPPY='(^|[;&|[:space:]])cargo[[:space:]]+(\+[^[:space:]]+[[:space:]]+)?clippy([[:space:]]|$)'
+# The guard protects what is not Claude's to change: the owner's gate policy and its commands,
+# the kit, the backstop, and the way projects start. Of how Claude reads, one thing is held:
+# a very long source file is read in parts, since in a large project a whole one costs every
+# turn that follows its lines. Counting and searching are never refused.
+BIG_FILE=600
+# `cat` (or bat, less) of one Rust file: the same read as the Read tool's.
 RE_CAT_ONE='^[[:space:]]*(cat|bat|less)[[:space:]]+[^|;&<>]*\.rs[[:space:]]*$'
-# A source file longer than this is read through its map, then in parts.
-BIG_FILE=300
-RE_FIND_RS='(^|[;&|[:space:]])find[[:space:]][^|;&]*-name[[:space:]]+["'"'"']?\*\.rs'
-RE_WC_RS='(wc[[:space:]]+-l|xargs[[:space:]]+wc)'
-RE_CAT_ALL='(find|git[[:space:]]+ls-files)[^|]*\.rs[^|]*\|[[:space:]]*xargs[[:space:]]+(cat|head)'
+RE_RELOCK='gate\.sh["'"'"']?[[:space:]]+(relock|baseline)([[:space:];&|]|$)'
 RE_PUSH_SKIP='(^|[;&|[:space:]])git[[:space:]]([^;&|]*[[:space:]])?push[[:space:]]([^;&|]*[[:space:]])?--no-verify'
 RE_HOOKS_PATH='core\.hooksPath'
 RE_CARGO_NEW='(^|[;&|[:space:]])cargo[[:space:]]+(new|init)([[:space:]]|$)'
 
-# A long Rust source file is not read whole: its map shows what it offers, and the part
-# that matters is read with an offset and a limit. Reading everything costs tokens on every
-# turn that follows, for lines that were not needed.
+# A long Rust source file is not read whole: its map shows what it offers, and the part that
+# matters is read with an offset and a limit.
 big_file_check() { # big_file_check <path>
     local file="$1" lines
-    file="${file%\"}"
-    file="${file#\"}"
-    file="${file%\'}"
-    file="${file#\'}"
-    case "$file" in /*) ;; *) file="$CWD/$file" ;; esac
     [ -f "$file" ] || return 0
     lines="$(awk 'END { print NR }' "$file" 2>/dev/null)"
     case "$lines" in '' | *[!0-9]*) return 0 ;; esac
     [ "$lines" -gt "$BIG_FILE" ] || return 0
-    deny "This file has $lines lines. Do not read it whole: \"$KIT_SHOWN/scripts/hydra\" map --path ${file#"$CWD"/} lists everything it offers in a few lines, then read only the part you need with offset and limit."
+    deny "This file has $lines lines. Read the part you need with offset and limit; \"$KIT_SHOWN/scripts/hydra\" map --path ${file#"$CWD"/} or outline lists what it holds and where."
 }
 
 do_pre() {
@@ -450,9 +437,10 @@ do_pre() {
                 *.gate-lock* | *.gate-baseline* | *.gate-pass* | *.gate-run* | *.rust-gate-off*)
                     first="${CMD#"${CMD%%[![:space:]]*}"}"
                     first="${first%%[[:space:]]*}"
+                    # A reader (git, cat, grep …) may pipe or chain; only a redirect writes.
                     case "$first" in
                         git | cat | head | tail | less | wc | ls | stat | diff | grep | rg)
-                            case "$CMD" in *[\>\;\|\&]*) ;; *) exit 0 ;; esac
+                            case "$CMD" in *\>*) ;; *) exit 0 ;; esac
                             ;;
                     esac
                     [ "$CWD_IN_KIT" -eq 1 ] && names_kit && exit 0
@@ -481,28 +469,16 @@ do_pre() {
                 [ -n "$KIT" ] || exit 0
                 deny "New Rust projects are scaffolded, not created with cargo new. Run: \"$KIT_SHOWN/scripts/new-project.sh\" <dir> [--kind service|lib|cli|worker|engine] [--name <binary>] [--no-pg] with a directory outside the kit folder — then read AGENTS.md there."
             fi
-            if [ -n "$KIT" ]; then
-                if [[ "$CMD" =~ $RE_GIT_COUNT ]]; then
-                    deny "Count changed lines with the speed tool, not with git: \"$KIT_SHOWN/scripts/hydra\" count <target-branch> [repo] prints the total the way AGENTS.md counts it (without lock files, .sqlx and deleted files) in milliseconds. For the diff itself use git diff without --shortstat or --numstat."
-                fi
-                if [[ "$CMD" =~ $RE_CAT_ALL ]]; then
-                    deny "Do not read every source file. \"$KIT_SHOWN/scripts/hydra\" map [repo] prints the public surface of the whole repository, one line per item, in a few thousand tokens. Read a single file only when you need its body."
-                fi
-                if [[ "$CMD" =~ $RE_GATE_RUN ]] && [[ "$CMD" != *relock* ]] && [[ "$CMD" != *baseline* ]]; then
-                    deny "Run the gate through the speed tool: \"$KIT_SHOWN/scripts/hydra\" gate [repo] [--fast]. It runs the same gate, prints only the verdict, the failing sections and the seconds per phase, and answers in milliseconds when the tree has already passed. Environment variables such as GATE_LINT=<lint> work in front of it. ./gate.sh verified, fingerprint and arch are fine to run directly."
-                fi
-                if [[ "$CMD" =~ $RE_CLIPPY ]] && gate_root "$CWD"; then
-                    deny "Do not run clippy by hand in a gated repository: \"$KIT_SHOWN/scripts/hydra\" check [repo] [--base <branch>] runs the gate's own lint passes, with the same flags, and prints only the problems in the files you changed (at most 40 lines, compile errors in full). Raw clippy output is many times longer and uses different flags."
-                fi
-                if [[ "$CMD" =~ $RE_FIND_RS ]] && [[ "$CMD" != *-exec* ]] && [[ "$CMD" != *-newer* ]]; then
-                    deny "Do not list Rust files with find: \"$KIT_SHOWN/scripts/hydra\" map [repo] [--path <dir>] lists every file with the public items in it, so you see what exists and where, in a fraction of the tokens."
-                fi
-                if [[ "$CMD" =~ $RE_CAT_ONE ]]; then
-                    big_file_check "${CMD#*[[:space:]]}"
-                fi
-                if [[ "$CMD" =~ $RE_WC_RS ]] && [[ "$CMD" == *.rs* ]]; then
-                    deny "Do not count lines of Rust with wc. \"$KIT_SHOWN/scripts/hydra\" count <target-branch> [repo] counts what changed, and \"$KIT_SHOWN/scripts/hydra\" map [repo] shows what exists."
-                fi
+            if [ -n "$KIT" ] && [[ "$CMD" =~ $RE_CAT_ONE ]]; then
+                path="${CMD#*[[:space:]]}"
+                path="${path%"${path##*[![:space:]]}"}"
+                path="${path%\"}"
+                path="${path#\"}"
+                path="${path%\'}"
+                path="${path#\'}"
+                case "$path" in /*) ;; *) path="$CWD/$path" ;; esac
+                existing_dir "${path%/*}"
+                gate_root "$R" && big_file_check "$path"
             fi
             exit 0
             ;;

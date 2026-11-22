@@ -111,7 +111,7 @@ All Rust work goes through the \`rust-hyper-optimizer\` skill, and hooks enforce
 - New project: scaffold with \`$SHOWN/scripts/new-project.sh\`. Never hand-write a workspace or use \`cargo new\`.
 - Existing repository without \`gate.sh\`: run \`$SHOWN/scripts/adopt.sh <repo>\` before changing code.
 - Repository with \`gate.sh\`: its \`AGENTS.md\` is the contract. Work is done only when \`./gate.sh\` prints \`GATE PASS\`; report that line.
-- Use hydra (MCP tools \`hydra_*\`, or \`$SHOWN/scripts/hydra\`): \`ctx\` before reading or changing an item, \`brief\` for the change in progress, \`edit\` to replace an item by name, \`check\` after edits, \`gate\` to run the gate, \`count\`/\`split\` for merge-request size. Hooks refuse the shell routes it replaces.
+- hydra (MCP tools \`hydra_*\`, or \`$SHOWN/scripts/hydra\`) is the fast route in large repositories: \`map\`/\`outline\`/\`ctx\` to find code without reading files whole, \`edit\` to replace an item by name, \`rewrite\` for one change at every place, \`check\` after edits, \`test\` for the tests a change reaches (measured by \`hydra reach\`; answers say when they are not measured), \`gate\` for the gate, \`count\` for merge-request size. A Rust file over 600 lines is read in parts (offset and limit).
 - The gate's policy files and \`./gate.sh relock\` / \`baseline\` are mine. When a rule or a hook blocks you, fix the code or ask me. Never work around it.
 $END
 EOF
