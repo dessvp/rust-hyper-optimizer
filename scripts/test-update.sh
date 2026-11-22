@@ -121,6 +121,10 @@ after="$(tree "$C")"
 same "the same version is not offered twice" "$after" "$(tree "$C")"
 is "--check exits 0 once there is nothing new to offer" "$UPDATE" "$C" --check
 printf '\nA later rule.\n' >>"$K/template/AGENTS.md"
+before="$(tree "$C")"
+"$UPDATE" "$C" >/dev/null 2>&1
+same "a kit change not yet committed reaches no project" "$before" "$(tree "$C")"
+kgit add -A && kgit commit -qm "a later rule" || { echo "FAIL  could not commit the later rule"; exit 1; }
 "$UPDATE" "$C" >/dev/null 2>&1
 is "a later version of the kit's rules is offered again" cmp -s "$C/AGENTS.md.kit" "$K/template/AGENTS.md"
 same "and the edited rules are still untouched" "$rules_before" "$(cksum <"$C/AGENTS.md")"

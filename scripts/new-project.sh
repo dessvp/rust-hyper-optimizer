@@ -30,7 +30,7 @@ while [ $# -gt 0 ]; do
         --name) NAME="${2:-}"; shift 2 ;;
         --no-pg) PG=0; shift ;;
         --kind) KIND="${2:-}"; shift 2 ;;
-        -h | --help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h | --help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*) echo "unknown option: $1" >&2; exit 2 ;;
         *) if [ -n "$TARGET" ]; then echo "unexpected argument: $1" >&2; exit 2; fi; TARGET="$1"; shift ;;
     esac

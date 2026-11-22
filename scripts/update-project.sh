@@ -47,9 +47,18 @@ if [ ! -f "$P/gate.sh" ]; then
     exit 1
 fi
 
-T="$KIT/template"
+# A project takes the kit as committed, never its working tree: a kit change still being
+# written or tested reaches no project. A kit that is no git checkout is taken as it is.
+SRC="$KIT"
+if git -C "$KIT" rev-parse -q --verify HEAD >/dev/null 2>&1; then
+    SRC="$(mktemp -d "${TMPDIR:-/tmp}/kit-committed.XXXXXX")"
+    SRC_TMP="$SRC"
+    trap 'rm -rf "${SRC_TMP:?}"' EXIT
+    git -C "$KIT" archive HEAD | tar -x -C "$SRC" || { echo "could not read the kit's last commit" >&2; exit 1; }
+fi
+T="$SRC/template"
 REC="$P/docs/rust-kit/VERSION"
-NOW="$(cat "$KIT/VERSION" 2>/dev/null || echo unknown)"
+NOW="$(cat "$SRC/VERSION" 2>/dev/null || echo unknown)"
 WAS="$(sed -n '1s/^kit \([^ ]*\) .*/\1/p' "$REC" 2>/dev/null || true)"
 [ -n "$WAS" ] || WAS="unknown"
 LABEL="$(sed -n '1s/^kit [^ ]* · \(.*\) · [0-9][0-9-]*$/\1/p' "$REC" 2>/dev/null || true)"
@@ -77,7 +86,7 @@ shipped_file() {
     # The kit's file as it is now counts too, committed or not.
     for commit in working $(git -C "$KIT" log --format=%H -- "$src" 2>/dev/null); do
         if [ "$commit" = working ]; then
-            cp "$KIT/$src" "$scratch.src"
+            cp "$SRC/$src" "$scratch.src"
         else
             git -C "$KIT" show "$commit:$src" >"$scratch.src" 2>/dev/null || continue
         fi
@@ -97,7 +106,7 @@ POLICY_SYNC=""
 POLICY_FORMS=""
 POLICY_KEPT=""
 for f in $POLICY_LIST; do
-    src="$KIT/$(kit_source "$f")"
+    src="$SRC/$(kit_source "$f")"
     [ -f "$src" ] && [ -f "$P/$f" ] || continue
     if shipped_file "$f"; then
         # Already the kit's current file, in the project's form: nothing to do.
@@ -157,7 +166,7 @@ if { [ -n "$POLICY_SYNC" ] || [ -n "$LINT_NAMES" ]; } && [ "$CHECK" -eq 0 ]; the
     if (cd "$P" && ./gate.sh arch 2>/dev/null | grep -q 'policy ok'); then held=1; fi
     for pair in $POLICY_FORMS; do
         f="${pair%=*}"
-        render "$KIT/$(kit_source "$f")" "${pair##*=}" "$P/$f.kit-tmp"
+        render "$SRC/$(kit_source "$f")" "${pair##*=}" "$P/$f.kit-tmp"
         cat "$P/$f.kit-tmp" >"$P/$f" # keeps the file mode
         rm -f "$P/$f.kit-tmp"
     done
@@ -219,8 +228,8 @@ fi
 
 # The kit's pages as this project would get them today, to compare with what it has.
 NEW="$(mktemp -d "${TMPDIR:-/tmp}/kit-update.XXXXXX")"
-trap 'rm -rf "${NEW:?}"' EXIT
-install_docs "$KIT" "$NEW" "$LABEL"
+trap 'rm -rf "${NEW:?}" "${SRC_TMP:-$NEW}"' EXIT
+install_docs "$SRC" "$NEW" "$LABEL"
 
 # Every file the kit ships is present and identical. Files only the project has are its own.
 pages_current() {
@@ -325,7 +334,7 @@ fi
 
 case "$RULES" in replace | missing) cp "$T/AGENTS.md" "$P/AGENTS.md" ;; esac
 if [ "$SIDE" -eq 1 ]; then cp "$T/AGENTS.md" "$P/AGENTS.md.kit"; fi
-if [ "$PAGES" = replace ]; then install_docs "$KIT" "$P" "$LABEL"; fi
+if [ "$PAGES" = replace ]; then install_docs "$SRC" "$P" "$LABEL"; fi
 if [ -f "$REC" ]; then
     { sed -n '1p' "$REC"; printf '%s\n' "$TAIL_WANT"; } >"$REC.kit-tmp"
     cat "$REC.kit-tmp" >"$REC"

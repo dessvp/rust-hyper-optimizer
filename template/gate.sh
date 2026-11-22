@@ -467,6 +467,9 @@ select(.reason == "compiler-message") | .message
      else "  → `\($fix)`" end)'
 
 FIX=""
+# Fixes that change what the program does, never applied for you (still reported and counted):
+# unicode_not_nfc rewrites a string literal's bytes (e + combining accent becomes é).
+NEVER_FIX="clippy::unicode_not_nfc"
 
 clippy_pass() { # $1 = output file, $2 = strict | tests
     local out="$1" relax="" lint
@@ -475,6 +478,9 @@ clippy_pass() { # $1 = output file, $2 = strict | tests
         set -- --tests --benches --examples
     else
         set -- --lib --bins
+    fi
+    if [ -n "$FIX" ]; then
+        for lint in $NEVER_FIX; do relax="$relax -A $lint"; done
     fi
     # --cap-lints warn: collect every violation in the workspace in one run instead of
     # stopping at the first crate. Any reported problem still fails the gate below.
@@ -608,7 +614,9 @@ step_test() {
     if cargo test --workspace --all-targets --all-features --no-fail-fast -q >"$TMP/test.out" 2>&1; then
         local passed
         passed="$(count_passed "$TMP/test.out")"
-        if [ "$MODE" != "fast" ] && ! cargo test --workspace --doc --all-features -q >"$TMP/doctest.out" 2>&1; then
+        # Doc tests exist only in library targets: a binary-only workspace has none to run.
+        if [ "$MODE" != "fast" ] && jq -e '[.packages[].targets[].kind[] | select(. == "lib" or . == "rlib" or . == "proc-macro")] | length > 0' "$TMP/meta.json" >/dev/null 2>&1 &&
+            ! cargo test --workspace --doc --all-features -q >"$TMP/doctest.out" 2>&1; then
             section "doc tests"
             show_test_failures "$TMP/doctest.out"
             fail test
@@ -733,6 +741,13 @@ mutants_scope() { # prints all | diff | none; a diff is written to $TMP/mutants.
             fi
         done
     fi
+    # Working on the default branch itself: its commits are the change, counted against the
+    # branch it tracks (origin/master), not against nothing.
+    if [ -z "$base" ] && git rev-parse -q --verify '@{upstream}' >/dev/null 2>&1 &&
+        [ "$(git rev-parse '@{upstream}')" != "$(git rev-parse HEAD)" ]; then
+        base="$(git rev-parse --abbrev-ref '@{upstream}')"
+    fi
+    echo "${base:-the last commit}" >"$TMP/mutants.base"
     [ -n "$base" ] && from="$(git merge-base HEAD "$base" 2>/dev/null || echo HEAD)"
     {
         git diff --no-color --no-ext-diff "$from" -- '*.rs'
@@ -752,7 +767,8 @@ step_mutants() {
     have cargo-mutants || { skip mutants "cargo-mutants"; return; }
     scope="$(mutants_scope)"
     if [ "$scope" = "none" ]; then
-        ok "mutants ok(no change)"
+        # Nothing was mutated: said as none, with what it compared against, never as a pass.
+        ok "mutants none(no change against $(cat "$TMP/mutants.base" 2>/dev/null || echo HEAD))"
         return
     fi
     set --
@@ -787,7 +803,12 @@ step_mutants() {
         return
     fi
     local slow=""
-    [ "${n_timeout:-0}" -gt 0 ] && slow=", $n_timeout timed out"
+    if [ "${n_timeout:-0}" -gt 0 ]; then
+        slow=", $n_timeout timed out"
+        # A mutant that timed out was not judged: named, so a slow test is not mistaken for a pass.
+        section "mutants that timed out (not judged)"
+        head -10 "$out/timeout.txt"
+    fi
     ok "mutants ok(${n_caught:-0} caught$slow, $scope)"
 }
 
