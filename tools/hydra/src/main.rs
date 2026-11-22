@@ -103,7 +103,7 @@ fn main() -> ExitCode {
 const USAGE: &str = "usage: hydra fp [repo] | map [repo] [--path P] [--grep T] [--budget N] | audit [repo] | count <target> [repo] | \
 check [repo] [--target ITEM] [--path P] [--lint L [--shapes]] [--new] [--budget N] [--base <branch>] | split <target> [repo] [--files] | gate [repo] [--fast] [--no-fix] | \
 brief [repo] [--base B] | ctx <name|path:line> [repo] | index [repo] | find <name> [repo] | refs <name> [repo] | outline <file|dir> [repo] | impact <name> [repo] [--depth N] | \
-graph [repo] | grep <pattern> [repo] [-i] [--rs] | exact [repo] | edit <item|file.rs> <file|-> [repo] [--insert after|before|end] | edit <item> --delete [repo] | mcp | rename <item> <new> [repo] [--apply] | rewrite '<pattern> ==>> <replacement>' [repo] [--path P] [--at 'F:L,L …'] [--expect 'places=N … tests'] [--accept 'E0689 …'|all] [--repeat] [--apply] | rewrite --restore [repo] | mutants [repo] | test [repo] [--target ITEM] [--base B] | wishes  (query options: --path P --kind K --budget N)";
+graph [repo] | grep <pattern> [repo] [-i] [--rs] | exact [repo] | edit <item|file.rs> <file|-> [repo] [--insert after|before|end] | edit <item> --delete [repo] | mcp | rename <item> <new> [repo] [--apply] | rewrite '<pattern> ==>> <replacement>' [repo] [--path P] [--at 'F:L,L …'] [--expect 'places=N … tests'] [--accept 'E0689 …'|all] [--repeat] [--apply] | rewrite --suggested <lint> [repo] [--path P] [--expect …] [--apply] | rewrite --restore [repo] | mutants [repo] | test [repo] [--target ITEM] [--base B] | wishes  (query options: --path P --kind K --budget N)";
 
 /// `hydra <command> --help`: that command's usage, from the one list of them.
 fn help(command: &str) -> Result<Report> {
@@ -350,12 +350,24 @@ fn edit_command<'a>(it: impl Iterator<Item = &'a str>, started: Instant) -> Resu
 fn rewrite_command<'a>(it: impl Iterator<Item = &'a str>, started: Instant) -> Result<Report> {
     let parsed = Parsed::read(
         it,
-        &["--path", "--at", "--expect", "--accept"],
+        &["--path", "--at", "--expect", "--accept", "--suggested"],
         &["--apply", "--restore", "--repeat"],
     )?;
     if parsed.flag("--restore") {
         let repo = repo_arg(parsed.positional.first().copied())?;
         return rewrite::restore(&repo).map(Report::ok);
+    }
+    if let Some(lint) = parsed.value("--suggested") {
+        let repo = repo_arg(parsed.positional.first().copied())?;
+        let options = rewrite::Options {
+            path: parsed.value("--path"),
+            at: parsed.value("--at"),
+            expect: parsed.value("--expect"),
+            accept: parsed.value("--accept"),
+            repeat: parsed.flag("--repeat"),
+            apply: parsed.flag("--apply"),
+        };
+        return rewrite::run_suggested(&repo, lint, &options, started).map(Report::ok);
     }
     let rule = parsed.positional.first().ok_or_else(|| {
         Error::usage("rewrite '<pattern> ==>> <replacement>' [repo] [--path P] [--at 'F:L,L …'] [--expect 'places=N … tests'] [--accept 'E0689 …'|all] [--repeat] [--apply] | rewrite --restore [repo]")

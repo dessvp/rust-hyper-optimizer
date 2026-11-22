@@ -531,6 +531,28 @@ fn shapes(
     Ok(Report { text: out, code: 1 })
 }
 
+/// The edits clippy suggests for one lint, by its exact name, at every place it fires: only
+/// confident ones (machine-applicable or maybe-incorrect) the kit allows.
+pub(crate) fn suggested_edits(repo: &Path, lint: &str) -> Result<Vec<Suggested>> {
+    let state = crate::state::dir_for(repo)?;
+    let tree = crate::fingerprint::compute(repo, &state).digest;
+    let mut parsed = Parsed::default();
+    for tests in [false, true] {
+        let (stdout, _, _) = clippy_cached(repo, &state, &tree, &clippy_args(tests))?;
+        merge(&mut parsed, parse(&stdout, repo));
+    }
+    let focus = Focus {
+        lint: Some(lint.to_owned()),
+        ..Focus::default()
+    };
+    Ok(parsed
+        .problems
+        .iter()
+        .filter(|problem| !problem.error && focus.lint_holds(problem))
+        .flat_map(|problem| problem.suggested.iter().cloned())
+        .collect())
+}
+
 /// One clippy pass, from the state directory when the same tree was checked with the same
 /// arguments: `(stdout, stderr, success)`.
 fn clippy_cached(

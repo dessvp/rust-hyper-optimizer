@@ -316,6 +316,12 @@ const TOOLS: [Tool; 22] = [
         about: "One rule applied at every place it matches: `$v.get($i).unwrap() ==>> $v.get($i)?`. Placeholders match whole token trees and keep their text; nothing is written unless every file still parses. Plans, or applies with apply=true: the compiler then checks the workspace, places it rejects are handed back grouped by its diagnosis (each kind with an at= for a follow-up rule), and the rest stay.",
         args: &[
             (
+                "suggested",
+                "string",
+                false,
+                "instead of rule: apply what clippy itself suggests for this lint (exact name), at every place it fires, compile-checked and handed back like a rule; e.g. wildcard_enum_match_arm, redundant_closure_for_method_calls",
+            ),
+            (
                 "rule",
                 "string",
                 false,
@@ -682,6 +688,18 @@ fn whole_repository(name: &str, args: &Value, repo: &Path, started: Instant) -> 
     }
 }
 
+/// The options of `hydra_rewrite`, for a rule and for `suggested` alike.
+fn rewrite_options(args: &Value) -> crate::rewrite::Options<'_> {
+    crate::rewrite::Options {
+        path: text(args, "path"),
+        at: text(args, "at"),
+        expect: text(args, "expect"),
+        accept: text(args, "accept"),
+        repeat: flag(args, "repeat"),
+        apply: flag(args, "apply"),
+    }
+}
+
 fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
@@ -785,17 +803,16 @@ fn run(name: &str, args: &Value, root: &Path, started: Instant) -> Result<String
             started,
         ),
         "hydra_rewrite" if flag(args, "restore") => crate::rewrite::restore(&repo),
+        "hydra_rewrite" if text(args, "suggested").is_some() => crate::rewrite::run_suggested(
+            &repo,
+            needed(args, "suggested")?,
+            &rewrite_options(args),
+            started,
+        ),
         "hydra_rewrite" => crate::rewrite::run(
             &repo,
             needed(args, "rule")?,
-            &crate::rewrite::Options {
-                path: text(args, "path"),
-                at: text(args, "at"),
-                expect: text(args, "expect"),
-                accept: text(args, "accept"),
-                repeat: flag(args, "repeat"),
-                apply: flag(args, "apply"),
-            },
+            &rewrite_options(args),
             started,
         ),
         "hydra_exact" => crate::exact::build(&repo, started),
@@ -837,6 +854,11 @@ mod tests {
             .nth(1)
             .and_then(|rest| rest.split("\n}\n").next())
             .unwrap_or("");
+        let rewrite_options = source
+            .split("fn rewrite_options(args")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap_or("");
         let reads = |text: &str| -> Vec<String> {
             ["text(args, \"", "flag(args, \"", "needed(args, \""]
                 .iter()
@@ -854,8 +876,11 @@ mod tests {
                 continue;
             };
             let mut read = reads(arm);
-            if arm.contains("options(args)") {
+            if arm.contains("&options(args)") {
                 read.extend(reads(options));
+            }
+            if arm.contains("rewrite_options(args)") {
+                read.extend(reads(rewrite_options));
             }
             for key in read {
                 checked = checked.saturating_add(1);

@@ -57,6 +57,93 @@ thread_local! {
     static NO_FIX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Minutes a gate run may take before it is stopped (`HYDRA_GATE_MINUTES`): a test that hangs
+/// must end in an answer, not in silence.
+const DEADLINE_MINUTES: u64 = 20;
+
+/// Runs the gate in a process group of its own, stopping the whole group at the deadline and
+/// saying what was still running then.
+fn run_with_deadline(
+    command: &mut Command,
+    dir: &Path,
+) -> Result<(String, String, std::process::ExitStatus)> {
+    #[cfg(unix)]
+    use std::os::unix::process::CommandExt as _;
+    let minutes = std::env::var("HYDRA_GATE_MINUTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(DEADLINE_MINUTES);
+    let out_path = dir.join(format!("gate-{}.out", std::process::id()));
+    let err_path = dir.join(format!("gate-{}.err", std::process::id()));
+    command
+        .stdout(std::fs::File::create(&out_path)?)
+        .stderr(std::fs::File::create(&err_path)?);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn()?;
+    let group = child.id();
+    // A thread waits for the gate; this one waits for that thread, until the deadline.
+    let (done, finished) = std::sync::mpsc::sync_channel(1);
+    let waiter = std::thread::spawn(move || {
+        done.send(child.wait()).ok();
+    });
+    let limit = std::time::Duration::from_secs(minutes.saturating_mul(60));
+    let Ok(status) = finished.recv_timeout(limit) else {
+        let running = still_running(group);
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(format!("-{group}"))
+            .status()
+            .ok();
+        if finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_err()
+        {
+            Command::new("kill")
+                .arg("-KILL")
+                .arg(format!("-{group}"))
+                .status()
+                .ok();
+        }
+        waiter.join().ok();
+        std::fs::remove_file(&out_path).ok();
+        std::fs::remove_file(&err_path).ok();
+        return Err(Error::external(&format!(
+            "the gate was stopped after {minutes} minutes and decided nothing; still running then: {running}. A test that never returns is the usual cause: run it alone with hydra_test target=<test>"
+        )));
+    };
+    waiter.join().ok();
+    let status = status?;
+    let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
+    std::fs::remove_file(&out_path).ok();
+    std::fs::remove_file(&err_path).ok();
+    Ok((stdout, stderr, status))
+}
+
+/// The commands of a process group, the last started first: what a stuck gate was doing.
+fn still_running(group: u32) -> String {
+    let listing = Command::new("ps")
+        .args(["-o", "command=", "-g", &group.to_string()])
+        .output()
+        .map_or_else(
+            |_| String::new(),
+            |output| String::from_utf8_lossy(&output.stdout).into_owned(),
+        );
+    let commands: Vec<String> = listing
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty() && !line.contains("ps -o"))
+        .take(3)
+        .map(|line| line.trim().chars().take(120).collect())
+        .collect();
+    if commands.is_empty() {
+        "unknown".to_owned()
+    } else {
+        commands.join(" | ")
+    }
+}
+
 /// `run` with the state directory given, so that tests keep to their own.
 fn run_in(repo: &Path, dir: &Path, mode: Mode, started: Instant) -> Result<Report> {
     let script = repo.join("gate.sh");
@@ -82,10 +169,8 @@ fn run_in(repo: &Path, dir: &Path, mode: Mode, started: Instant) -> Result<Repor
     if let Some(arg) = mode.arg() {
         command.arg(arg);
     }
-    let output = command.output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let code = output
-        .status
+    let (stdout, stderr, status) = run_with_deadline(&mut command, dir)?;
+    let code = status
         .code()
         .and_then(|code| u8::try_from(code).ok())
         .unwrap_or(1);
@@ -110,7 +195,6 @@ fn run_in(repo: &Path, dir: &Path, mode: Mode, started: Instant) -> Result<Repor
             summary
                 .lines
                 .extend(stdout.lines().take(MAX_SECTION_LINES).map(str::to_owned));
-            let stderr = String::from_utf8_lossy(&output.stderr);
             summary
                 .lines
                 .extend(stderr.lines().take(MAX_SECTION_LINES).map(str::to_owned));

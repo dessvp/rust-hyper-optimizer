@@ -83,7 +83,12 @@ pub(crate) struct Options<'a> {
 struct Rule {
     /// Every rule of the call, in order: at one place the earlier rule wins.
     rules: Vec<(Vec<Pat>, String)>,
+    /// Instead of rules, the edits a lint's own suggestions make, per file: `(start, end, text)`.
+    edits: Option<Edits>,
 }
+
+/// Edits per file, in the original's bytes.
+type Edits = std::collections::HashMap<String, Vec<(usize, usize, String)>>;
 
 /// Lines per file: the rewrite touches only places that start on them.
 type At = std::collections::HashMap<String, std::collections::BTreeSet<usize>>;
@@ -107,7 +112,51 @@ pub(crate) fn run(
     }
     let rule = Rule {
         rules: parse_rules(rule)?,
+        edits: None,
     };
+    run_rule(repo, &rule, options, started)
+}
+
+/// `suggested=<lint>`: what clippy itself suggests for that lint (the variants a catch-all arm
+/// hides, the method a closure only calls), applied at every place it fires and held to the
+/// compiler and the tests like a rule.
+pub(crate) fn run_suggested(
+    repo: &Path,
+    lint: &str,
+    options: &Options<'_>,
+    started: Instant,
+) -> Result<String> {
+    if options.apply && !repo.join("gate.sh").is_file() {
+        return Err(Error::usage(
+            "this repository is not under the gate: adopt it first (scripts/adopt.sh), then rewrite",
+        ));
+    }
+    if options.repeat {
+        return Err(Error::usage(
+            "repeat is for rules: after suggested is applied, call it again and clippy suggests anew",
+        ));
+    }
+    let mut edits = Edits::new();
+    for edit in crate::check::suggested_edits(repo, lint)? {
+        edits
+            .entry(edit.file)
+            .or_default()
+            .push((edit.start, edit.end, edit.text));
+    }
+    if edits.is_empty() {
+        return Ok(format!(
+            "clippy suggests nothing for {lint} that the kit allows (no suggestion, or one with a placeholder, an unwrap or a cast) {}",
+            elapsed(started)
+        ));
+    }
+    let rule = Rule {
+        rules: Vec::new(),
+        edits: Some(edits),
+    };
+    run_rule(repo, &rule, options, started)
+}
+
+fn run_rule(repo: &Path, rule: &Rule, options: &Options<'_>, started: Instant) -> Result<String> {
     let expect = options.expect.map(parse_expect).transpose()?;
     let at = options.at.map(parse_at).transpose()?;
     let prefix = options.path.map(|p| p.trim_start_matches("./"));
@@ -120,7 +169,7 @@ pub(crate) fn run(
         prefix,
         at: at.as_ref(),
     };
-    let plan = plan(repo, &rule, &scope, &Adjust::default())?;
+    let plan = plan(repo, rule, &scope, &Adjust::default())?;
     if let Some(answer) = before_writing(repo, &plan, expect.as_ref(), options.apply, started)? {
         return Ok(answer);
     }
@@ -132,7 +181,7 @@ pub(crate) fn run(
     };
     let (mut plan, back, note) = apply_verified(
         repo,
-        &rule,
+        rule,
         &scope,
         plan,
         &Promise {
@@ -154,7 +203,7 @@ pub(crate) fn run(
             fixed: None,
             accept: options.accept.map(parse_accept),
         };
-        more_passes(repo, &rule, &scope, &back, &plan, &promise, &mut out);
+        more_passes(repo, rule, &scope, &back, &plan, &promise, &mut out);
     }
     Ok(out)
 }
@@ -1425,6 +1474,7 @@ fn test_binaries(repo: &Path) -> Result<Tested> {
             note: None,
         });
     }
+    let libraries = library_path(repo, &binaries);
     let runs: Vec<(Vec<String>, usize)> = {
         use rayon::prelude::*;
         binaries
@@ -1434,6 +1484,10 @@ fn test_binaries(repo: &Path) -> Result<Tested> {
                     .arg("-q")
                     .current_dir(package)
                     .env("CARGO_MANIFEST_DIR", package)
+                    // What cargo puts on the library path for a test run: the compiler's own
+                    // libraries and the build's dependencies (a proc-macro crate needs both).
+                    .env("DYLD_FALLBACK_LIBRARY_PATH", &libraries)
+                    .env("LD_LIBRARY_PATH", &libraries)
                     // A test that runs cargo itself must not inherit hydra's wrapper.
                     .env_remove("RUSTC_WORKSPACE_WRAPPER")
                     .env_remove(CAP_LINTS)
@@ -1463,6 +1517,54 @@ fn test_binaries(repo: &Path) -> Result<Tested> {
             binaries.len()
         )),
     })
+}
+
+/// The library directories a test binary needs, as cargo sets them: the toolchain's `lib`, and
+/// each binary's own directory and its `deps`, then whatever the variables held already.
+fn library_path(repo: &Path, binaries: &[(String, std::path::PathBuf)]) -> std::ffi::OsString {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(output) = std::process::Command::new("rustc")
+        .current_dir(repo)
+        .args(["--print", "sysroot"])
+        .output()
+    {
+        let sysroot = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !sysroot.is_empty() {
+            let sysroot = std::path::PathBuf::from(sysroot);
+            // `libstd` for the host lives under rustlib, by target triple.
+            if let Ok(version) = std::process::Command::new("rustc")
+                .current_dir(repo)
+                .arg("-vV")
+                .output()
+            {
+                let text = String::from_utf8_lossy(&version.stdout).into_owned();
+                if let Some(host) = text.lines().find_map(|line| line.strip_prefix("host: ")) {
+                    dirs.push(
+                        sysroot
+                            .join("lib")
+                            .join("rustlib")
+                            .join(host.trim())
+                            .join("lib"),
+                    );
+                }
+            }
+            dirs.push(sysroot.join("lib"));
+        }
+    }
+    for (executable, _) in binaries {
+        if let Some(parent) = Path::new(executable).parent() {
+            dirs.push(parent.to_path_buf());
+            dirs.push(parent.join("deps"));
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    for variable in ["DYLD_FALLBACK_LIBRARY_PATH", "LD_LIBRARY_PATH"] {
+        if let Some(existing) = std::env::var_os(variable) {
+            dirs.extend(std::env::split_paths(&existing));
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
 }
 
 /// What a rule does to the repository, before anything is written.
@@ -1567,6 +1669,10 @@ fn plan(repo: &Path, rule: &Rule, scope: &Scope<'_>, adjust: &Adjust) -> Result<
             file.parsed
                 && prefix.is_none_or(|p| file.path.starts_with(p))
                 && scope.at.is_none_or(|at| at.contains_key(&file.path))
+                && rule
+                    .edits
+                    .as_ref()
+                    .is_none_or(|edits| edits.contains_key(&file.path))
         })
         .map(|file| file.path.clone())
         .collect();
@@ -1581,14 +1687,19 @@ fn plan(repo: &Path, rule: &Rule, scope: &Scope<'_>, adjust: &Adjust) -> Result<
                 let skip = adjust.excluded.get(path).unwrap_or(&none);
                 let fixes = adjust.fixes.get(path).map_or(&[][..], Vec::as_slice);
                 let only = scope.at.and_then(|at| at.get(path));
-                let done = rewrite_file(&source, &rule.rules, skip, only, fixes)?;
+                let given = rule
+                    .edits
+                    .as_ref()
+                    .and_then(|edits| edits.get(path))
+                    .map(Vec::as_slice);
+                let done = rewrite_file(&source, &rule.rules, given, skip, only, fixes)?;
                 Some((path.clone(), source, done))
             })
             .collect()
     };
     done.sort_by(|a, b| a.0.cmp(&b.0));
     let mut plan = Plan {
-        rules: rule.rules.len(),
+        rules: rule.rules.len().max(1),
         ..Plan::default()
     };
     for (path, source, done) in done {
@@ -1820,13 +1931,24 @@ fn position(text: &str) -> (usize, usize) {
 fn rewrite_file(
     source: &str,
     rules: &[(Vec<Pat>, String)],
+    given: Option<&[(usize, usize, String)]>,
     exclude: &std::collections::BTreeSet<usize>,
     only: Option<&std::collections::BTreeSet<usize>>,
     fixes: &[Fix],
 ) -> Option<Done> {
     let stream = TokenStream::from_str(source).ok()?;
     let tokens = flatten(stream);
-    let (found, rule_of, skipped) = outside_types(matches_of(&tokens, rules, source), source);
+    // Edits given (a lint's own suggestions) are the places; else the rules find them.
+    let (found, rule_of, skipped) = match given {
+        Some(edits) => {
+            let mut found: Vec<(usize, usize, String)> = edits.to_vec();
+            found.sort_by_key(|(start, end, _)| (*start, *end));
+            found.dedup();
+            let rule_of = vec![0; found.len()];
+            (found, rule_of, Vec::new())
+        }
+        None => outside_types(matches_of(&tokens, rules, source), source),
+    };
     let line_of = |at: usize| line_at(source, at);
     let left = left_alone(source, skipped, only);
     // The rules' places and the accepted suggestions, in source order; at one offset a
@@ -3501,6 +3623,7 @@ mod tests {
             super::rewrite_file(
                 source,
                 &rules,
+                None,
                 &std::collections::BTreeSet::new(),
                 None,
                 &[],
@@ -3551,6 +3674,7 @@ mod tests {
         let done = super::rewrite_file(
             source,
             &rules,
+            None,
             &std::collections::BTreeSet::new(),
             None,
             &[fix.clone(), fix],

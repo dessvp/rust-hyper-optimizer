@@ -106,5 +106,7 @@ test ok(179)`), a large codebase and a tokio codebase (running).
 | 69 | sqlparser | `cargo test -p fuzz` for a nested crate that is its own workspace | fixed: `--manifest-path fuzz/Cargo.toml` |
 | 70 | sqlparser | "No indexing_slicing problem" for a lint that is off in those crates | fixed: the answer says which crates keep their own `[lints]` |
 | 71 | sqlparser | `Keyword`, an enum written by the `define_keywords!` macro, is not indexed; `ctx` resolves a variant of the same name | open |
-| 72 | sqlparser | `wildcard_enum_match_arm` (1,024 places) needs the variant list clippy itself suggests: no rule can express it | open: next, a tool that applies a lint's own suggestions, compile-checked like a rewrite |
+| 72 | sqlparser | `wildcard_enum_match_arm` (1,024 places) needs the variant list clippy itself suggests: no rule can express it | fixed: `hydra_rewrite suggested=<lint>` applies clippy's own suggestions at every place, through the same compile check, hand-back, expectations and tests as a rule. On sqlparser, `redundant_closure_for_method_calls`: `places=566 … handed=32 (534 kept), compiling, tests pass` in 123 s, the 32 being clippy's known false positive on higher-ranked closures |
 | 73 | sqlparser | By name, `ParserError::ParserError(…)` listed the variant as a use where the enum is meant | open |
+| 74 | mini-redis | A test that never returns held `hydra_gate` for 30 minutes with no answer | fixed: the gate runs in its own process group with a deadline (20 minutes, `HYDRA_GATE_MINUTES`), and the answer names what was still running |
+| 75 | *self* | hydra's own run of test binaries could not start a proc-macro crate's (no `libstd` on the library path) | fixed: the library path cargo would set |
