@@ -386,31 +386,19 @@ fn feature_gate(repo: &Path, file: &File, item: &Item) -> String {
     gates.join(" and ")
 }
 
-/// Whether a doc example's code calls `item`: a method on a value or by path in code that names
-/// its type, a function called (not defined: `fn load(` in an example impl), any other item by
+/// Whether a doc example calls `item`: a method on a value or by path in code that names its
+/// type, a function called (not defined: `fn load(` in an example impl), any other item by
 /// its word.
-fn example_names(code: &str, item: &Item) -> bool {
-    let name = item.name.as_str();
-    let word = |word: &str| {
-        code.match_indices(word).any(|(at, _)| {
-            let before = code.get(..at).and_then(|head| head.chars().next_back());
-            let after = code
-                .get(at.saturating_add(word.len())..)
-                .and_then(|tail| tail.chars().next());
-            !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
-                && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
-        })
-    };
+fn example_names(example: &crate::index::Example, item: &Item) -> bool {
+    let has = |list: &[String], name: &str| list.binary_search_by(|x| x.as_str().cmp(name)).is_ok();
+    let method = format!(".{}", item.name);
     match item.kind {
         Kind::Method if !item.owner.is_empty() => {
-            (code.contains(&format!(".{name}(")) || code.contains(&format!("::{name}(")))
-                && word(&item.owner)
+            has(&example.called, &method) && has(&example.words, &item.owner)
         }
-        Kind::Fn | Kind::Method => code.match_indices(&format!("{name}(")).any(|(at, _)| {
-            let head = code.get(..at).unwrap_or("");
-            !head.ends_with(|c: char| c.is_alphanumeric() || c == '_')
-                && !head.trim_end().ends_with("fn")
-        }),
+        Kind::Fn | Kind::Method => {
+            has(&example.called, &item.name) || has(&example.called, &method)
+        }
         Kind::Struct
         | Kind::Enum
         | Kind::Variant
@@ -422,98 +410,30 @@ fn example_names(code: &str, item: &Item) -> bool {
         | Kind::Static
         | Kind::Type
         | Kind::Macro
-        | Kind::Use => word(name),
+        | Kind::Use => has(&example.words, &item.name),
     }
 }
 
-/// What rustdoc's test names hold for an example that starts on line `start`: the documented
-/// item's path, or for a module's `//!` docs its file within the crate.
-fn documented_label(repo: &Path, file: &File, start: u32, module_doc: bool) -> String {
-    if module_doc {
-        let crates = query::crates(repo);
-        let dir = query::owner_of(&crates, &file.path).map_or("", |krate| krate.dir.as_str());
-        return file
-            .path
-            .strip_prefix(dir)
-            .unwrap_or(&file.path)
-            .trim_start_matches('/')
-            .to_owned();
-    }
-    file.items
-        .iter()
-        .filter(|i| i.head <= start && start < i.start)
-        .min_by_key(|i| i.start.saturating_sub(i.head))
-        .map_or_else(|| file.path.clone(), Item::qualified)
-}
-
-/// The doc examples that name `item` (`.load(`, `Session::load`, `load(`, a type by its
-/// word), as `(file, the documented item's name, line)`: code blocks in `///` and `//!`
-/// comments of library sources that rustdoc runs (not `ignore`, `text` or another language).
+/// The doc examples that call `item`, from the index, as `(file, the name rustdoc gives the
+/// documented item or module, line)`.
 fn doc_tests(repo: &Path, index: &Index, item: &Item) -> Vec<(String, String, u32)> {
-    let mut found: Vec<(String, String, u32)> = Vec::new();
+    let crates = query::crates(repo);
+    let mut found = Vec::new();
     for file in &index.files {
-        let library = !file
-            .path
-            .split('/')
-            .any(|part| matches!(part, "tests" | "benches" | "examples" | "fuzz"));
-        if !library {
-            continue;
-        }
-        let Ok(source) = std::fs::read_to_string(repo.join(&file.path)) else {
-            continue;
-        };
-        if !source.contains("```") {
-            continue;
-        }
-        let mut in_block = false;
-        let mut runs = false;
-        let mut start = 0_u32;
-        let mut code = String::new();
-        for (at, line) in source.lines().enumerate() {
-            let number = u32::try_from(at).unwrap_or(u32::MAX).saturating_add(1);
-            let trimmed = line.trim_start();
-            let Some(doc) = trimmed
-                .strip_prefix("///")
-                .or_else(|| trimmed.strip_prefix("//!"))
-            else {
-                in_block = false;
-                continue;
+        for example in file.examples.iter().filter(|e| example_names(e, item)) {
+            // rustdoc names a module's examples by their file within the crate.
+            let documented = if example.module || example.documented.is_empty() {
+                let dir =
+                    query::owner_of(&crates, &file.path).map_or("", |krate| krate.dir.as_str());
+                file.path
+                    .strip_prefix(dir)
+                    .unwrap_or(&file.path)
+                    .trim_start_matches('/')
+                    .to_owned()
+            } else {
+                example.documented.clone()
             };
-            let doc = doc.trim_start();
-            if let Some(fence) = doc.strip_prefix("```") {
-                if in_block {
-                    in_block = false;
-                    if runs && example_names(&code, item) {
-                        let documented =
-                            documented_label(repo, file, start, trimmed.starts_with("//!"));
-                        found.push((file.path.clone(), documented, start));
-                    }
-                } else {
-                    in_block = true;
-                    start = number;
-                    code.clear();
-                    let lang = fence.trim();
-                    runs = !lang.split(',').any(|word| {
-                        matches!(
-                            word.trim(),
-                            "ignore"
-                                | "text"
-                                | "toml"
-                                | "sh"
-                                | "bash"
-                                | "json"
-                                | "console"
-                                | "yaml"
-                        )
-                    });
-                }
-                continue;
-            }
-            if in_block {
-                // `# use x;` lines are hidden in the docs but compiled.
-                code.push_str(doc.trim_start_matches("# "));
-                code.push('\n');
-            }
+            found.push((file.path.clone(), documented, example.line));
         }
     }
     found
@@ -724,7 +644,7 @@ fn describe(
     let written = format!("written by macro_rules! {}", item.written_by);
     let why = match view.exact {
         _ if in_a_macro(item) => written.as_str(),
-        None => "no exact index: hydra exact",
+        None => "no exact index yet: it is being built in the background, ask again in seconds",
         Some(exact) if !exact.fresh(view.repo, &file.path) => "file changed since hydra exact",
         Some(_) if !gate.is_empty() => {
             "rust-analyzer has no symbol for it: it indexes the default features, and this is built only with them off or others on"
@@ -887,11 +807,9 @@ impl<'a> Graph<'a> {
         let Some(seen) = self.exact.file(&file.path) else {
             return;
         };
-        // Where each symbol is defined, in a workspace file the code index knows, and how
-        // often: rust-analyzer gives every function-local `struct Foo` of a module one symbol.
+        // Where each symbol is defined, in a workspace file the code index knows (a shared
+        // local symbol was split per definition when the index was built).
         let mut defined: std::collections::HashMap<u32, (usize, u32)> =
-            std::collections::HashMap::new();
-        let mut definitions: std::collections::HashMap<u32, usize> =
             std::collections::HashMap::new();
         let mut own: BTreeSet<u32> = BTreeSet::new();
         for other in &self.exact.files {
@@ -902,8 +820,6 @@ impl<'a> Graph<'a> {
                 defined
                     .entry(occurrence.symbol)
                     .or_insert((file_at, occurrence.line));
-                let count = definitions.entry(occurrence.symbol).or_default();
-                *count = count.saturating_add(1);
                 if other.path == file.path
                     && item.start <= occurrence.line
                     && occurrence.line <= item.end
@@ -924,11 +840,8 @@ impl<'a> Graph<'a> {
             {
                 continue;
             }
-            // The item's own (a local struct it declares), or defined at several places that
-            // one symbol cannot tell apart: no use to name.
-            if own.contains(&occurrence.symbol)
-                || definitions.get(&occurrence.symbol).is_some_and(|n| *n > 1)
-            {
+            // The item's own (a local struct it declares): part of it, not a use.
+            if own.contains(&occurrence.symbol) {
                 continue;
             }
             let Some(&(def_file_at, def_line)) = defined.get(&occurrence.symbol) else {
@@ -1054,11 +967,16 @@ impl<'a> Graph<'a> {
         let mut stale = String::new();
         if !self.stale.is_empty() {
             write!(
-            stale,
-            ", {} files changed since hydra_exact answer by name (run hydra_exact again for exact)",
-            self.stale.len()
-        )
-        .ok();
+                stale,
+                ", {} files changed since the exact index answer by name ({})",
+                self.stale.len(),
+                if exact::rebuilding(self.view.repo) {
+                    "it is being rebuilt in the background: ask again in seconds"
+                } else {
+                    "it rebuilds itself on the next question"
+                }
+            )
+            .ok();
         }
         if !self.unseen.is_empty() {
             let named: Vec<&str> = self.unseen.iter().take(3).map(String::as_str).collect();
@@ -1079,55 +997,8 @@ impl<'a> Graph<'a> {
         stale
     }
 
-    /// For an item declared inside a function (a test's own `struct Foo`), that function:
-    /// nothing outside it can name the item, whatever symbol rust-analyzer shares among them.
-    fn local_scope(&self, item: &Item) -> Option<(usize, u32, u32)> {
-        let (file_at, file) = self
-            .view
-            .index
-            .files
-            .iter()
-            .enumerate()
-            .find(|(_, file)| file.items.iter().any(|i| std::ptr::eq(i, item)))?;
-        file.items
-            .iter()
-            .filter(|outer| {
-                matches!(outer.kind, Kind::Fn | Kind::Method)
-                    && outer.start < item.start
-                    && item.end <= outer.end
-            })
-            .min_by_key(|outer| outer.end.saturating_sub(outer.start))
-            .map(|outer| (file_at, outer.start, outer.end))
-    }
-
-    /// Keeps the holders inside `scope` (a function-local item's function), all when none.
-    fn within(&self, holders: &mut BTreeSet<(usize, usize)>, scope: Option<(usize, u32, u32)>) {
-        if let Some((file_at, start, end)) = scope {
-            holders.retain(|at| {
-                at.0 == file_at
-                    && self
-                        .item(*at)
-                        .is_some_and(|(_, holder)| start <= holder.start && holder.end <= end)
-            });
-        }
-    }
-
-    /// Keeps the holders a start item can be used from: its macro's scope, its function.
-    fn scoped(
-        &self,
-        holders: &mut BTreeSet<(usize, usize)>,
-        scope: Option<&query::MacroScope>,
-        local: Option<(usize, u32, u32)>,
-    ) {
-        if let Some(scope) = scope {
-            holders.retain(|at| self.in_scope(scope, *at));
-        }
-        self.within(holders, local);
-    }
-
     fn used_by(&self, out: &mut String, symbol: u32, item: &Item) {
         let (mut holders, imports) = self.holders_of_method(symbol);
-        self.within(&mut holders, self.local_scope(item));
         let through = self.through_trait(symbol);
         // rust-analyzer gives two functions' own `check!` macros one symbol: each is its own.
         let scope = query::MacroScope::of(self.view.index, item);
@@ -1289,13 +1160,14 @@ impl<'a> Graph<'a> {
         let scope = self
             .item(at)
             .map(|(_, item)| query::MacroScope::of(self.view.index, item));
-        let local = self.item(at).and_then(|(_, item)| self.local_scope(item));
         for _ in 0..TEST_DEPTH {
             let mut next = Vec::new();
             for current in &frontier {
                 let (mut holders, _) = self.holders(*current);
-                if *current == symbol {
-                    self.scoped(&mut holders, scope.as_ref(), local);
+                if *current == symbol
+                    && let Some(scope) = &scope
+                {
+                    holders.retain(|at| self.in_scope(scope, *at));
                 }
                 for at in holders {
                     let Some((_, holder)) = self.item(at) else {

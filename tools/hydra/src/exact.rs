@@ -10,6 +10,11 @@
 //! Exactness is per file. A file whose size or time changed since the run is *stale*: its
 //! occurrences are not trusted, and the queries fall back to name matching for that file and
 //! say so. Every answer therefore carries how it was resolved: `exact` or `by name`.
+//!
+//! The index keeps itself current: a query that finds it missing or stale starts a rebuild in
+//! the background (one at a time) and answers now with what there is, so nobody runs
+//! `hydra exact` and nobody waits. rust-analyzer resolves with every Cargo feature on, so code
+//! only a feature builds is exact too.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -25,6 +30,12 @@ use crate::state;
 
 const EXACT_FILE: &str = "exact.index";
 const SCIP_FILE: &str = "index.scip";
+/// Held by the process that is rebuilding the index: its pid.
+const BUILDING_FILE: &str = "exact.building";
+/// rust-analyzer's configuration for the run: every feature on.
+const CONFIG_FILE: &str = "rust-analyzer.json";
+/// A rebuild older than this has died without saying so; another may start.
+const BUILD_MINUTES: u64 = 15;
 const MAGIC: &[u8; 8] = b"HYDRAEX1";
 /// SCIP's role bit for a definition.
 const DEFINITION: i32 = 1;
@@ -55,6 +66,15 @@ pub(crate) struct Exact {
     by_path: HashMap<String, usize>,
     /// When rust-analyzer started: a file modified after it may not match what it saw.
     started_ns: u128,
+    /// Trait methods and their implementations, worked out once per loaded index.
+    relations: std::cell::OnceCell<Relations>,
+}
+
+/// Each impl method's trait method, and each trait method's implementations.
+#[derive(Default)]
+struct Relations {
+    trait_of: HashMap<u32, u32>,
+    impls_of: HashMap<u32, Vec<u32>>,
 }
 
 impl Exact {
@@ -79,8 +99,93 @@ impl Exact {
     }
 }
 
-/// The stored exact index of `repo`, if `hydra exact` has been run.
+/// The exact index of `repo` as stored now; a missing or stale one starts a rebuild in the
+/// background, which the next answers use.
 pub(crate) fn load(repo: &Path) -> Option<std::rc::Rc<Exact>> {
+    let found = load_stored(repo);
+    let stale = found.as_deref().is_none_or(|exact| {
+        exact
+            .files
+            .iter()
+            .any(|file| !exact.fresh(repo, &file.path))
+    });
+    if stale {
+        refresh(repo);
+    }
+    found
+}
+
+/// Whether a rebuild of the exact index is running now.
+pub(crate) fn rebuilding(repo: &Path) -> bool {
+    state::dir_for(repo).is_ok_and(|dir| alive(&dir.join(BUILDING_FILE)))
+}
+
+/// Whether the rebuild that holds `building` is still running: its pid answers, and it began
+/// less than [`BUILD_MINUTES`] ago.
+fn alive(building: &Path) -> bool {
+    let Ok(pid) = std::fs::read_to_string(building) else {
+        return false;
+    };
+    let recent = std::fs::metadata(building)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < BUILD_MINUTES.saturating_mul(60));
+    recent
+        && Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+}
+
+/// Starts `hydra exact` on `repo` in a process of its own, unless one is running, under
+/// `cargo test`, or with `HYDRA_NO_REFRESH` set. It outlives this process.
+fn refresh(repo: &Path) {
+    if cfg!(test) || std::env::var_os("HYDRA_NO_REFRESH").is_some() {
+        return;
+    }
+    let Ok(dir) = state::dir_for(repo) else {
+        return;
+    };
+    let building = dir.join(BUILDING_FILE);
+    if alive(&building) {
+        return;
+    }
+    let (Ok(exe), Ok(log)) = (
+        std::env::current_exe(),
+        std::fs::File::create(dir.join("exact.log")),
+    ) else {
+        return;
+    };
+    // Claimed before the child starts, so two queries at once start one rebuild.
+    if std::fs::write(&building, std::process::id().to_string()).is_err() {
+        return;
+    }
+    let mut command = Command::new(exe);
+    command
+        .arg("exact")
+        .arg(repo)
+        .env("HYDRA_NO_REFRESH", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    if let Ok(err) = log.try_clone() {
+        command.stderr(err);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    match command.spawn() {
+        // The child's pid, so the claim lives as long as the rebuild, not this query.
+        Ok(child) => drop(std::fs::write(&building, child.id().to_string())),
+        Err(_) => drop(std::fs::remove_file(&building)),
+    }
+}
+
+/// The stored exact index of `repo`, if one was built.
+fn load_stored(repo: &Path) -> Option<std::rc::Rc<Exact>> {
     let path = state::dir_for(repo).ok()?.join(EXACT_FILE);
     let stamp = crate::index::modified_ns(&path)?;
     // A resident process keeps the exact index until `hydra exact` writes a new one.
@@ -110,9 +215,29 @@ pub(crate) fn build(repo: &Path, started: Instant) -> Result<String> {
     let dir = state::dir_for(repo)?;
     let scip = dir.join(SCIP_FILE);
     let run_started = now_ns();
+    let config = dir.join(CONFIG_FILE);
+    std::fs::write(&config, r#"{"cargo":{"features":"all"}}"#)?;
+    // This process is the one rebuilding: a query meanwhile starts no second one.
+    let building = dir.join(BUILDING_FILE);
+    std::fs::write(&building, std::process::id().to_string())?;
+    let result = build_with(repo, &dir, &scip, &config, run_started, started);
+    drop(std::fs::remove_file(&building));
+    result
+}
+
+fn build_with(
+    repo: &Path,
+    dir: &Path,
+    scip: &Path,
+    config: &Path,
+    run_started: u128,
+    started: Instant,
+) -> Result<String> {
     let output = Command::new("rust-analyzer")
-        .args(["scip", ".", "--exclude-vendored-libraries", "--output"])
-        .arg(&scip)
+        .args(["scip", ".", "--exclude-vendored-libraries", "--config-path"])
+        .arg(config)
+        .arg("--output")
+        .arg(scip)
         .current_dir(repo)
         .stdin(Stdio::null())
         .output()
@@ -141,12 +266,12 @@ pub(crate) fn build(repo: &Path, started: Instant) -> Result<String> {
             "rust-analyzer could not index this workspace:\n  {shown}"
         )));
     }
-    let bytes = std::fs::read(&scip)?;
+    let bytes = std::fs::read(scip)?;
     let exact = ingest(&bytes, repo, run_started)?;
     let occurrences: usize = exact.files.iter().map(|file| file.occurrences.len()).sum();
     store(&dir.join(EXACT_FILE), &exact)?;
     // The raw SCIP is only an intermediate; what is kept is the compact form.
-    drop(std::fs::remove_file(&scip));
+    drop(std::fs::remove_file(scip));
     Ok(format!(
         "exact {} files, {} symbols, {occurrences} occurrences, resolved by rust-analyzer {}",
         exact.files.len(),
@@ -205,7 +330,106 @@ fn ingest(bytes: &[u8], repo: &Path, started_ns: u128) -> Result<Exact> {
             occurrences,
         });
     }
+    // The code index gives each definition its scope (the function around a local item).
+    let code = crate::query::open(repo).ok();
+    split_shared(&mut files, &mut symbols, code.as_deref());
     Ok(with_paths(files, symbols, started_ns))
+}
+
+/// rust-analyzer gives every function-local item of one name in a module one symbol (each
+/// test's own `struct Foo` is `…/Foo#`). Such a symbol, defined at several places, becomes one
+/// symbol per definition, and each use goes to the nearest definition in its own file; a use
+/// in a file with none of them keeps the first. Every answer then tells them apart.
+fn split_shared(
+    files: &mut [ExactFile],
+    symbols: &mut Vec<String>,
+    code: Option<&crate::index::Index>,
+) {
+    // The function a line sits in, by the code index: a local item's scope.
+    let scope_of = |path: &str, line: u32| -> Option<(u32, u32)> {
+        let file = code?.files.iter().find(|file| file.path == path)?;
+        file.items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.kind,
+                    crate::index::Kind::Fn | crate::index::Kind::Method
+                ) && item.head <= line
+                    && line <= item.end
+            })
+            .min_by_key(|item| item.end.saturating_sub(item.start))
+            .map(|item| (item.head, item.end))
+    };
+    let mut definitions: HashMap<u32, Vec<(usize, u32)>> = HashMap::new();
+    for (file_at, file) in files.iter().enumerate() {
+        for occurrence in file.occurrences.iter().filter(|o| o.definition) {
+            definitions
+                .entry(occurrence.symbol)
+                .or_default()
+                .push((file_at, occurrence.line));
+        }
+    }
+    // Each further definition of a shared symbol gets an id of its own.
+    let mut ids: HashMap<(u32, usize, u32), u32> = HashMap::new();
+    for (symbol, places) in definitions.iter().filter(|(_, places)| places.len() > 1) {
+        for (nth, place) in places.iter().enumerate() {
+            let id = if nth == 0 {
+                *symbol
+            } else {
+                let text = usize::try_from(*symbol)
+                    .ok()
+                    .and_then(|at| symbols.get(at))
+                    .cloned()
+                    .unwrap_or_default();
+                symbols.push(text);
+                u32::try_from(symbols.len().saturating_sub(1)).unwrap_or(u32::MAX)
+            };
+            ids.insert((*symbol, place.0, place.1), id);
+        }
+    }
+    if ids.is_empty() {
+        return;
+    }
+    // Each definition's scope: the function it is declared in, or none (the module).
+    let scopes: HashMap<(usize, u32), Option<(u32, u32)>> = definitions
+        .values()
+        .filter(|places| places.len() > 1)
+        .flatten()
+        .map(|(file_at, line)| {
+            let path = files.get(*file_at).map_or("", |file| file.path.as_str());
+            ((*file_at, *line), scope_of(path, *line))
+        })
+        .collect();
+    for (file_at, file) in files.iter_mut().enumerate() {
+        for occurrence in &mut file.occurrences {
+            let Some(places) = definitions.get(&occurrence.symbol).filter(|p| p.len() > 1) else {
+                continue;
+            };
+            // The definition whose function holds the use, the innermost one; else the one
+            // declared at module level in this file; else the first.
+            let line = occurrence.line;
+            let holding = places
+                .iter()
+                .filter(|(at, _)| *at == file_at)
+                .filter_map(|place| {
+                    let scope = scopes.get(place).copied().flatten();
+                    match scope {
+                        Some((start, end)) if start <= line && line <= end => {
+                            Some((end.saturating_sub(start), place))
+                        }
+                        Some(_) => None,
+                        None => Some((u32::MAX, place)),
+                    }
+                })
+                .min_by_key(|(width, _)| *width)
+                .map(|(_, place)| place);
+            if let Some((at, def_line)) = holding
+                && let Some(id) = ids.get(&(occurrence.symbol, *at, *def_line))
+            {
+                occurrence.symbol = *id;
+            }
+        }
+    }
 }
 
 /// The 1-based line and column an occurrence starts at, from either range encoding.
@@ -236,6 +460,7 @@ fn with_paths(files: Vec<ExactFile>, symbols: Vec<String>, started_ns: u128) -> 
         symbols,
         by_path,
         started_ns,
+        relations: std::cell::OnceCell::new(),
     }
 }
 
@@ -340,23 +565,78 @@ impl Exact {
     /// The implementations of a trait method (`impl#[T][Trait]m().` for `Trait#m().`), or
     /// for an impl's method the trait method it implements, by rust-analyzer's own names.
     pub(crate) fn related(&self, symbol: u32) -> Related {
-        let text = self.symbol(symbol);
-        if let Some((trait_name, method)) = trait_method(text) {
-            let impls = (0..self.symbols.len())
-                .filter_map(|at| u32::try_from(at).ok())
-                .filter(|other| impl_method(self.symbol(*other)) == Some((trait_name, method)))
-                .collect();
-            return Related::Trait(impls);
+        let relations = self.relations.get_or_init(|| self.relate());
+        if let Some(impls) = relations.impls_of.get(&symbol) {
+            return Related::Trait(impls.clone());
         }
-        if let Some(of) = impl_method(text) {
-            let found = (0..self.symbols.len())
-                .filter_map(|at| u32::try_from(at).ok())
-                .find(|other| trait_method(self.symbol(*other)) == Some(of));
-            if let Some(found) = found {
-                return Related::Impl(found);
+        match relations.trait_of.get(&symbol) {
+            Some(trait_method) => Related::Impl(*trait_method),
+            None if trait_method(self.symbol(symbol)).is_some() => Related::Trait(Vec::new()),
+            None => Related::None,
+        }
+    }
+
+    /// One pass over the symbols: an impl's method (`impl#[MemoryStore][SessionStore]load().`)
+    /// belongs to the trait method of that trait and name. Two traits of one name are told
+    /// apart by the trait's own occurrence on the impl's line (`impl SessionStore for …`),
+    /// the nearest one above the method's definition in its file.
+    fn relate(&self) -> Relations {
+        let mut candidates: HashMap<(&str, &str), Vec<u32>> = HashMap::new();
+        let mut implementing: Vec<(u32, (&str, &str))> = Vec::new();
+        for (at, text) in self.symbols.iter().enumerate() {
+            let Ok(id) = u32::try_from(at) else { continue };
+            if let Some(key) = trait_method(text) {
+                candidates.entry(key).or_default().push(id);
+            } else if let Some(key) = impl_method(text) {
+                implementing.push((id, key));
             }
         }
-        Related::None
+        let mut relations = Relations::default();
+        for (implementation, key) in implementing {
+            let found = match candidates.get(&key).map(Vec::as_slice) {
+                Some([only]) => Some(*only),
+                Some(several) => self.trait_on_impl_line(implementation, several),
+                None => None,
+            };
+            if let Some(trait_method) = found {
+                relations.trait_of.insert(implementation, trait_method);
+                relations
+                    .impls_of
+                    .entry(trait_method)
+                    .or_default()
+                    .push(implementation);
+            }
+        }
+        relations
+    }
+
+    /// Of several same-named traits' methods, the one whose trait occurs nearest above the
+    /// impl method's definition in its file: the `impl Trait for Type` line.
+    fn trait_on_impl_line(&self, implementation: u32, several: &[u32]) -> Option<u32> {
+        let (file, line) = self.files.iter().find_map(|file| {
+            file.occurrences
+                .iter()
+                .find(|o| o.symbol == implementation && o.definition)
+                .map(|o| (file, o.line))
+        })?;
+        // `…/session_store/SessionStore#load().` names its trait `…/session_store/SessionStore#`.
+        let trait_symbol = |method: u32| -> Option<&str> {
+            let text = self.symbol(method).strip_suffix("().")?;
+            text.rfind('#').and_then(|at| text.get(..=at))
+        };
+        several
+            .iter()
+            .filter_map(|method| {
+                let wanted = trait_symbol(*method)?;
+                file.occurrences
+                    .iter()
+                    .filter(|o| o.line <= line && self.symbol(o.symbol) == wanted)
+                    .map(|o| o.line)
+                    .max()
+                    .map(|at| (at, *method))
+            })
+            .max_by_key(|(at, _)| *at)
+            .map(|(_, method)| method)
     }
 }
 

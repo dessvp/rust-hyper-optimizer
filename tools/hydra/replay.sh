@@ -25,7 +25,7 @@ TB=$R5/r6-proc/rust-typed-builder
 
 # The lines of an answer that carry its counts: users, tests, places, the footer.
 summary() {
-    grep -E '^(used by|implemented by|tests that reach|plan:|depth|impact|[0-9]+ items match|def |path |hydra: |refs |count |check: )|^ctx |places in|lines in' |
+    grep -E '^(used by|implemented by|doc tests|tests that reach|plan:|depth|impact|[0-9]+ items match|def |path |hydra: |refs |count |check: )|^ctx |places in|lines in' |
         sed -E 's/^(def [^ ]+).*/\1/' | cut -c1-160
 }
 
@@ -64,3 +64,5 @@ ask "3 users through the trait, 19 tests" "$AVEC" ctx src/arrayvec.rs:790
 ask "49 compile errors (unsafe_code forbid)" "$AVEC" check
 ask "3750 lines in 14 files" "$AVEC" count .
 ask "8 uses of the field" "$TB" refs build_method
+ask "a test's own local Foo: 1 user, its test" "$TB" ctx tests/tests.rs:361
+ask "4 doc tests call it" "$SESS" ctx Session::load

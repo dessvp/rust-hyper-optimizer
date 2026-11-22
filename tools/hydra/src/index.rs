@@ -184,6 +184,22 @@ impl Ref {
     }
 }
 
+/// A doc example rustdoc runs (a code block in `///` or `//!` docs that is not `ignore`,
+/// `text` or another language): where it starts, what it documents, and the names in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Example {
+    pub(crate) line: u32,
+    /// In the module's own `//!` docs (rustdoc names it by the file), not an item's.
+    pub(crate) module: bool,
+    /// The documented item's qualified name (empty for a module's docs).
+    pub(crate) documented: String,
+    /// Names it calls: `name` for `name(…)`, `.name` for `x.name(…)` and `Path::name(…)`;
+    /// never a `fn name(` it defines.
+    pub(crate) called: Vec<String>,
+    /// Every identifier in it.
+    pub(crate) words: Vec<String>,
+}
+
 /// One file of the index.
 #[derive(Clone, Debug)]
 pub(crate) struct File {
@@ -194,6 +210,8 @@ pub(crate) struct File {
     pub(crate) lines: u32,
     pub(crate) items: Vec<Item>,
     pub(crate) refs: Refs,
+    /// The doc examples in this file's docs (none in tests, benches, examples, fuzz).
+    pub(crate) examples: Vec<Example>,
 }
 
 /// A file's references: owned when the file was just parsed, otherwise a view of their
@@ -909,6 +927,7 @@ fn parse_with_names(path: &str, source: &str, size: u64, modified_ns: u128) -> (
             lines: line_count,
             items: Vec::new(),
             refs: Refs::default(),
+            examples: Vec::new(),
         };
         return (file, Vec::new());
     };
@@ -922,6 +941,11 @@ fn parse_with_names(path: &str, source: &str, size: u64, modified_ns: u128) -> (
         locals: Vec::new(),
     };
     collector.visit_file(&syntax);
+    let examples = if in_test_tree {
+        Vec::new()
+    } else {
+        doc_examples(&lines, &collector.items)
+    };
     let file = File {
         path: path.to_owned(),
         size,
@@ -930,8 +954,102 @@ fn parse_with_names(path: &str, source: &str, size: u64, modified_ns: u128) -> (
         lines: line_count,
         items: collector.items,
         refs: Refs::Owned(collector.refs),
+        examples,
     };
     (file, collector.names.names)
+}
+
+/// The doc examples of a file, each with what it documents and the names in it.
+fn doc_examples(lines: &[&str], items: &[Item]) -> Vec<Example> {
+    let mut found = Vec::new();
+    let mut open: Option<(u32, bool, String)> = None;
+    let mut runs = false;
+    for (at, line) in lines.iter().enumerate() {
+        let number = u32::try_from(at).unwrap_or(u32::MAX).saturating_add(1);
+        let trimmed = line.trim_start();
+        let module = trimmed.starts_with("//!");
+        let Some(doc) = trimmed
+            .strip_prefix("///")
+            .or_else(|| trimmed.strip_prefix("//!"))
+        else {
+            open = None;
+            continue;
+        };
+        let doc = doc.trim_start();
+        if let Some(fence) = doc.strip_prefix("```") {
+            if let Some((start, in_module, code)) = open.take() {
+                if runs {
+                    let documented = if in_module {
+                        String::new()
+                    } else {
+                        items
+                            .iter()
+                            .filter(|item| item.head <= start && start < item.start)
+                            .min_by_key(|item| item.start.saturating_sub(item.head))
+                            .map_or_else(String::new, Item::qualified)
+                    };
+                    found.push(example_of(start, in_module, documented, &code));
+                }
+            } else {
+                open = Some((number, module, String::new()));
+                runs = !fence.split(',').any(|word| {
+                    matches!(
+                        word.trim(),
+                        "ignore" | "text" | "toml" | "sh" | "bash" | "json" | "console" | "yaml"
+                    )
+                });
+            }
+            continue;
+        }
+        if let Some((_, _, code)) = open.as_mut() {
+            // `# use x;` lines are hidden in the docs but compiled.
+            code.push_str(doc.trim_start_matches("# "));
+            code.push('\n');
+        }
+    }
+    found
+}
+
+/// The names an example's code calls and uses.
+fn example_of(line: u32, module: bool, documented: String, code: &str) -> Example {
+    let mut called: Vec<String> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let bytes = code.as_bytes();
+    let mut at = 0_usize;
+    while at < bytes.len() {
+        let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        if !bytes.get(at).copied().is_some_and(is_word) {
+            at = at.saturating_add(1);
+            continue;
+        }
+        let start = at;
+        while bytes.get(at).copied().is_some_and(is_word) {
+            at = at.saturating_add(1);
+        }
+        let Some(word) = code.get(start..at) else {
+            continue;
+        };
+        words.push(word.to_owned());
+        if bytes.get(at) == Some(&b'(') {
+            let before = code.get(..start).unwrap_or("");
+            if before.ends_with('.') || before.ends_with("::") {
+                called.push(format!(".{word}"));
+            } else if !before.trim_end().ends_with("fn") {
+                called.push(word.to_owned());
+            }
+        }
+    }
+    called.sort();
+    called.dedup();
+    words.sort();
+    words.dedup();
+    Example {
+        line,
+        module,
+        documented,
+        called,
+        words,
+    }
 }
 
 struct Collector<'s> {
@@ -1903,7 +2021,7 @@ impl MacroEnd for syn::Macro {
 //
 // A string is `len u32, bytes`; an item of `u32::MAX` means "outside every item".
 
-const MAGIC: &[u8; 8] = b"HYDRAIX5";
+const MAGIC: &[u8; 8] = b"HYDRAIX6";
 
 /// What the stored index was built by: a hash of this file's own source. Any change to what
 /// is parsed or how it is stored makes every stored index stale, without a version to bump.
@@ -2022,6 +2140,20 @@ fn store(
             out.text(&item.signature);
             out.text(&item.alias);
             out.text(&item.written_by);
+        }
+        out.count(file.examples.len());
+        for example in &file.examples {
+            out.u32(example.line);
+            out.u8(u8::from(example.module));
+            out.text(&example.documented);
+            out.count(example.called.len());
+            for name in &example.called {
+                out.text(name);
+            }
+            out.count(example.words.len());
+            for word in &example.words {
+                out.text(word);
+            }
         }
         out.count(file.refs.len());
         for reference in file.refs.iter() {
@@ -2150,6 +2282,30 @@ fn decode_file(
             written_by: input.text()?,
         });
     }
+    let example_count = input.count()?;
+    let mut examples = Vec::with_capacity(example_count);
+    for _ in 0..example_count {
+        let line = input.u32()?;
+        let module = input.u8()? == 1;
+        let documented = input.text()?;
+        let called_count = input.count()?;
+        let mut called = Vec::with_capacity(called_count);
+        for _ in 0..called_count {
+            called.push(input.text()?);
+        }
+        let word_count = input.count()?;
+        let mut words = Vec::with_capacity(word_count);
+        for _ in 0..word_count {
+            words.push(input.text()?);
+        }
+        examples.push(Example {
+            line,
+            module,
+            documented,
+            called,
+            words,
+        });
+    }
     let count = input.count()?;
     let at = input.at;
     // Fixed 16-byte records: one bounds check for the lot; they stay where they are.
@@ -2171,6 +2327,7 @@ fn decode_file(
         lines,
         items,
         refs,
+        examples,
     })
 }
 
