@@ -710,6 +710,33 @@ fn measured_tests(out: &mut String, repo: &Path, index: &Index, file: &File, ite
     if !matches!(item.kind, Kind::Fn | Kind::Method) || item.test_fn {
         return false;
     }
+    // A proc macro's code runs inside the compiler, wherever its macros are expanded: no run of
+    // a test binary measures it. Every build that expands them reaches it, so all of those
+    // run: the crate's own tests and doc tests, and the tests of each package that uses it.
+    if let Some(meta) = crate::meta::of(repo)
+        && let Some(package) = meta.owner_of(&file.path)
+        && package.kinds.contains("proc-macro")
+        && !item.test
+    {
+        writeln!(
+            out,
+            "tests that run it: not measurable (a proc-macro crate's code runs at compile time, wherever its macros expand); everything that expands them:"
+        )
+        .ok();
+        writeln!(out, "  run: cargo test -p {} --all-features", package.name).ok();
+        writeln!(
+            out,
+            "  run: cargo test -p {} --all-features --doc",
+            package.name
+        )
+        .ok();
+        for user in meta.packages.iter().filter(|other| {
+            other.name != package.name && other.dependencies.contains(&package.name)
+        }) {
+            writeln!(out, "  run: cargo test -p {} --all-features", user.name).ok();
+        }
+        return true;
+    }
     let Some((reach, fresh)) = crate::reach::load(repo) else {
         writeln!(
             out,

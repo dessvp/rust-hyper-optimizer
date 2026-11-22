@@ -25,6 +25,9 @@ use crate::index::{File, Index, Item, Kind};
 /// Functions checked when no `--sample` is given.
 pub(crate) const DEFAULT_SAMPLE: usize = 12;
 
+/// Among the caught tests: one of hydra's commands failed to build with the body broken.
+const BUILD_STOPPED: &str = "(build stopped by the break)";
+
 /// What one sampled function's check found.
 enum Verdict {
     /// hydra's commands catch every failing test and its answer names them all.
@@ -377,7 +380,7 @@ fn check(tree: &Path, file: &File, item: &Item, judged: &Judged<'_>) -> Result<V
         .collect();
     let missed: Vec<String> = failing
         .iter()
-        .filter(|name| !caught.contains(name.as_str()))
+        .filter(|name| !caught.contains(BUILD_STOPPED) && !caught.contains(name.as_str()))
         .map(|name| (*name).clone())
         .collect();
     if !missed.is_empty() {
@@ -424,9 +427,13 @@ fn run_broken(
     if failing_any {
         for args in commands {
             let output = crate::test::cargo_test(tree, args, limit)?;
-            caught.extend(crate::rewrite::failed_tests(&String::from_utf8_lossy(
-                &output.stdout,
-            )));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            // A command whose build the break stops (examples using a broken proc macro) runs
+            // no test, but fails in front of whoever runs it: the break is caught.
+            if !output.success && !stdout.contains("test result:") && !output.timed_out {
+                caught.insert(BUILD_STOPPED.to_owned());
+            }
+            caught.extend(crate::rewrite::failed_tests(&stdout));
         }
     }
     Ok((suite, caught))
