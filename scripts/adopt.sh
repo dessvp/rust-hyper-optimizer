@@ -115,6 +115,11 @@ if [ "$WORKSPACE" -eq 1 ] && command -v jq >/dev/null 2>&1; then
         if ! grep -q '^\[lints' "$manifest"; then
             printf '\n[lints]\nworkspace = true\n' >>"$manifest"
             echo "  lints inherited: ${manifest#"$REPO"/}"
+        elif ! awk '/^\[lints\]/ { on = 1; next } /^\[/ { on = 0 } on && /^workspace *= *true/ { found = 1 } END { exit !found }' "$manifest"; then
+            # Its own table wins over the workspace's: the kit's lints never reach this crate,
+            # and the gate's arch step fails until it inherits them.
+            echo "note: ${manifest#"$REPO"/} keeps its own [lints], so the kit's lints do not apply to it." >&2
+            echo "      Make it [lints] workspace = true (move what it sets into the root's [workspace.lints]); that is the owner's change." >&2
         fi
     done
 fi

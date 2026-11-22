@@ -76,8 +76,7 @@ fn a_test_itself(repo: &Path, target: &str) -> Option<Vec<String>> {
     let crates = crate::query::crates(repo);
     let mut args = Vec::new();
     if let Some(krate) = crate::query::owner_of(&crates, &file.path) {
-        args.push("-p".to_owned());
-        args.push(krate.name.clone());
+        args.extend(krate.cargo_selector().split_whitespace().map(str::to_owned));
     }
     args.push("--".to_owned());
     args.push(item.name.clone());

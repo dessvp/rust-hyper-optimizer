@@ -244,15 +244,16 @@ pub(crate) fn run(
     let scope = scope(repo, base, focus, index.as_deref())?;
     let mut parsed = Parsed::default();
     let mut stderr_tail = String::new();
+    // A clippy answer depends only on the tree and the arguments: while the fingerprint holds,
+    // the last answer is the answer (seconds on a large crate, milliseconds from here).
+    let state = crate::state::dir_for(repo)?;
+    let tree = crate::fingerprint::compute(repo, &state).digest;
     for tests in [false, true] {
-        let output = Command::new("cargo")
-            .current_dir(repo)
-            .args(clippy_args(tests))
-            .output()?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let args = clippy_args(tests);
+        let (stdout, stderr, success) = clippy_cached(repo, &state, &tree, &args)?;
         merge(&mut parsed, parse(&stdout, repo));
-        if !output.status.success() {
-            stderr_tail = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !success {
+            stderr_tail = stderr;
         }
     }
     if parsed.errors.is_empty() && parsed.problems.is_empty() && !stderr_tail.is_empty() {
@@ -354,6 +355,73 @@ fn keep_new(
     Ok(hidden)
 }
 
+/// A note when some crates keep their own `[lints]`: the kit's lints do not reach them, so an
+/// empty answer there may mean the lint is off, not that the code is clean.
+fn lints_not_inherited(repo: &Path) -> String {
+    // A single crate carries the kit's lints in its own table; only a workspace's can be missed.
+    let root = std::fs::read_to_string(repo.join("Cargo.toml")).unwrap_or_default();
+    if !root
+        .lines()
+        .any(|line| line.trim_start().starts_with("[workspace.lints"))
+    {
+        return String::new();
+    }
+    let crates = crate::query::crates(repo);
+    let own: Vec<&str> = crates
+        .iter()
+        .filter(|krate| {
+            let manifest = std::fs::read_to_string(repo.join(&krate.dir).join("Cargo.toml"))
+                .unwrap_or_default();
+            let mut in_lints = false;
+            let mut has_table = false;
+            let mut inherits = false;
+            for line in manifest.lines().map(str::trim) {
+                if line.starts_with('[') {
+                    in_lints = line.starts_with("[lints");
+                    has_table |= in_lints;
+                } else if in_lints && line.replace(' ', "") == "workspace=true" {
+                    inherits = true;
+                }
+            }
+            has_table && !inherits
+        })
+        .map(|krate| krate.name.as_str())
+        .collect();
+    if own.is_empty() {
+        return String::new();
+    }
+    format!(
+        " (but {} keep their own [lints], so the kit's lints, this one too, may not be on there)",
+        own.join(", ")
+    )
+}
+
+/// A shape's `at:` list: at most `AT_LINES` lines, so a thousand places are a count, not a list.
+fn at_lines(files: &PlacesByFile) -> Vec<String> {
+    let mut budget = AT_LINES;
+    let mut at: Vec<String> = Vec::new();
+    let mut left_out = 0_usize;
+    for (file, lines) in files {
+        let take = budget.min(lines.len());
+        budget = budget.saturating_sub(take);
+        left_out = left_out.saturating_add(lines.len().saturating_sub(take));
+        if take > 0 {
+            let shown: Vec<String> = lines.keys().take(take).map(ToString::to_string).collect();
+            at.push(format!("{file}:{}", shown.join(",")));
+        }
+    }
+    if left_out > 0 {
+        at.push(format!("… {left_out} more lines (narrow with path=)"));
+    }
+    at
+}
+
+/// A shape's places: per file, per line, how many.
+type PlacesByFile = BTreeMap<String, BTreeMap<u64, usize>>;
+
+/// Lines of `at:` per shape at most.
+const AT_LINES: usize = 40;
+
 /// Kinds of shape listed at most.
 const SHAPES: usize = 30;
 
@@ -374,7 +442,7 @@ fn shapes(
     };
     let mut sources: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
     // shape → (example, file → lines)
-    let mut found: BTreeMap<String, (String, BTreeMap<String, BTreeSet<u64>>)> = BTreeMap::new();
+    let mut found: BTreeMap<String, (String, PlacesByFile)> = BTreeMap::new();
     let mut places = 0_usize;
     for problem in parsed.problems.iter().filter(|problem| {
         // Shapes are for burning a lint down: with no path or item, the whole code.
@@ -392,34 +460,43 @@ fn shapes(
             continue;
         };
         places = places.saturating_add(1);
+        // A lint that marks one name (a catch-all arm's binding) says nothing by that name: the
+        // whole line is the example.
+        let example = if text.split_whitespace().count() <= 1 {
+            source
+                .lines()
+                .nth(usize::try_from(problem.line.saturating_sub(1)).unwrap_or(usize::MAX))
+                .unwrap_or(text)
+        } else {
+            text
+        };
         let entry = found.entry(shape).or_insert_with(|| {
             (
-                text.split_whitespace().collect::<Vec<_>>().join(" "),
+                example.split_whitespace().collect::<Vec<_>>().join(" "),
                 BTreeMap::new(),
             )
         });
-        entry
-            .1
-            .entry(problem.file.clone())
-            .or_default()
-            .insert(problem.line);
+        let lines = entry.1.entry(problem.file.clone()).or_default();
+        // Places, not lines: two on one line are two places, as the header counts them.
+        let count = lines.entry(problem.line).or_insert(0_usize);
+        *count = count.saturating_add(1);
     }
     if places == 0 {
         return Ok(Report {
             text: format!(
-                "no {lint} problem {} {}",
+                "no {lint} problem {}{} {}",
                 match scope {
                     Scope::Changed(_) => "anywhere in the code".to_owned(),
                     Scope::Path(prefix) => format!("under {prefix}"),
                     Scope::Item(span) => format!("in {}", span.path),
                 },
+                lints_not_inherited(repo),
                 elapsed(started)
             ),
             code: 0,
         });
     }
-    let count =
-        |files: &BTreeMap<String, BTreeSet<u64>>| files.values().map(BTreeSet::len).sum::<usize>();
+    let count = |files: &PlacesByFile| files.values().flat_map(BTreeMap::values).sum::<usize>();
     let mut ranked: Vec<_> = found.into_iter().collect();
     ranked.sort_by(|a, b| {
         count(&b.1.1)
@@ -431,13 +508,7 @@ fn shapes(
         ranked.len()
     );
     for (shape, (example, files)) in ranked.iter().take(SHAPES) {
-        let at: Vec<String> = files
-            .iter()
-            .map(|(file, lines)| {
-                let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
-                format!("{file}:{}", lines.join(","))
-            })
-            .collect();
+        let at = at_lines(files);
         let example: String = example.chars().take(90).collect();
         writeln!(
             out,
@@ -458,6 +529,55 @@ fn shapes(
     }
     out.push_str(&elapsed(started));
     Ok(Report { text: out, code: 1 })
+}
+
+/// One clippy pass, from the state directory when the same tree was checked with the same
+/// arguments: `(stdout, stderr, success)`.
+fn clippy_cached(
+    repo: &Path,
+    state: &Path,
+    tree: &str,
+    args: &[String],
+) -> Result<(String, String, bool)> {
+    // RUSTFLAGS changes what clippy sees without changing a file.
+    let flags = std::env::var("RUSTFLAGS").unwrap_or_default();
+    let key = format!("{tree} {} | {flags}", args.join(" "));
+    let name = format!(
+        "clippy-{}.cache",
+        blake3::hash(args.join(" ").as_bytes())
+            .to_hex()
+            .as_str()
+            .get(..12)
+            .unwrap_or("x")
+    );
+    let at = state.join(name);
+    if let Ok(text) = std::fs::read_to_string(&at)
+        && let Some((first, rest)) = text.split_once('\n')
+        && first == key
+        && let Some((success, rest)) = rest.split_once('\n')
+        && let Some((stderr_len, rest)) = rest.split_once('\n')
+        && let Ok(stderr_len) = stderr_len.parse::<usize>()
+        && let (Some(stderr), Some(stdout)) = (rest.get(..stderr_len), rest.get(stderr_len..))
+    {
+        return Ok((stdout.to_owned(), stderr.to_owned(), success == "ok"));
+    }
+    let output = Command::new("cargo")
+        .current_dir(repo)
+        .args(args)
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let success = output.status.success();
+    let record = format!(
+        "{key}\n{}\n{}\n{stderr}{stdout}",
+        if success { "ok" } else { "failed" },
+        stderr.len()
+    );
+    let partial = at.with_extension("partial");
+    if std::fs::write(&partial, record).is_ok() {
+        std::fs::rename(&partial, &at).ok();
+    }
+    Ok((stdout, stderr, success))
 }
 
 /// The arguments of one clippy pass, the gate's own.

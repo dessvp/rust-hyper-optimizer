@@ -652,10 +652,19 @@ pub(crate) fn owner_to_name(index: &Index, item: &Item) -> Option<u32> {
             .position(|other| std::ptr::eq(other, item))
             .map(|item_at| (file_at, item_at))
     });
-    if let Some(trait_name) = position
+    // The trait an impl method implements, or the trait a declared method belongs to.
+    let declared_in = |name: &str| {
+        index
+            .files
+            .iter()
+            .flat_map(|file| file.items.iter())
+            .any(|other| other.kind == Kind::Trait && other.name == name)
+    };
+    let trait_name = position
         .and_then(|at| trait_of(index, at))
         .filter(|name| !name.is_empty())
-    {
+        .or_else(|| declared_in(&item.owner).then_some(item.owner.as_str()));
+    if let Some(trait_name) = trait_name {
         let traits: HashSet<&str> = index
             .files
             .iter()
@@ -663,11 +672,13 @@ pub(crate) fn owner_to_name(index: &Index, item: &Item) -> Option<u32> {
             .filter(|item| item.kind == Kind::Trait)
             .map(|item| item.name.as_str())
             .collect();
+        // A free function of the same name is no method a `.name()` call could reach.
         let all_of_trait = index.definitions(id).all(|(file_at, item_at)| {
             item_at_of(index, file_at, item_at).is_some_and(|def| {
-                def.kind == Kind::Method
-                    && (traits.contains(def.owner.as_str())
-                        || trait_of(index, (file_at, item_at)).is_some_and(|t| !t.is_empty()))
+                def.kind == Kind::Fn
+                    || def.kind == Kind::Method
+                        && (traits.contains(def.owner.as_str())
+                            || trait_of(index, (file_at, item_at)).is_some_and(|t| !t.is_empty()))
             })
         }) && !trait_name.is_empty();
         if all_of_trait {
@@ -723,6 +734,20 @@ pub(crate) struct Crate {
     pub(crate) dir: String,
     pub(crate) role: roles::Role,
     deps: BTreeSet<String>,
+    /// A crate below the root that is a workspace of its own (`fuzz/`): cargo reaches it by
+    /// its manifest, not by `-p` from the root.
+    pub(crate) own_workspace: bool,
+}
+
+impl Crate {
+    /// How `cargo test` names this crate from the repository root.
+    pub(crate) fn cargo_selector(&self) -> String {
+        if self.own_workspace {
+            format!(" --manifest-path {}/Cargo.toml", self.dir)
+        } else {
+            format!(" -p {}", self.name)
+        }
+    }
 }
 
 /// The crates found last in this process, with the size and time of each manifest.
@@ -787,11 +812,14 @@ fn scan_crates(repo: &Path) -> Vec<Crate> {
             let dir = relative
                 .parent()
                 .map_or_else(String::new, |parent| parent.display().to_string());
+            let own_workspace =
+                !dir.is_empty() && text.lines().any(|line| line.trim() == "[workspace]");
             Some(Crate {
                 name,
                 dir,
                 role,
                 deps: dependency_names(&text),
+                own_workspace,
             })
         })
         .collect();

@@ -631,7 +631,8 @@ pub(crate) fn report_tests(
         std::collections::BTreeMap::new();
     for (file, item) in tests {
         let owner = query::owner_of(crates, &file.path);
-        let krate = owner.map_or_else(String::new, |c| c.name.clone());
+        // The key is how cargo names the crate from the root: `-p name`, or its manifest.
+        let krate = owner.map_or_else(String::new, query::Crate::cargo_selector);
         let dir = owner.map_or("", |c| c.dir.as_str());
         let entry = by_crate.entry(krate).or_default();
         entry.0.insert(item.name.clone());
@@ -648,11 +649,7 @@ pub(crate) fn report_tests(
     }
     writeln!(out, "tests that reach it ({how}, {count}):").ok();
     for (krate, (names, selectors)) in &by_crate {
-        let package = if krate.is_empty() {
-            String::new()
-        } else {
-            format!(" -p {krate}")
-        };
+        let package = krate.clone();
         if names.len() <= LIST {
             let filters: Vec<&str> = names.iter().map(String::as_str).collect();
             writeln!(out, "  run: cargo test{package} -- {}", filters.join(" ")).ok();

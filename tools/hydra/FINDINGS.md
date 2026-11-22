@@ -98,3 +98,13 @@ test ok(179)`), a large codebase and a tokio codebase (running).
 | 61 | xmlparser | `hydra_exact` on a broken manifest said only "Generating SCIP start..." | fixed: rust-analyzer's error lines |
 | 62 | xmlparser | `hydra_wish` refused `repo` | fixed |
 | 63 | xmlparser | `hydra_impact` was not served | fixed in #50 (the session's server predated it) |
+| 64 | sqlparser | Adoption left crates with their own `[lints]`: the kit's lints never applied (ratchet 11), arch failed | fixed in what can be: `adopt.sh` names each such crate and the owner's change; the change itself (it drops the project's own lints) stays the owner's. The trial's gate: `GATE FAIL · policy FAIL · arch ok · lint FAIL · test ok(1916)` |
+| 65 | sqlparser | `check --shapes` took 14 to 26 s per call on 78k lines | fixed: the clippy answer is kept per tree fingerprint and arguments: 49.75 s cold, 0.30 s again |
+| 66 | sqlparser | A 1,024-place shape printed ~1,000 `at:` lines (~10k tokens) | fixed: 40 lines per shape and a count; a one-word span shows its whole line |
+| 67 | sqlparser | `23 places in 1 shapes` then `×12`: places on one line counted once | fixed |
+| 68 | sqlparser | A trait method's users hidden by a free function of the same name in a test, and declared trait methods not followed | fixed: 1 user to 23, 7 tests to 1,623 |
+| 69 | sqlparser | `cargo test -p fuzz` for a nested crate that is its own workspace | fixed: `--manifest-path fuzz/Cargo.toml` |
+| 70 | sqlparser | "No indexing_slicing problem" for a lint that is off in those crates | fixed: the answer says which crates keep their own `[lints]` |
+| 71 | sqlparser | `Keyword`, an enum written by the `define_keywords!` macro, is not indexed; `ctx` resolves a variant of the same name | open |
+| 72 | sqlparser | `wildcard_enum_match_arm` (1,024 places) needs the variant list clippy itself suggests: no rule can express it | open: next, a tool that applies a lint's own suggestions, compile-checked like a rewrite |
+| 73 | sqlparser | By name, `ParserError::ParserError(…)` listed the variant as a use where the enum is meant | open |
