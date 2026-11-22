@@ -55,6 +55,68 @@ pub(crate) fn run_fixing(repo: &Path, mode: Mode, fix: bool, started: Instant) -
 
 thread_local! {
     static NO_FIX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The advisories' updates were taken in this run: never twice.
+    static UPDATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The crates cargo-deny says to update for its advisories (its "try cargo update -p url").
+fn advised_updates(stdout: &str) -> Vec<String> {
+    let mut crates: Vec<String> = stdout
+        .match_indices("cargo update -p ")
+        .filter_map(|(at, found)| {
+            let rest = stdout.get(at.saturating_add(found.len())..)?;
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '@' | '.'))
+                .collect();
+            (!name.is_empty()).then_some(name)
+        })
+        .collect();
+    crates.sort();
+    crates.dedup();
+    crates
+}
+
+/// cargo-deny's own advisory report, whole (the gate's shows the first lines of each), from
+/// the gate's tool directory.
+fn advisories(repo: &Path) -> String {
+    let tools = std::env::var_os("GATE_TOOLS").map_or_else(
+        || {
+            std::env::var_os("HOME").map_or_else(std::path::PathBuf::new, |home| {
+                Path::new(&home).join(".cargo/gate-tools")
+            })
+        },
+        std::path::PathBuf::from,
+    );
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![tools.join("bin")];
+    paths.extend(std::env::split_paths(&path));
+    let Ok(joined) = std::env::join_paths(paths) else {
+        return String::new();
+    };
+    Command::new("cargo")
+        .args(["deny", "--all-features", "check", "advisories"])
+        .current_dir(repo)
+        .env("PATH", joined)
+        .stdin(Stdio::null())
+        .output()
+        .map_or_else(
+            |_| String::new(),
+            |output| String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+}
+
+/// `cargo update -p …` for those crates (compatible versions only); whether the lock file moved.
+fn update_crates(repo: &Path, crates: &[String]) -> bool {
+    let lock = repo.join("Cargo.lock");
+    let before = std::fs::read(&lock).ok();
+    let mut command = Command::new("cargo");
+    command.arg("update").current_dir(repo).stdin(Stdio::null());
+    for name in crates {
+        command.args(["-p", name]);
+    }
+    let updated = command.output().is_ok_and(|output| output.status.success());
+    updated && std::fs::read(&lock).ok() != before
 }
 
 /// Minutes a gate run may take before it is stopped (`HYDRA_GATE_MINUTES`): a test that hangs
@@ -174,6 +236,28 @@ fn run_in(repo: &Path, dir: &Path, mode: Mode, started: Instant) -> Result<Repor
         .code()
         .and_then(|code| u8::try_from(code).ok())
         .unwrap_or(1);
+    // An advisory whose fix is a compatible update (`try \`cargo update -p url\``): the
+    // gate takes it and runs again, once. The lock file is the project's, not policy.
+    if code != 0 && !NO_FIX.get() && !UPDATED.get() {
+        let crates = if stdout.contains("deny FAIL") {
+            advised_updates(&format!("{stdout}\n{}", advisories(repo)))
+        } else {
+            Vec::new()
+        };
+        if !crates.is_empty() && update_crates(repo, &crates) {
+            UPDATED.set(true);
+            let again = run_in(repo, dir, mode, started);
+            UPDATED.set(false);
+            return again.map(|mut report| {
+                report.text = format!(
+                    "deny: cargo update -p {} took the fixes its advisories named\n{}",
+                    crates.join(" -p "),
+                    report.text
+                );
+                report
+            });
+        }
+    }
     let mut summary = summarise(&stdout);
     if code == 0 {
         // The gate formats code and may refresh query data on a pass: what passed is the tree
@@ -381,6 +465,15 @@ fn summarise(output: &str) -> Summary {
         summary.lines = first;
     }
     summary
+}
+
+#[cfg(test)]
+mod advisories {
+    #[test]
+    fn the_updates_an_advisory_names_are_read_once_each() {
+        let out = "error[vulnerability]: x\n    ├ Solution: Upgrade to >=2.5.8 (try `cargo update -p url`)\n    ├ Solution: Upgrade (try `cargo update -p rustls-webpki`)\n  (try `cargo update -p url`)";
+        assert_eq!(super::advised_updates(out), vec!["rustls-webpki", "url"]);
+    }
 }
 
 #[cfg(test)]

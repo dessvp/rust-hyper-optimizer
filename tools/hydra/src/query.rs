@@ -452,7 +452,9 @@ fn refs_exact(
         writeln!(out, "as rewrite places: --at '{}'", places.join(" ")).ok();
     }
     let stale_note = if stale > 0 {
-        format!(" · {stale} files changed since hydra_exact are not in it (run hydra_exact again)")
+        format!(
+            " · {stale} files changed since hydra_exact are not in it (it is rebuilding in the background: ask again in seconds)"
+        )
     } else {
         String::new()
     };
