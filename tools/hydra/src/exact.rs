@@ -123,11 +123,23 @@ pub(crate) fn build(repo: &Path, started: Instant) -> Result<String> {
         })?;
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr);
-        let first = why
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("failed");
-        return Err(Error::external(&format!("rust-analyzer scip: {first}")));
+        // Its progress lines come first ("Generating SCIP start..."): the cause is what says
+        // error, or else the last thing it printed.
+        let lines: Vec<&str> = why.lines().filter(|line| !line.trim().is_empty()).collect();
+        let errors: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| line.to_ascii_lowercase().contains("error"))
+            .take(4)
+            .collect();
+        let shown = if errors.is_empty() {
+            lines.last().copied().unwrap_or("failed").to_owned()
+        } else {
+            errors.join("\n  ")
+        };
+        return Err(Error::external(&format!(
+            "rust-analyzer could not index this workspace:\n  {shown}"
+        )));
     }
     let bytes = std::fs::read(&scip)?;
     let exact = ingest(&bytes, repo, run_started)?;

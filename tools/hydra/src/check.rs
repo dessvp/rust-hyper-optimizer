@@ -864,15 +864,28 @@ fn changed_items_first(spans: &[Span], mine: &mut Vec<&Problem>, errors: &[&Prob
         } else {
             ""
         };
+        let elsewhere = if errors.is_empty() {
+            String::new()
+        } else {
+            format!(", but {} compile errors outside them, below", errors.len())
+        };
         return format!(
-            "your changed items: 0 problems ({} items: {}{more})",
+            "your changed items: 0 problems ({} items: {}{more}){elsewhere}",
             spans.len(),
             names.join(", ")
         );
     }
     let names: Vec<&str> = dirty.iter().take(6).copied().collect();
+    // A compile error is the first thing to say: a headline of "0 lint problems" above one
+    // reads as clean.
+    let broken = errors.iter().filter(|problem| in_items(problem)).count();
+    let errors_part = if broken > 0 {
+        format!("{broken} compile errors and ")
+    } else {
+        String::new()
+    };
     format!(
-        "your changed items: {count} lint problems in {} of {} items ({})",
+        "your changed items: {errors_part}{count} lint problems in {} of {} items ({})",
         dirty.len(),
         spans.len(),
         names.join(", ")

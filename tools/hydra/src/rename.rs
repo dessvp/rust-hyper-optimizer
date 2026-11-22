@@ -78,6 +78,9 @@ pub(crate) fn run(
     // too, and counted apart, because they are matched by name.
     let mut plan = plan;
     let in_docs = add_doc_places(&index, repo, &item.name, &mut plan);
+    // A `macro_rules!` body is a template rust-analyzer resolves nothing in: a call there keeps
+    // the old name and stops compiling. Whole-word mentions are renamed, counted apart.
+    let in_macros = add_macro_places(&index, repo, &item.name, &mut plan);
     let total: usize = plan.values().map(Vec::len).sum();
     let mut out = String::new();
     let mut edited: Vec<(String, String)> = Vec::new();
@@ -111,7 +114,7 @@ pub(crate) fn run(
         }
         write!(
             out,
-            "renamed {} to {new}: {total} places in {} files (type-exact; {in_docs} of them in doc comments, by name) {} · next: hydra check, then hydra exact to refresh",
+            "renamed {} to {new}: {total} places in {} files (type-exact; by name: {in_docs} in doc comments, {in_macros} in macro_rules bodies) {} · next: hydra check, then hydra exact to refresh",
             item.qualified(),
             edited.len(),
             elapsed(started)
@@ -120,7 +123,7 @@ pub(crate) fn run(
     } else {
         write!(
             out,
-            "plan: {} to {new}: {total} places in {} files (type-exact; {in_docs} of them in doc comments, by name), nothing written · --apply to do it {}",
+            "plan: {} to {new}: {total} places in {} files (type-exact; by name: {in_docs} in doc comments, {in_macros} in macro_rules bodies), nothing written · --apply to do it {}",
             item.qualified(),
             edited.len(),
             elapsed(started)
@@ -235,6 +238,61 @@ fn add_doc_places(
         entry.dedup();
     }
     in_docs
+}
+
+/// Adds the whole-word mentions of `name` inside every `macro_rules!` body the index knows,
+/// leaving out comment lines; returns how many were not in the plan already.
+fn add_macro_places(
+    index: &crate::index::Index,
+    repo: &Path,
+    name: &str,
+    plan: &mut BTreeMap<String, Vec<(u32, u32)>>,
+) -> usize {
+    let mut added = 0_usize;
+    for file in &index.files {
+        let bodies: Vec<(u32, u32)> = file
+            .items
+            .iter()
+            .filter(|item| item.kind == crate::index::Kind::Macro)
+            .map(|item| (item.start, item.end))
+            .collect();
+        if bodies.is_empty() {
+            continue;
+        }
+        let Ok(source) = std::fs::read_to_string(repo.join(&file.path)) else {
+            continue;
+        };
+        let entry = plan.entry(file.path.clone()).or_default();
+        for (at, line) in source.lines().enumerate() {
+            let number = u32::try_from(at).unwrap_or(u32::MAX).saturating_add(1);
+            if !bodies
+                .iter()
+                .any(|(from, to)| *from <= number && number <= *to)
+                || line.trim_start().starts_with("//")
+            {
+                continue;
+            }
+            for (byte, _) in line.match_indices(name) {
+                let before = line.get(..byte).and_then(|head| head.chars().next_back());
+                let boundary = before.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                if boundary && line.get(byte..).is_some_and(|rest| reads(rest, name)) {
+                    let column = line.get(..byte).map_or(0, |head| head.chars().count());
+                    let place = (
+                        number,
+                        u32::try_from(column).unwrap_or(u32::MAX).saturating_add(1),
+                    );
+                    if !entry.contains(&place) {
+                        entry.push(place);
+                        added = added.saturating_add(1);
+                    }
+                }
+            }
+        }
+        entry.sort_unstable();
+        entry.dedup();
+    }
+    plan.retain(|_, places| !places.is_empty());
+    added
 }
 
 /// Whole-word mentions of `name` on `///` and `//!` lines, as 1-based `(line, character)`.

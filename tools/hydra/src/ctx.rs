@@ -29,7 +29,7 @@ use crate::query::{self, Options};
 /// Lines in each list at most: enough to act on, never a dump.
 const LIST: usize = 12;
 /// How far the search for tests goes.
-const TEST_DEPTH: usize = 4;
+const TEST_DEPTH: usize = 10;
 
 pub(crate) fn run(
     repo: &Path,
@@ -255,7 +255,8 @@ struct Graph<'a> {
     /// Paths whose exact occurrences no longer match the file.
     stale: BTreeSet<&'a str>,
     /// Paths rust-analyzer did not see (outside its workspace, such as a separate fuzz crate).
-    unseen: usize,
+    /// The indexed files rust-analyzer did not load.
+    unseen: Vec<String>,
 }
 
 impl<'a> Graph<'a> {
@@ -274,12 +275,13 @@ impl<'a> Graph<'a> {
             .map(|file| file.path.as_str())
             .filter(|path| exact.file(path).is_some() && !exact.fresh(view.repo, path))
             .collect();
-        let unseen = view
+        let unseen: Vec<String> = view
             .index
             .files
             .iter()
             .filter(|file| exact.file(&file.path).is_none())
-            .count();
+            .map(|file| file.path.clone())
+            .collect();
         Self {
             view,
             exact,
@@ -434,11 +436,19 @@ impl<'a> Graph<'a> {
             )
             .ok();
         }
-        if self.unseen > 0 {
+        if !self.unseen.is_empty() {
+            let named: Vec<&str> = self.unseen.iter().take(3).map(String::as_str).collect();
+            let more = self.unseen.len().saturating_sub(named.len());
             write!(
                 stale,
-                ", {} files rust-analyzer did not load (examples, benches or unlisted targets): uses there are not in this answer",
-                self.unseen
+                ", uses in {} files rust-analyzer did not load are not in this answer ({}{})",
+                self.unseen.len(),
+                named.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
             )
             .ok();
         }
@@ -666,7 +676,18 @@ pub(crate) fn report_tests(
             )
             .ok();
         } else {
-            writeln!(out, "  run: cargo test{package} -- {}", filters.join(" ")).ok();
+            // `--test <target>` is cargo's, before `--`; module paths are libtest's, after it.
+            let (targets, modules): (Vec<&str>, Vec<&str>) = filters
+                .iter()
+                .partition(|filter| filter.starts_with("--test "));
+            let mut line = format!("  run: cargo test{package}");
+            for target in &targets {
+                write!(line, " {target}").ok();
+            }
+            if !modules.is_empty() {
+                write!(line, " -- {}", modules.join(" ")).ok();
+            }
+            writeln!(out, "{line}").ok();
         }
     }
 }

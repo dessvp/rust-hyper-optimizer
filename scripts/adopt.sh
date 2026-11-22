@@ -88,7 +88,7 @@ profile_block() { awk '/^# ── Profiles/ { on = 1 } on' "$T/Cargo.toml"; }
 WORKSPACE=0
 grep -q '^\[workspace\]' "$ROOT" && WORKSPACE=1
 
-if grep -qE '^\[(workspace\.)?lints[.\]]' "$ROOT"; then
+if grep -qE '^\[(workspace\.)?lints(\.|\])' "$ROOT"; then
     lint_block >"$REPO/Cargo.lints.kit.toml"
     MERGE="$MERGE Cargo.toml[lints→Cargo.lints.kit.toml]"
 elif [ "$WORKSPACE" -eq 1 ]; then

@@ -471,7 +471,9 @@ pub(crate) fn reach(
             let Some(item) = item_at_of(index, *file_at, *item_at) else {
                 continue;
             };
-            if !item.kind.is_callable() || item.test {
+            // A test entry point is where reach ends; a helper in test code (a `fn`, a
+            // `macro_rules!` that writes tests) is walked through to the tests that use it.
+            if !item.kind.is_callable() || item.test_fn {
                 continue;
             }
             // A trait method the standard library calls by another name (`parse` for

@@ -1081,6 +1081,27 @@ impl Collector<'_> {
         }
     }
 
+    /// The test a macro call writes, when it is one: in test code, a macro whose name says
+    /// test (`test!`, `test_err!`, `parse_test!`) called with a name first.
+    fn generated_test(&self, node: &syn::ItemMacro) -> Option<String> {
+        let macro_name = node.mac.path.segments.last()?.ident.to_string();
+        if !self.test || !macro_name.contains("test") || macro_name == "proptest" {
+            return None;
+        }
+        let tokens: Vec<TokenTree> = node.mac.tokens.clone().into_iter().collect();
+        // A body with `fn`s of its own is a test module in a macro, handled as such.
+        if tokens
+            .iter()
+            .any(|tree| matches!(tree, TokenTree::Ident(ident) if ident == "fn"))
+        {
+            return None;
+        }
+        match tokens.first() {
+            Some(TokenTree::Ident(ident)) => Some(ident.to_string()),
+            _ => None,
+        }
+    }
+
     /// `fn name … { … }` inside a macro body, each recorded as an item (a test entry point
     /// when `#[test]` comes before it); every other token is a use.
     fn macro_items(&mut self, stream: &TokenStream) {
@@ -1429,8 +1450,38 @@ impl<'ast> Visit<'ast> for Collector<'_> {
         } else {
             // A macro whose body is item-shaped but not Rust (`proptest!` cases take `x in
             // 0..9` arguments): its `fn`s are still found, with their bodies.
-            self.visit_path(&node.mac.path);
-            self.macro_items(&node.mac.tokens);
+            let generated = self.generated_test(node);
+            if generated.is_none() {
+                self.visit_path(&node.mac.path);
+            }
+            if let Some(name) = generated {
+                // `test!(parses_cdata, "<![CDATA[x]]>", …)` in test code: a macro that writes a
+                // `#[test] fn parses_cdata`. The call is that test, and what it names it uses.
+                let end = node
+                    .semi_token
+                    .as_ref()
+                    .map_or_else(|| node.mac.delimiter_span_close(), |semi| semi.span);
+                let start = node
+                    .mac
+                    .path
+                    .segments
+                    .first()
+                    .map_or_else(proc_macro2::Span::call_site, |segment| segment.ident.span());
+                let at = self.record(Kind::Fn, name, String::new(), false, true, start, end);
+                if let Some(item) = self
+                    .items
+                    .get_mut(usize::try_from(at).unwrap_or(usize::MAX))
+                {
+                    item.test_fn = true;
+                }
+                // The macro's own name too: the test reaches what the macro's body calls.
+                self.within(at, true, |this| {
+                    this.visit_path(&node.mac.path);
+                    this.tokens(&node.mac.tokens);
+                });
+            } else {
+                self.macro_items(&node.mac.tokens);
+            }
         }
     }
 

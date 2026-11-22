@@ -161,6 +161,17 @@ is "adoption keeps the repository's own AGENTS.md and puts the kit's alongside" 
 is "adoption says a crate without a license will fail cargo deny, and how to fix it" sh -c 'printf "%s" "$1" | grep -q "no license" && printf "%s" "$1" | grep -q "publish = false"' _ "$adopt_out"
 is "adoption makes sure build output is ignored" grep -qx '/target' "$R/.gitignore"
 is "and notes that the kit's rules were offered" grep -q '^offered ' "$R/docs/rust-kit/VERSION"
+
+# A manifest with its own [lints.rust] keeps it alone: the kit's goes alongside, never a second
+# table with the same name (textwrap, in a trial: `duplicate key`).
+L="$W/own-lints"
+mkdir -p "$L/src"
+printf '[package]\nname = "own_lints"\nversion = "0.1.0"\nedition = "2021"\npublish = false\n\n[lints.rust]\nunexpected_cfgs = "warn"\n' >"$L/Cargo.toml"
+echo 'pub fn f() {}' >"$L/src/lib.rs"
+"$K/scripts/adopt.sh" "$L" >/dev/null 2>&1
+is "adoption leaves a manifest's own [lints.rust] as the only one" sh -c "[ \"\$(grep -c '^\[lints.rust\]' '$L/Cargo.toml')\" = 1 ] && [ -f '$L/Cargo.lints.kit.toml' ]"
+is "and the manifest still parses" sh -c "cd '$L' && cargo metadata --format-version 1 --no-deps --offline >/dev/null 2>&1"
+
 before="$(tree "$R")"
 out="$("$UPDATE" "$R" 2>&1)"
 same "an update right after adoption changes nothing" "$before" "$(tree "$R")"

@@ -584,10 +584,7 @@ fn known_arguments(name: &str, args: &Value) -> Result<()> {
     let Some(given) = args.as_object() else {
         return Ok(());
     };
-    let takes = |key: &str| {
-        (key == "repo" && tool.name != "hydra_wish")
-            || tool.args.iter().any(|(arg, ..)| *arg == key)
-    };
+    let takes = |key: &str| key == "repo" || tool.args.iter().any(|(arg, ..)| *arg == key);
     let unknown: Vec<&str> = given
         .keys()
         .map(String::as_str)
@@ -597,9 +594,7 @@ fn known_arguments(name: &str, args: &Value) -> Result<()> {
         return Ok(());
     }
     let mut known: Vec<&str> = tool.args.iter().map(|(arg, ..)| *arg).collect();
-    if tool.name != "hydra_wish" {
-        known.push("repo");
-    }
+    known.push("repo");
     Err(Error::usage(&format!(
         "nothing done: {name} takes no {} (it takes {}){}",
         unknown.join(", "),

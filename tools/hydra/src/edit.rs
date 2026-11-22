@@ -55,6 +55,7 @@ pub(crate) fn run(repo: &Path, target: &str, source: &str, started: Instant) -> 
     let path = repo.join(&file.path);
     let original = std::fs::read_to_string(&path)?;
     let (head, tail) = span(&original, item);
+    let head = restated_above(&original, head, source);
     let rewritten = splice(&original, head, tail, source);
     if let Err(error) = syn::parse_file(&rewritten) {
         let at = error.span().start();
@@ -98,6 +99,39 @@ fn span(source: &str, item: &Item) -> (u32, u32) {
         head = head.saturating_sub(1);
     }
     (head, item.end)
+}
+
+/// The first line to replace when the new text starts by restating the `//` comment lines just
+/// above the item: those lines are taken in, so they are not left twice.
+fn restated_above(source: &str, head: u32, with: &str) -> u32 {
+    let lines: Vec<&str> = source.lines().collect();
+    let leading: Vec<&str> = with
+        .lines()
+        .take_while(|line| {
+            line.trim_start().starts_with("//") && !line.trim_start().starts_with("///")
+        })
+        .map(str::trim)
+        .collect();
+    if leading.is_empty() {
+        return head;
+    }
+    let count = u32::try_from(leading.len()).unwrap_or(u32::MAX);
+    let Some(first) = head.checked_sub(count) else {
+        return head;
+    };
+    let above: Vec<&str> = (first..head)
+        .filter_map(|line| {
+            lines
+                .get(usize::try_from(line.saturating_sub(1)).ok()?)
+                .copied()
+        })
+        .map(str::trim)
+        .collect();
+    if first >= 1 && above == leading {
+        first
+    } else {
+        head
+    }
 }
 
 /// `source` with lines `head..=tail` (1-based) replaced by `with`, line endings kept.
@@ -390,6 +424,41 @@ mod tests {
         std::fs::write(dir.join("src/lib.rs"), SOURCE).unwrap();
         std::fs::write(dir.join("gate.sh"), "#!/bin/sh\n").unwrap();
         dir
+    }
+
+    #[test]
+    fn comment_lines_the_new_text_restates_are_not_left_twice() {
+        let dir = repo("edit-comments");
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "// The price, in cents.\n// Never negative.\npub fn price() -> u8 {\n    1\n}\n",
+        )
+        .unwrap();
+        run(
+            &dir,
+            "price",
+            "// The price, in cents.\n// Never negative.\npub fn price() -> u8 {\n    2\n}\n",
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+            "// The price, in cents.\n// Never negative.\npub fn price() -> u8 {\n    2\n}\n"
+        );
+        // A comment the new text does not restate stays where it is.
+        run(
+            &dir,
+            "price",
+            "pub fn price() -> u8 {\n    3\n}\n",
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(dir.join("src/lib.rs"))
+                .unwrap()
+                .starts_with("// The price, in cents.\n// Never negative.\npub fn price")
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -78,7 +78,23 @@ Projects: `Peternator7/strum` (4-crate workspace), `chyh1990/yaml-rust` (unwraps
 | 49 | yaml-rust | Gate `test ok(162)` against `hydra_test` 165 | fixed: `hydra_test` runs the gate's targets (no doc tests) and says so |
 | 50 | *self* | `impact`, `graph`, `map`, `audit`, `mutants`, `count`, `split`, `wishes` were command-line only: a session on MCP could not reach them | fixed: 22 MCP tools, every one also on the command line |
 
-## Round three: scale, async, structure (running)
+## Round three: scale, async, structure (2026-11-22)
 
-Projects chosen by the sessions: a large codebase (20k+ lines), a tokio codebase, and a
-structural refactor (rename, signature change, split).
+Projects chosen by the sessions: `RazrFalcon/xmlparser` (a rename, a signature change and a
+193-line function split into nine, ending in `GATE PASS (ratchet: 102 lint problems left) · … ·
+test ok(179)`), a large codebase and a tokio codebase (running).
+
+| # | Project | Finding | Status |
+|---|---|---|---|
+| 52 | textwrap | `adopt.sh` added a second `[lints.rust]` to a manifest that had one: `duplicate key` | fixed: the check's bracket expression could never match under POSIX grep; test added |
+| 53 | xmlparser | ~170 tests written by `test!(name, …)` macros were invisible: `ctx` saw 2 of 179 | fixed: a test-writing macro call is the test it generates |
+| 54 | xmlparser | The reach walk stopped at any item in test code, so a test helper (fn or macro) ended it | fixed: it stops at test entry points only |
+| 55 | xmlparser | `skip_string` is seven calls from its tests; the walk went four | fixed: ten, the walk ending at entry points anyway (179 tests in 22 ms) |
+| 56 | xmlparser | The test run line put `--test integration` after `--`, where cargo does not read it | fixed: test targets before `--`, module filters after |
+| 57 | xmlparser | A type-exact rename missed a call inside a `macro_rules!` body (E0599) | fixed: whole-word mentions in macro bodies are renamed, counted apart |
+| 58 | xmlparser | `hydra_edit` left `//` comment lines above an item twice when the new text restated them | fixed |
+| 59 | xmlparser | "your changed items: 0 problems" above a compile error | fixed: the headline counts compile errors, and points at those outside the items |
+| 60 | xmlparser | Files rust-analyzer did not load were counted, never named | fixed: the first three named |
+| 61 | xmlparser | `hydra_exact` on a broken manifest said only "Generating SCIP start..." | fixed: rust-analyzer's error lines |
+| 62 | xmlparser | `hydra_wish` refused `repo` | fixed |
+| 63 | xmlparser | `hydra_impact` was not served | fixed in #50 (the session's server predated it) |
