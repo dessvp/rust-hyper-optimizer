@@ -177,6 +177,34 @@ regressions the unit tests did not.
 | 120 | *self* | Tests reached partly by name were labelled exact; `impact` listed fixtures and bench groups as tests | fixed: `exact + by name`; benches and fuzz targets listed apart |
 | 121 | *self* (num-integer) | Replay of 113: the E0554 lines were shown, the headline still "lint: 463 problem(s)" | fixed: the headline says the code does not compile and the counts are partial |
 
+## Round seven: a CLI feature, performance hardening, an engine written from nothing (2026-11-22)
+
+tealdeer (`--original`, issue #367; tests pass, the gate's doc-test step failed on a binary-only
+crate before any change), an order-book matching engine scaffolded with `--kind engine`
+(GATE PASS with kani, fuzz and 56/56 mutants caught; about 39 of 45 items passed check first
+time), unicode-segmentation (performance, still running when this was written).
+
+| # | Project | Finding | Status |
+|---|---|---|---|
+| 193 | orderbook | `edit` replacing a struct with a multi-line attribute (`#[nutype(…)]`, `#[command(\n…\n)]`) left the old attribute above the new text and said "replaced": E0255, E0119 | fixed: an item's head takes in a multi-line attribute whole (the nearest `#[` whose brackets close on that line); index format 7; tested |
+| 194 | tealdeer, orderbook | `ctx` gives a read window but no source, so every item was read again by hand | fixed: `body=true` (`--body`) adds the item's numbered source, docs and attributes included, up to 150 lines; a larger item keeps its window |
+| 195 | tealdeer | The gate's doc-test step fails on a binary-only crate (`cargo test --doc`: no library) | fixed in the kit: doc tests run only when a library, rlib or proc-macro target exists; reaches projects by the updater |
+| 196 | tealdeer | A test build stopped by 56 deny-level `unreachable_pub` errors said only "test FAIL" | fixed: the gate's summary names the lints the manifest denies that stopped the build and the call that fixes them (`hydra_rewrite suggested=unreachable_pub`) |
+| 197 | tealdeer | Bare `test` ran 4 tests picked from the diff and said "4 passed" while the suite did not build | fixed: it says it ran the tests the change reaches; `target=all` runs the whole suite and the doc tests where there is a library; `target=a,b` takes several |
+| 198 | tealdeer | `features` called a crate's deliberate refusal (`compile_error!` without a TLS backend) four failures | fixed: a `compile_error!` under `cfg(not(any(feature = …)))` is read, features are expanded through what they enable, and such a combination is "refused by design … (compile_error! at src/main.rs:26)", not built: 0 fail, 4 refused |
+| 199 | tealdeer | `rewrite` left a 130-column line to reflow by hand | fixed: an applied rewrite formats the files it wrote (rustfmt, the crate's edition, the project's rustfmt.toml) and says the printed lines are numbered as before |
+| 200 | tealdeer, orderbook | `map`, `count`, `edit`, `test`, `gate` answers carried no `~tokens` | fixed: every answer, command line and MCP, ends with its token cost |
+| 201 | orderbook | `edit` would not take `impl OrderId` as a name | fixed: `impl Type` and `impl Trait for Type` name an impl block, in ctx, edit and everything that resolves |
+| 202 | orderbook | An empty `--insert` was accepted ("inserted 0 lines … now lines 22-21") | fixed: refused, with what to pass |
+| 203 | orderbook | `bench --save` failed: `Unrecognized option: 'save-baseline'` (the app binary's libtest harness) | fixed: bench builds bench targets only |
+| 204 | orderbook | `count` failed in a repository with no commit | fixed: "no commit yet, so all of it is new: 2422 lines of Rust in 8 files" |
+| 205 | orderbook | `new-project.sh --help` did not list `worker` or `engine` | fixed in the kit: the help prints every kind |
+| 206 | tealdeer | `check` listed an untouched item under "your changed items" (the change is counted against the branch's base, commits included) | open: say the base in the label |
+| 207 | orderbook | A stale `path:line` (after an edit moved the item) silently resolves to whatever is there now | open |
+| 208 | orderbook | `ctx run` listed `transition` among its uses (by name) | open |
+| 209 | orderbook | Mutants says every survivor is a missing test, also for an equivalent mutant (`|` for `^` on disjoint bits) | open |
+| 210 | tealdeer | No field- or line-range edit: one struct field meant replacing the whole item | open |
+
 ## Round six: unsafe code and features, a proc-macro feature, an async trait change (2026-11-22)
 
 Three trials as background agents over the command line, plus this session's own lint burn-down
