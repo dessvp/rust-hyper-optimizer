@@ -35,6 +35,19 @@ pass on the first run.
    file before editing it again.
 4. Fix, rerun, repeat until it prints **`GATE PASS`**. Only then is the work done.
 
+**The gRPC brick needs the owner once.** The crate `crates/proto` holds generated tonic code,
+which cannot meet the workspace lints. It therefore has an empty `[lints]` table, and until
+the owner exempts it the gate fails its arch step with `proto must inherit the workspace
+lints`. That failure is expected; do not try to fix the code. Stop and ask the user to do
+two things:
+
+1. In `gate.sh`, set `LINT_EXEMPT="proto"`, keeping any names already listed, separated
+   by spaces.
+2. Run `./gate.sh relock`.
+
+Never edit `gate.sh` or relock it yourself, and never give `proto` the workspace lints back
+by hand. Once the owner has done this, run the gate again and continue.
+
 `GATE BLOCKED` means a tool is missing and no edit can help (a changed query with no
 database to check it against). Report its last lines to the user and stop. Installing
 tools (`./gate.sh setup`: minutes of downloading and compiling) is the owner's decision:

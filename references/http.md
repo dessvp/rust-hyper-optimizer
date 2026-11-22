@@ -89,7 +89,9 @@ fires an event in one transaction, re-reading the state under the lock or with a
     timeout, a per-connection concurrency limit, a message-size cap and keepalive.
 
   The generated code is committed to its own crate, `crates/proto`, so the build needs no
-  `protoc`. Its empty `[lints]` table is admitted by the owner through `LINT_EXEMPT`.
+  `protoc`. Its empty `[lints]` table is admitted by the owner through `LINT_EXEMPT`. Until
+then the gate fails with `proto must inherit the workspace lints`: stop and ask the owner,
+as `AGENTS.md` says, and never edit `gate.sh` yourself.
 
 An event whose data decides the next state still gets a hand-written handler, which
 validates the payload into domain types before calling the store.
