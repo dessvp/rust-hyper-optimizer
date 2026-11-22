@@ -135,9 +135,15 @@ struct Tool {
 const TOOLS: [Tool; 26] = [
     Tool {
         name: "hydra_ctx",
-        about: "Everything before changing one Rust item: exact span and read window, what it uses, who uses it, tests that reach it and the cargo test line.",
+        about: "Everything before changing one Rust item: exact span and read window, what it uses, who uses it, tests that reach it and the cargo test line; body=true adds the item's source, so no read is needed.",
         args: &[
             ("all", "boolean", false, "no limit on how much is listed"),
+            (
+                "body",
+                "boolean",
+                false,
+                "also print the item's source (up to 150 lines; a larger one gives its read window)",
+            ),
             (
                 "path",
                 "string",
@@ -638,7 +644,9 @@ fn call(params: &Value, root: &Path) -> Value {
         }
     }
     match outcome {
-        Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+        Ok(text) => {
+            json!({ "content": [{ "type": "text", "text": crate::with_tokens(&text) }], "isError": false })
+        }
         Err(error) => {
             json!({ "content": [{ "type": "text", "text": error.to_string() }], "isError": true })
         }
@@ -834,8 +842,9 @@ fn options(args: &Value) -> Result<query::Options> {
     })
 }
 
-fn run(name: &str, args: &Value, root: &Path, started: Instant) -> Result<String> {
-    let repo = match text(args, "repo") {
+/// The repository a call names (`repo=`), or the project's.
+fn repo_of(args: &Value, root: &Path) -> Result<PathBuf> {
+    match text(args, "repo") {
         Some(named) => {
             let named = root.join(named);
             if !named.is_dir() {
@@ -844,11 +853,18 @@ fn run(name: &str, args: &Value, root: &Path, started: Instant) -> Result<String
                     named.display()
                 )));
             }
-            named.canonicalize()?
+            Ok(named.canonicalize()?)
         }
-        None => root.canonicalize()?,
-    };
+        None => Ok(root.canonicalize()?),
+    }
+}
+
+fn run(name: &str, args: &Value, root: &Path, started: Instant) -> Result<String> {
+    let repo = repo_of(args, root)?;
     match name {
+        "hydra_ctx" if flag(args, "body") => {
+            crate::ctx::run_with_body(&repo, needed(args, "target")?, &options(args)?, started)
+        }
         "hydra_ctx" => crate::ctx::run(&repo, needed(args, "target")?, &options(args)?, started),
         "hydra_brief" => crate::brief::run(&repo, text(args, "base"), started),
         "hydra_check" => {

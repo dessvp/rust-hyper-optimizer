@@ -73,6 +73,16 @@ use std::time::Instant;
 
 use error::{Error, Report, Result};
 
+/// Every answer says what it costs to read: `~N tokens` on its last line, added where the
+/// command did not count it (about four characters a token).
+pub(crate) fn with_tokens(text: &str) -> String {
+    let last = text.lines().last().unwrap_or("");
+    if last.contains("tokens") || text.is_empty() {
+        return text.to_owned();
+    }
+    format!("{text} ~{} tokens", text.len().div_ceil(4))
+}
+
 fn main() -> ExitCode {
     let started = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -88,7 +98,7 @@ fn main() -> ExitCode {
     match run(&args, started) {
         Ok(report) => {
             let mut out = std::io::stdout().lock();
-            if writeln!(out, "{}", report.text).is_err() {
+            if writeln!(out, "{}", with_tokens(&report.text)).is_err() {
                 return ExitCode::from(2);
             }
             ExitCode::from(report.code)
@@ -186,7 +196,11 @@ fn engine<'a>(
 ) -> Result<Report> {
     match command {
         "ctx" | "find" | "refs" | "outline" | "impact" => {
-            let parsed = Parsed::read(it, &["--path", "--kind", "--budget", "--depth"], &[])?;
+            let parsed = Parsed::read(
+                it,
+                &["--path", "--kind", "--budget", "--depth"],
+                &["--body"],
+            )?;
             let query = parsed
                 .positional
                 .first()
@@ -194,6 +208,9 @@ fn engine<'a>(
             let repo = repo_arg(parsed.positional.get(1).copied())?;
             let options = parsed.query_options()?;
             match command {
+                "ctx" if parsed.flag("--body") => {
+                    ctx::run_with_body(&repo, query, &options, started)
+                }
                 "ctx" => ctx::run(&repo, query, &options, started),
                 "find" => query::find(&repo, query, &options, started),
                 "refs" => query::refs(&repo, query, &options, started),

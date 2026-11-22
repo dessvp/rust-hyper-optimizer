@@ -488,9 +488,13 @@ pub(crate) fn bench(repo: &Path, how: &BenchOptions<'_>, started: Instant) -> Re
     // Lints capped, as `hydra_test` builds: a lint (`unsafe_code = "forbid"`) is the gate's to
     // judge, not a reason the benchmarks cannot run.
     let mut command = crate::rewrite::lints_capped(repo)?;
+    // Bench targets only: a lib or bin built for `cargo bench` runs libtest's harness, which
+    // refuses criterion's options (`--save-baseline`).
     command.arg("bench").arg("--workspace");
     if let Some(name) = how.bench {
         command.args(["--bench", name]);
+    } else {
+        command.arg("--benches");
     }
     command.arg("--");
     if let Some(filter) = how.filter {

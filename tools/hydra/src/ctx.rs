@@ -49,6 +49,46 @@ impl Drop for Restore {
 }
 /// How far the search for tests goes.
 const TEST_DEPTH: usize = 10;
+/// An item longer than this is not printed whole by `body=true`: its read window instead.
+const BODY_LINES: u32 = 150;
+
+/// `ctx` with the item's own source after the answer (docs and attributes included), so
+/// reading it costs no second call; an item over [`BODY_LINES`] lines keeps its read window.
+pub(crate) fn run_with_body(
+    repo: &Path,
+    target: &str,
+    options: &Options,
+    started: Instant,
+) -> Result<String> {
+    let mut out = run(repo, target, options, started)?;
+    let index = query::open(repo)?;
+    let [(file_at, item_at)] = resolve(&index, target, options)[..] else {
+        return Ok(out);
+    };
+    let (Some(file), Some(item)) = (
+        index.files.get(file_at),
+        query::item_at_of(&index, file_at, item_at),
+    ) else {
+        return Ok(out);
+    };
+    let lines = item.end.saturating_sub(item.head).saturating_add(1);
+    if lines > BODY_LINES {
+        write!(
+            out,
+            "\nbody: {lines} lines, over {BODY_LINES}: read the window above, or ctx a smaller item inside it"
+        )
+        .ok();
+        return Ok(out);
+    }
+    let source = std::fs::read_to_string(repo.join(&file.path)).unwrap_or_default();
+    let first = usize::try_from(item.head.saturating_sub(1)).unwrap_or(0);
+    let count = usize::try_from(lines).unwrap_or(0);
+    write!(out, "\nbody {}:{}-{}:", file.path, item.head, item.end).ok();
+    for (at, line) in source.lines().enumerate().skip(first).take(count) {
+        write!(out, "\n{:>5}  {line}", at.saturating_add(1)).ok();
+    }
+    Ok(out)
+}
 
 pub(crate) fn run(
     repo: &Path,
@@ -216,6 +256,32 @@ pub(crate) fn resolve(index: &Index, target: &str, options: &Options) -> Vec<(us
                 documented(file, line)
                     .or_else(|| innermost(file, line))
                     .map(|item_at| (file_at, item_at))
+            })
+            .collect();
+    }
+    // `impl OrderId`, `impl Display for OrderId`: an impl block by what it is for (its name is
+    // the type, its owner the trait).
+    if let Some(rest) = target.strip_prefix("impl ") {
+        let (of_trait, ty) = match rest.split_once(" for ") {
+            Some((of_trait, ty)) => (Some(of_trait.trim()), ty.trim()),
+            None => (None, rest.trim()),
+        };
+        let ty = ty.split('<').next().unwrap_or(ty).trim();
+        let of_trait = of_trait.map(|name| name.split('<').next().unwrap_or(name).trim());
+        return index
+            .files
+            .iter()
+            .enumerate()
+            .flat_map(|(file_at, file)| {
+                file.items
+                    .iter()
+                    .enumerate()
+                    .filter(move |(_, item)| {
+                        item.kind == Kind::Impl
+                            && item.name == ty
+                            && of_trait.map_or(item.owner.is_empty(), |name| item.owner == name)
+                    })
+                    .map(move |(item_at, _)| (file_at, item_at))
             })
             .collect();
     }

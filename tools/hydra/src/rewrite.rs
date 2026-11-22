@@ -221,6 +221,7 @@ fn run_rule(repo: &Path, rule: &Rule, options: &Options<'_>, started: Instant) -
         write!(out, "\n{note}").ok();
     }
     lints_brought(repo, &plan, &mut out);
+    format_rewritten(repo, &plan, &mut out);
     if options.repeat && plan.total > 0 {
         let promise = Promise {
             tests,
@@ -440,6 +441,58 @@ fn code_of(why: &str) -> &str {
     why.strip_prefix('[')
         .and_then(|rest| rest.split_once(']'))
         .map_or("", |(code, _)| code)
+}
+
+/// The rewritten files formatted as the gate formats on a pass (rustfmt, the crate's edition,
+/// the repository's `rustfmt.toml`), so a long rewritten line is never left to reflow by hand.
+fn format_rewritten(repo: &Path, plan: &Plan, out: &mut String) {
+    // hydra's own tests check what the matcher writes, unformatted.
+    if plan.total == 0 || cfg!(test) {
+        return;
+    }
+    let crates = crate::query::crates(repo);
+    let edition_of = |dir: &str| -> String {
+        [repo.join(dir).join("Cargo.toml"), repo.join("Cargo.toml")]
+            .iter()
+            .filter_map(|manifest| std::fs::read_to_string(manifest).ok())
+            .find_map(|text| {
+                text.lines().find_map(|line| {
+                    let value = line
+                        .trim()
+                        .strip_prefix("edition")?
+                        .trim()
+                        .strip_prefix('=')?;
+                    let value = value.trim().trim_matches('"');
+                    value
+                        .chars()
+                        .all(|c| c.is_ascii_digit())
+                        .then(|| value.to_owned())
+                })
+            })
+            .unwrap_or_else(|| String::from("2021"))
+    };
+    let mut formatted = 0_usize;
+    for file in &plan.rewritten {
+        let dir =
+            crate::query::owner_of(&crates, &file.path).map_or("", |krate| krate.dir.as_str());
+        let done = std::process::Command::new("rustfmt")
+            .args(["--edition", &edition_of(dir)])
+            .arg(&file.path)
+            .current_dir(repo)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if done {
+            formatted = formatted.saturating_add(1);
+        }
+    }
+    if formatted > 0 {
+        write!(
+            out,
+            " · {formatted} files formatted (rustfmt): the lines above are numbered as before it; hydra_check places what is there now"
+        )
+        .ok();
+    }
 }
 
 /// What clippy says now at the rewritten places, the lints capped while verifying: the gate

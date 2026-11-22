@@ -54,10 +54,117 @@ pub(crate) fn of_manifest(text: &str) -> Vec<String> {
     features.into_iter().collect()
 }
 
+/// The `[features]` table: each feature and what it turns on (`default = ["std"]`,
+/// `tls = ["dep:rustls", "webpki"]`), arrays on one line or several.
+fn feature_table(manifest: &str) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut table = std::collections::BTreeMap::new();
+    let mut in_features = false;
+    let mut current: Option<(String, String)> = None;
+    for line in manifest.lines().map(str::trim) {
+        if let Some((name, mut text)) = current.take() {
+            text.push_str(line);
+            if line.contains(']') {
+                table.insert(name, quoted(&text));
+            } else {
+                current = Some((name, text));
+            }
+            continue;
+        }
+        if line.starts_with('[') {
+            in_features = line == "[features]";
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !in_features {
+            continue;
+        }
+        let name = name.trim().trim_matches('"').to_owned();
+        if value.contains(']') {
+            table.insert(name, quoted(value));
+        } else {
+            current = Some((name, value.to_owned()));
+        }
+    }
+    table
+}
+
+/// The quoted strings of a TOML array's text.
+fn quoted(text: &str) -> Vec<String> {
+    text.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The features `asked` turns on, through what each enables (`dep:` entries are no features).
+fn expand(
+    table: &std::collections::BTreeMap<String, Vec<String>>,
+    asked: &[String],
+) -> BTreeSet<String> {
+    let mut on: BTreeSet<String> = BTreeSet::new();
+    let mut todo: Vec<String> = asked.to_vec();
+    while let Some(feature) = todo.pop() {
+        let name = feature.split('/').next().unwrap_or(&feature).to_owned();
+        if name.starts_with("dep:") || !on.insert(name.clone()) {
+            continue;
+        }
+        todo.extend(table.get(&name).cloned().unwrap_or_default());
+    }
+    on
+}
+
+/// The crate's `compile_error!` guards under `cfg(not(any(feature = …)))`: the features of
+/// which it needs one, and where the guard is.
+fn guards_in(repo: &Path, crate_dir: &str) -> Vec<(Vec<String>, String)> {
+    let src = repo.join(crate_dir).join("src");
+    let mut found = Vec::new();
+    for relative in crate::walk::files(&src, |path| path.extension().is_some_and(|e| e == "rs")) {
+        let Ok(text) = std::fs::read_to_string(src.join(&relative)) else {
+            continue;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        for (at, line) in lines.iter().enumerate() {
+            if !line.contains("compile_error!") {
+                continue;
+            }
+            // The cfg attribute right above, over a few lines.
+            let from = at.saturating_sub(10);
+            let above = lines.get(from..at).unwrap_or_default().join(" ");
+            let Some(cfg) = above
+                .rsplit("#[cfg(not(any(")
+                .next()
+                .filter(|_| above.contains("#[cfg(not(any("))
+            else {
+                continue;
+            };
+            let needs: Vec<String> = cfg
+                .split("feature")
+                .skip(1)
+                .filter_map(|rest| rest.split('"').nth(1).map(str::to_owned))
+                .collect();
+            if !needs.is_empty() {
+                let path = std::path::Path::new(crate_dir).join("src").join(&relative);
+                found.push((
+                    needs,
+                    format!(
+                        "compile_error! at {}:{}",
+                        path.display(),
+                        at.saturating_add(1)
+                    ),
+                ));
+            }
+        }
+    }
+    found
+}
+
 pub(crate) fn run(repo: &Path, test: bool, started: Instant) -> Result<String> {
     let crates = crate::query::crates(repo);
     let mut out = String::new();
-    let (mut built, mut failed) = (0_usize, 0_usize);
+    let (mut built, mut failed, mut refused) = (0_usize, 0_usize, 0_usize);
     for krate in crates.iter().filter(|krate| !krate.own_workspace) {
         let manifest =
             std::fs::read_to_string(repo.join(&krate.dir).join("Cargo.toml")).unwrap_or_default();
@@ -91,7 +198,37 @@ pub(crate) fn run(repo: &Path, test: bool, started: Instant) -> Result<String> {
             features.join(" ")
         )
         .ok();
+        let table = feature_table(&manifest);
+        let guards = guards_in(repo, &krate.dir);
         for (label, args) in &combinations {
+            // What this combination turns on, defaults and features that enable others included.
+            let asked: Vec<String> = if args.iter().any(|a| a == "--all-features") {
+                features.clone()
+            } else if args.iter().any(|a| a == "--no-default-features") {
+                args.iter()
+                    .skip_while(|a| *a != "--features")
+                    .skip(1)
+                    .cloned()
+                    .collect()
+            } else {
+                vec![String::from("default")]
+            };
+            let enabled = expand(&table, &asked);
+            // A crate that refuses to build without one of a set (`compile_error!` under
+            // `cfg(not(any(feature = …)))`): that combination is refused by design, not broken.
+            if let Some((needs, place)) = guards
+                .iter()
+                .find(|(needs, _)| !needs.iter().any(|feature| enabled.contains(feature)))
+            {
+                refused = refused.saturating_add(1);
+                writeln!(
+                    out,
+                    "  {label}: refused by design: the crate needs one of {} ({place})",
+                    needs.join(", ")
+                )
+                .ok();
+                continue;
+            }
             let line = one(repo, &krate.name, args, test)?;
             if line.starts_with("ok") {
                 built = built.saturating_add(1);
@@ -101,7 +238,7 @@ pub(crate) fn run(repo: &Path, test: bool, started: Instant) -> Result<String> {
             writeln!(out, "  {label}: {line}").ok();
         }
     }
-    if built == 0 && failed == 0 {
+    if built == 0 && failed == 0 && refused == 0 {
         return Ok(format!(
             "features: no crate here has Cargo features; check and test cover the one build {}",
             elapsed(started)
@@ -109,9 +246,14 @@ pub(crate) fn run(repo: &Path, test: bool, started: Instant) -> Result<String> {
     }
     write!(
         out,
-        "features: {} combinations {}, {failed} fail{} {}",
+        "features: {} combinations {}, {failed} fail{}{} {}",
         built.saturating_add(failed),
         if test { "tested" } else { "built (lints capped, every target)" },
+        if refused > 0 {
+            format!(", {refused} more refused by the crate's own design")
+        } else {
+            String::new()
+        },
         if failed > 0 {
             " · fix them like any compile error; a combination nobody uses can be left off the crate's features"
         } else {

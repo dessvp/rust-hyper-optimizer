@@ -23,27 +23,49 @@ pub(crate) fn run(
     base: Option<&str>,
     started: Instant,
 ) -> Result<String> {
-    // A test itself is run, not searched for: its own crate, filtered to its name.
-    if let Some(target) = target
-        && let Some(args) = a_test_itself(repo, target)
-    {
-        return execute(repo, &[args], started);
-    }
-    let named = match target {
-        Some(target) => {
-            let options = crate::query::Options {
-                path: None,
-                kind: None,
-                budget: crate::query::Options::DEFAULT_BUDGET,
-                depth: crate::query::Options::DEFAULT_DEPTH,
-            };
-            crate::ctx::run(repo, target, &options, started)?
+    // `all`: the whole suite, every target, and the doc tests where there is a library.
+    if target == Some("all") {
+        let mut commands = vec![vec!["--workspace".to_owned()]];
+        if has_library(repo) {
+            commands.push(vec!["--workspace".to_owned(), "--doc".to_owned()]);
         }
-        None => crate::brief::run(repo, base, started)?,
-    };
-    let commands = commands(&named);
+        return execute(repo, &commands, started);
+    }
+    // Several targets (`a,b,c`): the tests that reach any of them, each run once.
+    let targets: Vec<&str> = target.map_or_else(Vec::new, |target| {
+        target
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect()
+    });
+    let mut commands: Vec<Vec<String>> = Vec::new();
+    let mut named = String::new();
+    for target in &targets {
+        // A test itself is run, not searched for: its own crate, filtered to its name.
+        if let Some(args) = a_test_itself(repo, target) {
+            commands.push(args);
+            continue;
+        }
+        let options = crate::query::Options {
+            path: None,
+            kind: None,
+            budget: crate::query::Options::DEFAULT_BUDGET,
+            depth: crate::query::Options::DEFAULT_DEPTH,
+        };
+        let answer = crate::ctx::run(repo, target, &options, started)?;
+        commands.extend(self::commands(&answer));
+        named.push_str(&answer);
+    }
+    if targets.is_empty() {
+        named = crate::brief::run(repo, base, started)?;
+        commands = self::commands(&named);
+    }
+    commands.sort();
+    commands.dedup();
     if commands.is_empty() {
         let what = target.map_or_else(|| "the change in progress".to_owned(), ToOwned::to_owned);
+        let named = named.as_str();
         return Ok(format!(
             "no test reaches {what}: nothing to run ({})",
             if named.contains("it owes one") {
@@ -53,7 +75,47 @@ pub(crate) fn run(
             }
         ));
     }
-    execute(repo, &commands, started)
+    let answer = execute(repo, &commands, started)?;
+    // Only the tests the change reaches ran: said, so it is never read as the whole suite.
+    if targets.is_empty() {
+        return Ok(format!(
+            "{answer}\n(the tests the change in progress reaches; target=all runs the whole suite)"
+        ));
+    }
+    Ok(answer)
+}
+
+/// Whether any workspace package has a library target, the only kind with doc tests.
+fn has_library(repo: &Path) -> bool {
+    std::process::Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(repo)
+        .output()
+        .ok()
+        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
+        .is_some_and(|meta| {
+            meta.get("packages")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .flat_map(|package| {
+                    package
+                        .get("targets")
+                        .and_then(serde_json::Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .any(|target| {
+                    target
+                        .get("kind")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|kinds| {
+                            kinds.iter().any(|kind| {
+                                matches!(kind.as_str(), Some("lib" | "rlib" | "proc-macro"))
+                            })
+                        })
+                })
+        })
 }
 
 /// The arguments that run `target` alone when it is a test function.

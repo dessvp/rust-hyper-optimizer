@@ -1052,6 +1052,42 @@ fn example_of(line: u32, module: bool, documented: String, code: &str) -> Exampl
     }
 }
 
+/// The line (0-based) that opens a multi-line attribute ending on line `last`: the nearest
+/// `#[` above whose brackets close exactly at the end of `last`, and not before. `None` when
+/// `last` ends no attribute.
+fn attribute_ending_at(lines: &[&str], last: usize) -> Option<usize> {
+    // An attribute longer than this is not looked for.
+    const SPAN: usize = 60;
+    if !lines.get(last)?.trim_end().ends_with(']') {
+        return None;
+    }
+    let opened = (last.saturating_sub(SPAN)..last).rev().find(|at| {
+        lines
+            .get(*at)
+            .is_some_and(|line| line.trim_start().starts_with("#["))
+    })?;
+    let mut depth = 0_i64;
+    for (at, line) in lines
+        .iter()
+        .enumerate()
+        .take(last.saturating_add(1))
+        .skip(opened)
+    {
+        for c in line.chars() {
+            match c {
+                '[' | '(' | '{' => depth = depth.saturating_add(1),
+                ']' | ')' | '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        // Closed before the end: `last` is not this attribute's last line.
+        if depth <= 0 && at < last {
+            return None;
+        }
+    }
+    (depth == 0).then_some(opened)
+}
+
 struct Collector<'s> {
     lines: &'s [&'s str],
     items: Vec<Item>,
@@ -1203,16 +1239,21 @@ impl Collector<'_> {
     /// The first line of the doc comments and attributes directly above `start`.
     fn head_above(&self, start: u32) -> u32 {
         let mut head = start;
-        while let Some(above) = head
-            .checked_sub(2)
-            .and_then(|at| usize::try_from(at).ok())
-            .and_then(|at| self.lines.get(at))
-        {
-            let text = above.trim_start();
-            if !(text.starts_with("///") || text.starts_with("#[") || text.starts_with("/**")) {
+        while let Some(at) = head.checked_sub(2).and_then(|at| usize::try_from(at).ok()) {
+            let Some(above) = self.lines.get(at) else {
                 break;
+            };
+            let text = above.trim_start();
+            if text.starts_with("///") || text.starts_with("#[") || text.starts_with("/**") {
+                head = head.saturating_sub(1);
+                continue;
             }
-            head = head.saturating_sub(1);
+            // The last line of a multi-line attribute (`#[command(\n    about = "…",\n)]`):
+            // the whole attribute is the item's, from its `#[` down.
+            match attribute_ending_at(self.lines, at) {
+                Some(opened) => head = u32::try_from(opened).unwrap_or(0).saturating_add(1),
+                None => break,
+            }
         }
         head
     }
@@ -2021,7 +2062,7 @@ impl MacroEnd for syn::Macro {
 //
 // A string is `len u32, bytes`; an item of `u32::MAX` means "outside every item".
 
-const MAGIC: &[u8; 8] = b"HYDRAIX6";
+const MAGIC: &[u8; 8] = b"HYDRAIX7";
 
 /// What the stored index was built by: a hash of this file's own source. Any change to what
 /// is parsed or how it is stored makes every stored index stale, without a version to bump.
@@ -2376,6 +2417,14 @@ mod tests {
     }
 }
 "#;
+
+    #[test]
+    fn a_multi_line_attribute_belongs_to_its_item() {
+        let source = "use x::y;\n\n/// Args.\n#[derive(Parser)]\n#[command(\n    about = \"a (tool)\",\n    version\n)]\npub struct Args {\n    a: u8,\n}\n";
+        let file = parse("src/main.rs", source, 0, 0);
+        let args = file.items.iter().find(|item| item.name == "Args").unwrap();
+        assert_eq!((args.head, args.start), (3, 9));
+    }
 
     #[test]
     fn items_have_their_exact_spans_and_owners() {

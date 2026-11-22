@@ -210,6 +210,22 @@ impl Insert {
 
 /// Adds `source` as new items, leaving every existing one as it is: after or before the item
 /// `target` names, or at the end of the file it names. The whole file is parse-checked first.
+/// An insert needs a gated repository and something to insert: nothing is a mistake in the
+/// call, never an edit.
+fn ready_to_insert(repo: &Path, source: &str) -> Result<()> {
+    if !repo.join("gate.sh").is_file() {
+        return Err(Error::usage(
+            "this repository is not under the gate: adopt it first (scripts/adopt.sh), then edit",
+        ));
+    }
+    if source.trim().is_empty() {
+        return Err(Error::usage(
+            "nothing to insert: the new text is empty (pass the item's text, or - for standard input)",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn insert(
     repo: &Path,
     target: &str,
@@ -217,11 +233,7 @@ pub(crate) fn insert(
     source: &str,
     started: Instant,
 ) -> Result<String> {
-    if !repo.join("gate.sh").is_file() {
-        return Err(Error::usage(
-            "this repository is not under the gate: adopt it first (scripts/adopt.sh), then edit",
-        ));
-    }
+    ready_to_insert(repo, source)?;
     let mut tight = false;
     let mut created = false;
     let (relative, original, line, near) = if at == Insert::End {
