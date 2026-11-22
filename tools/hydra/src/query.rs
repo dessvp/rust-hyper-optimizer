@@ -1589,6 +1589,39 @@ mod tests {
     }
 
     #[test]
+    fn an_outside_trait_method_is_reached_by_who_holds_its_type_and_a_workspace_one_is_not() {
+        let dir = crate::testutil::temp_dir("q-outside-trait");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "pub struct Words;\n\npub fn words(s: &str) -> Words {\n    Words\n}\n\nimpl Iterator for Words {\n    type Item = u8;\n    fn next(&mut self) -> Option<u8> {\n        None\n    }\n}\n\npub trait Own {\n    fn own(&self);\n}\n\nimpl Own for Words {\n    fn own(&self) {}\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn counts() {\n        assert_eq!(super::words(\"a b\").count(), 0);\n    }\n}\n",
+        )
+        .unwrap();
+        let index = open(&dir).unwrap();
+        let at = |name: &str| {
+            index
+                .files
+                .iter()
+                .enumerate()
+                .find_map(|(f, file)| {
+                    file.items
+                        .iter()
+                        .position(|item| item.name == name && item.kind == Kind::Method)
+                        .map(|i| (f, i))
+                })
+                .unwrap()
+        };
+        let reach: Vec<String> = trait_callers(&index, at("next"))
+            .into_iter()
+            .filter_map(|(f, i)| item_at_of(&index, f, i).map(|item| item.name.clone()))
+            .collect();
+        // `counts` never names `next` or `Words`: it calls `words`, which returns one.
+        assert!(reach.iter().any(|name| name == "counts"), "{reach:?}");
+        // A trait of the workspace is resolved exactly, never by this rule.
+        assert_eq!(trait_callers(&index, at("own")), Vec::new());
+    }
+
+    #[test]
     fn find_gives_exact_spans() {
         let repo = repo("q-find");
         let text = find(&repo, "quote", &options(), Instant::now()).unwrap();

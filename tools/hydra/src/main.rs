@@ -606,6 +606,17 @@ mod tests {
     use super::{USAGE, run};
     use std::time::Instant;
 
+    #[test]
+    fn every_answer_ends_with_its_token_cost_once() {
+        assert_eq!(
+            super::with_tokens("map 2 files 18ms"),
+            "map 2 files 18ms ~4 tokens"
+        );
+        let counted = "ctx x · 3 files 2ms ~40 tokens";
+        assert_eq!(super::with_tokens(counted), counted);
+        assert_eq!(super::with_tokens(""), "");
+    }
+
     /// Every command the usage names reaches a handler: a bad option is that handler's error,
     /// never "unknown command".
     #[test]
