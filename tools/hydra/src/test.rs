@@ -16,6 +16,8 @@ use crate::fingerprint::elapsed;
 const MESSAGE_LINES: usize = 4;
 /// Failures listed in full at most.
 const SHOWN: usize = 10;
+/// A `cargo test` run longer than this has a test that hangs: it is stopped and said so.
+pub(crate) const RUN_SECONDS: u64 = 900;
 
 pub(crate) fn run(
     repo: &Path,
@@ -128,9 +130,15 @@ fn execute(repo: &Path, commands: &[Vec<String>], started: Instant) -> Result<St
         let (args, output) = run_selected(repo, args, &mut notes)?;
         ran.push(format!("cargo test {}", args.join(" ")));
         let stdout = String::from_utf8_lossy(&output.stdout);
+        if output.timed_out {
+            broken.push(format!(
+                "  cargo test {} stopped after {RUN_SECONDS}s: a test hangs (its failures so far are below)",
+                args.join(" ")
+            ));
+        }
         // A build that failed without a compiler message (a manifest, a feature, a linker):
         // cargo's own last words, never a silent "0 passed".
-        if !output.status.success() && !stdout.contains("test result:") {
+        if !output.success && !stdout.contains("test result:") {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let words: Vec<&str> = stderr
                 .lines()
@@ -227,18 +235,18 @@ fn run_selected(
     repo: &Path,
     args: &[String],
     notes: &mut Vec<String>,
-) -> Result<(Vec<String>, std::process::Output)> {
-    let output = cargo_test(repo, args)?;
-    let ran = |output: &std::process::Output| {
+) -> Result<(Vec<String>, crate::background::Bounded)> {
+    let output = cargo_test(repo, args, RUN_SECONDS)?;
+    let ran = |output: &crate::background::Bounded| {
         String::from_utf8_lossy(&output.stdout).contains("test result:")
     };
-    if output.status.success() || args.first().is_none_or(|a| a != "-p") || ran(&output) {
+    if output.success || args.first().is_none_or(|a| a != "-p") || ran(&output) {
         return Ok((args.to_vec(), output));
     }
     let alone = args.get(1).cloned().unwrap_or_default();
     let mut wide = vec!["--workspace".to_owned()];
     wide.extend(args.iter().skip(2).cloned());
-    let again = cargo_test(repo, &wide)?;
+    let again = cargo_test(repo, &wide, RUN_SECONDS)?;
     if !ran(&again) {
         return Ok((args.to_vec(), output));
     }
@@ -251,16 +259,25 @@ fn run_selected(
 /// One `cargo test` run with the arguments of a `run:` line: lints capped (a lint the project
 /// had before is the gate's to judge, not a reason the tests cannot run), every target but doc
 /// tests, every failure.
-pub(crate) fn cargo_test(repo: &Path, args: &[String]) -> Result<std::process::Output> {
+pub(crate) fn cargo_test(
+    repo: &Path,
+    args: &[String],
+    limit: u64,
+) -> Result<crate::background::Bounded> {
     // `--doc` runs the doc tests alone; every other line runs every target but them.
     let doc = args.iter().any(|a| a == "--doc");
-    Ok(crate::rewrite::lints_capped(repo)?
+    let mut command = crate::rewrite::lints_capped(repo)?;
+    command
         .arg("test")
         .args(args.iter().take_while(|a| *a != "--"))
         .args(if doc { &[][..] } else { &["--all-targets"][..] })
         .args(["--no-fail-fast", "--message-format=json", "-q"])
-        .args(args.iter().skip_while(|a| *a != "--"))
-        .output()?)
+        .args(args.iter().skip_while(|a| *a != "--"));
+    // A test that hangs is stopped at the limit, never waited on.
+    Ok(crate::background::output_within(
+        &mut command,
+        std::time::Duration::from_secs(limit),
+    )?)
 }
 
 /// The arguments after `cargo test` of every `run:` line in an answer.

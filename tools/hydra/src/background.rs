@@ -124,6 +124,79 @@ impl Job {
     }
 }
 
+/// What a bounded run printed, and how it ended.
+pub(crate) struct Bounded {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) success: bool,
+    /// Stopped at the limit: a test that hangs (a loop retrying what now panics) is stopped,
+    /// never waited on.
+    pub(crate) timed_out: bool,
+}
+
+/// Runs `command` to its end or for `limit` at most, killing its whole process group then;
+/// its standard output is read while it runs, so a full pipe never stalls it.
+pub(crate) fn output_within(
+    command: &mut Command,
+    limit: std::time::Duration,
+) -> std::io::Result<Bounded> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let errors = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(stderr) = stderr.as_mut() {
+            use std::io::Read as _;
+            drop(stderr.read_to_end(&mut buffer));
+        }
+        buffer
+    });
+    let reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(stdout) = stdout.as_mut() {
+            use std::io::Read as _;
+            drop(stdout.read_to_end(&mut buffer));
+        }
+        buffer
+    });
+    let deadline = std::time::Instant::now()
+        .checked_add(limit)
+        .unwrap_or_else(std::time::Instant::now);
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            timed_out = true;
+            // The group: the test and whatever it started.
+            drop(
+                Command::new("kill")
+                    .args(["-KILL", &format!("-{}", child.id())])
+                    .stderr(Stdio::null())
+                    .status(),
+            );
+            drop(child.kill());
+            break child.wait().ok();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let stdout = reader.join().unwrap_or_default();
+    let stderr = errors.join().unwrap_or_default();
+    Ok(Bounded {
+        stdout,
+        stderr,
+        success: !timed_out && status.is_some_and(|status| status.success()),
+        timed_out,
+    })
+}
+
 /// Whether the build that holds `building` is still running: its pid answers, and it began
 /// less than [`BUILD_MINUTES`] ago.
 fn alive(building: &Path) -> bool {

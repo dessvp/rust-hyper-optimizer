@@ -1500,19 +1500,28 @@ pub(crate) struct Tested {
 /// Every test of the workspace with the rewrite in place, built the way the compile check
 /// built (the project's flags, lints capped, hydra's build directory).
 fn cargo_test(repo: &Path) -> Result<Tested> {
-    let output = cargo(
-        repo,
-        &[
-            "test",
-            "--workspace",
-            "--all-features",
-            "--no-fail-fast",
-            "-q",
-        ],
+    let mut command = lints_capped(repo)?;
+    command.args([
+        "test",
+        "--workspace",
+        "--all-features",
+        "--no-fail-fast",
+        "-q",
+    ]);
+    // A test that hangs is stopped at the limit, and named as hanging: never waited on.
+    let output = crate::background::output_within(
+        &mut command,
+        std::time::Duration::from_secs(crate::test::RUN_SECONDS),
     )?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let failed = failed_tests(&stdout);
-    if !failed.is_empty() || output.status.success() {
+    let mut failed = failed_tests(&stdout);
+    if output.timed_out {
+        failed.push(format!(
+            "(timed out) cargo test ran past {}s: a test hangs",
+            crate::test::RUN_SECONDS
+        ));
+    }
+    if !failed.is_empty() || output.success {
         let note = Some(ran(crate::test::passed(&stdout)));
         return Ok(Tested { failed, note });
     }
@@ -1577,7 +1586,15 @@ pub(crate) fn failed_tests(stdout: &str) -> Vec<String> {
 
 /// Builds the test binaries and runs each one, all at once, from its package's directory as
 /// cargo would. Doc tests need cargo itself, so they are named as not run.
+/// A test binary that runs longer than this has a test that hangs: it is stopped.
+const TEST_BINARY_SECONDS: u64 = 300;
+
 pub(crate) fn test_binaries(repo: &Path) -> Result<Tested> {
+    test_binaries_within(repo, TEST_BINARY_SECONDS)
+}
+
+/// The same, each binary stopped after `limit` seconds.
+pub(crate) fn test_binaries_within(repo: &Path, limit: u64) -> Result<Tested> {
     let output = cargo(
         repo,
         &[
@@ -1618,7 +1635,8 @@ pub(crate) fn test_binaries(repo: &Path) -> Result<Tested> {
         binaries
             .par_iter()
             .map(|(executable, package)| {
-                match std::process::Command::new(executable)
+                let mut command = std::process::Command::new(executable);
+                command
                     .arg("-q")
                     .current_dir(package)
                     .env("CARGO_MANIFEST_DIR", package)
@@ -1629,13 +1647,19 @@ pub(crate) fn test_binaries(repo: &Path) -> Result<Tested> {
                     // A test that runs cargo itself must not inherit hydra's wrapper.
                     .env_remove("RUSTC_WORKSPACE_WRAPPER")
                     .env_remove(CAP_LINTS)
-                    .stdin(std::process::Stdio::null())
-                    .output()
-                {
+                    .stdin(std::process::Stdio::null());
+                match crate::background::output_within(
+                    &mut command,
+                    std::time::Duration::from_secs(limit),
+                ) {
                     Ok(run) => {
                         let text = String::from_utf8_lossy(&run.stdout);
                         let mut failed = failed_tests(&text);
-                        if failed.is_empty() && !run.status.success() {
+                        if run.timed_out {
+                            failed.push(format!(
+                                "(timed out) {executable} ran past {limit}s: a test hangs"
+                            ));
+                        } else if failed.is_empty() && !run.success {
                             failed.push(format!("(no test named) {executable} failed"));
                         }
                         (failed, crate::test::passed(&text))
