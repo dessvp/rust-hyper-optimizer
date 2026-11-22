@@ -1,0 +1,53 @@
+// The lifecycle of an entity whose state is a `lifecycle!` table: the machine, what an
+// entity accepts now, and firing an event by its wire name. Names are the ones the table
+// writes (`partially_filled`), so they never drift from it.
+syntax = "proto3";
+
+package lifecycle.v1;
+
+service Lifecycle {
+  // The machine: its initial state, states, events and table.
+  rpc Describe(DescribeRequest) returns (Machine);
+  // The entity's state, whether it is terminal, and the events it accepts now.
+  // NOT_FOUND when no entity has the id.
+  rpc Allowed(EntityRequest) returns (EntityState);
+  // Fires an event. NOT_FOUND for an unknown entity or event name; FAILED_PRECONDITION
+  // when the entity's state does not accept the event (nothing changed).
+  rpc Fire(FireRequest) returns (EntityState);
+}
+
+message DescribeRequest {}
+
+message EntityRequest {
+  string id = 1;
+}
+
+message FireRequest {
+  string id = 1;
+  string event = 2;
+}
+
+message State {
+  string name = 1;
+  bool terminal = 2;
+}
+
+message Move {
+  string from = 1;
+  string event = 2;
+  string to = 3;
+}
+
+message Machine {
+  string entity = 1;
+  string initial = 2;
+  repeated State states = 3;
+  repeated string events = 4;
+  repeated Move transitions = 5;
+}
+
+message EntityState {
+  string state = 1;
+  bool terminal = 2;
+  repeated string allowed = 3;
+}

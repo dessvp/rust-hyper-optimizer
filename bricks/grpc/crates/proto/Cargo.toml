@@ -1,0 +1,16 @@
+[package]
+name = "proto"
+description = "Generated gRPC code for the lifecycle service (tonic-prost-build): regenerated, never edited."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Generated code is not held to the workspace lints: an empty table, and the crate is
+# listed in LINT_EXEMPT in gate.sh by the repository owner (./gate.sh relock).
+[lints]
+
+[dependencies]
+prost.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true

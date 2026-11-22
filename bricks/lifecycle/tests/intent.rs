@@ -53,3 +53,28 @@ fn the_specified_lifecycle_holds() {
     assert_eq!(IntentState::COUNT, 5);
     assert_eq!(IntentEvent::COUNT, 4);
 }
+
+#[test]
+fn wire_names_codes_and_the_allowed_events_are_generated() {
+    use IntentEvent::{Cancel, Confirm};
+    use IntentState::{Processing, RequiresConfirmation, Succeeded};
+    assert_eq!(RequiresConfirmation.name(), "requires_confirmation");
+    assert_eq!(IntentEvent::Succeed.name(), "succeed");
+    assert_eq!(IntentState::from_name("processing"), Some(Processing));
+    assert_eq!(IntentState::from_name("Processing"), None);
+    assert_eq!(IntentEvent::from_name("cancel"), Some(Cancel));
+    assert_eq!(Succeeded.code(), 2);
+    assert_eq!(IntentState::from_code(2), Some(Succeeded));
+    assert_eq!(IntentState::from_code(5), None);
+    assert_eq!(
+        RequiresConfirmation.allowed().collect::<Vec<_>>(),
+        [Confirm, Cancel]
+    );
+    assert_eq!(Succeeded.allowed().count(), 0);
+    // The same answers through the traits generic code uses.
+    assert_eq!(through_the_trait(Processing), ("processing", 2));
+}
+
+fn through_the_trait<M: lifecycle::Machine>(state: M) -> (&'static str, usize) {
+    (state.name(), state.allowed().count())
+}

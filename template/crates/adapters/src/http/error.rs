@@ -21,8 +21,9 @@ pub(super) enum ApiError {
     Rejected { status: StatusCode, detail: String },
     #[error("missing or invalid API key")]
     Unauthorized,
-    #[error("order not found")]
-    NotFound,
+    /// The named thing does not exist (`order not found`).
+    #[error("{0} not found")]
+    NotFound(&'static str),
     #[error("{0}")]
     Conflict(String),
     #[error("server is overloaded, retry later")]
@@ -78,7 +79,7 @@ impl ApiError {
             Self::Invalid { .. } => StatusCode::BAD_REQUEST,
             Self::Rejected { status, .. } => *status,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,

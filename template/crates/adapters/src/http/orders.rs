@@ -77,7 +77,7 @@ impl<'a> From<&'a Order> for OrderView<'a> {
             symbol: order.symbol().as_ref(),
             quantity: order.quantity().into_inner(),
             filled: order.filled(),
-            state: order.state().as_str(),
+            state: order.state().name(),
         }
     }
 }
@@ -125,7 +125,7 @@ async fn fetch<R: OrderRepo>(
         .map_err(|e| ApiError::internal(&e))?
     {
         Some(order) => Ok(respond(StatusCode::OK, &order)),
-        None => Err(ApiError::NotFound),
+        None => Err(ApiError::NotFound("order")),
     }
 }
 
@@ -153,7 +153,7 @@ async fn apply<R: OrderRepo>(
 ) -> Result<Response, ApiError> {
     match state.repo.apply(OrderId::new(id), event).await {
         Ok(order) => Ok(respond(StatusCode::OK, &order)),
-        Err(ApplyError::NotFound) => Err(ApiError::NotFound),
+        Err(ApplyError::NotFound) => Err(ApiError::NotFound("order")),
         Err(ApplyError::Rejected(reason)) => Err(ApiError::Conflict(reason.to_string())),
         Err(ApplyError::Storage(error)) => Err(ApiError::internal(&error)),
     }

@@ -235,8 +235,8 @@ Every project gets the same proven core: the `domain` crate with its design lock
 `lifecycle!` brick, the gate, the policy, proofs, fuzzing, benchmarks and mutation testing.
 On top of it comes one face per kind, chosen with `new-project.sh --kind`: `service` (HTTP,
 with or without Postgres), `lib`, `cli`, `worker` or `engine`. Each kind is scaffolded and
-gated by the self-test. gRPC is not a kind yet: Claude starts from `service` and replaces
-the HTTP layer. Keep the word "Rust" in the request: outside a Rust repository it is what
+gated by the self-test. Optional pieces come as bricks that Claude adds when the project
+needs them ([Bricks](#bricks)): an entity's lifecycle over HTTP, and the same over gRPC. Keep the word "Rust" in the request: outside a Rust repository it is what
 the hook looks for. Without it Claude is still refused at its first hand-written
 `Cargo.toml`, one wasted step later.
 
@@ -824,9 +824,27 @@ built from in both directions, terminal states absorbing, every event sequence u
 four) and a Kani proof, which the gate now runs for any crate that uses it. It was checked
 under the template's own lints as a downstream crate, and every new project carries it as
 `crates/lifecycle`. It covers events without data; an event whose data decides the next state
-still uses the hand-written pattern. Not done: converting the template's own order example (its
-events carry quantities), and a brick for the next-biggest saving, the HTTP slice for an
-entity.
+still uses the hand-written pattern. It also generates the wire names: `snake_case` names
+(`name()`, `from_name()`), storage codes (`code()`, `from_code()`), `allowed()`, and the
+`Machine` / `Event` traits. Two variants with the same wire name are a compile error.
+Not done: converting the template's own order example (its events carry quantities).
+
+## Bricks
+
+A brick is optional code proven in the kit. Nothing scaffolds it: Claude adds one when the
+project needs it, with `scripts/add-brick.sh <brick> <repo>` (`--list` names them). The
+script copies the files, wires the module and the dependencies at the pins of `stack.md`,
+and prints what is left to do. Running it twice changes nothing. A file that differs from
+the brick's is kept, and the brick's version is written beside it as `.kit`. The self-test
+adds each brick to a fresh service and runs the gate on it.
+
+| Brick | What it gives | What the project still writes |
+|---|---|---|
+| `http-lifecycle` | `lifecycle_routes` / `transition_routes`. `GET {base}/lifecycle`, `GET {base}/{id}/events` and `POST {base}/{id}/events/{event}`, with `404`/`409` messages that name the valid events. Tests walk every state and event pair over the real auth middleware | `Lifecycle` + `Transitions` for the entity's store (one transaction per fire), and one `.merge()` |
+| `grpc` | `proto/lifecycle/v1/lifecycle.proto`, its generated `proto` crate (committed, so no `protoc` at build time), and `adapters::grpc::serve`, which has a timeout, a per-connection limit, a message cap, keepalive and graceful shutdown. Tests drive every state and event over a real socket and send an oversized message | the same two ports, and the listener in `app`. **The owner** puts `proto` in `LINT_EXEMPT` in `gate.sh` and runs `./gate.sh relock`: generated code cannot meet the workspace lints |
+
+These remove the next-biggest share of hand-written code after the state machine itself:
+about 200 lines of handlers per entity in the payment trial, plus their tests.
 
 ## Design rules the gate refuses to skip
 
@@ -875,7 +893,9 @@ project's first full gate takes about a minute. Measured on one machine (10 core
 | `template/` | The workspace that gets copied: `domain` / `adapters` / `app`, lints, profiles, `gate.sh`, `AGENTS.md`, the agent hooks, the pre-push hook (`.githooks/`), a bounded HTTP server loop, and one worked slice (orders) with property tests, a Kani proof, a fuzz target, a benchmark, socket-level tests and Postgres tests including a race test |
 | `template/faces/` | The front ends of the other kinds, each replacing `adapters` and `app` over the same core: `cli`, `worker`, `engine` (`lib` keeps the core only) |
 | `references/` | Ten short pages (stack, design locks, async, HTTP, SQL, wire, security, performance, verification, refactoring). Copied into each project as `docs/rust-kit/` |
-| `bricks/lifecycle` | The `lifecycle!` macro: a state table in, a total machine, its tests and its proof out. Vendored into every new project as `crates/lifecycle` |
+| `bricks/lifecycle` | The `lifecycle!` macro: a state table in, a total machine, its wire names, codes, tests and proof out, plus the ports `Lifecycle` / `Transitions`. Vendored into every new project as `crates/lifecycle` |
+| `bricks/http-lifecycle`, `bricks/grpc` | Optional bricks: an entity's lifecycle over HTTP, and over gRPC |
+| `scripts/add-brick.sh` | Add a brick to a gated project (`--list`) |
 | `scripts/new-project.sh` | Scaffold a project from the template, of one kind (`--kind service|lib|cli|worker|engine`) |
 | `scripts/adopt.sh` | Put an existing repository under the gate, with a ratchet |
 | `scripts/update-project.sh` | Bring an existing project's rules (`AGENTS.md`) and reference pages up to this kit. Never its code or the gate's policy; `--check` only reports |
@@ -1127,11 +1147,10 @@ Not run:
 - x86-64: the `x86-64-v3` flags in `.cargo/config.toml` were not exercised (both test
   machines were aarch64).
 - The `profiling` profile.
-- gRPC: the `tonic` and `prost` pins compile, but there is no worked gRPC example.
+- gRPC streaming, and gRPC with TLS: the `grpc` brick serves unary calls over plain HTTP/2.
 - Rate limiting is a documented pattern (`http.md`), not part of the template.
-- The HTTP slice for a new entity is still written by hand (about 200 lines of handlers per
-  entity in the payment trial, plus their tests). A generic transition endpoint on top of the
-  lifecycle table, and wire names generated for states and events, are designed but not built.
+- The bricks in a real project: each passes the gate on a fresh scaffold, but neither has
+  carried an entity's store in a trial yet.
 - The prompt examples under [Prompts](#prompts): none has been run as written. Only the
   payment-intent task has been through an agent end to end (the trial below), in
   different words. The `cli`, `lib`, `worker` and `engine` kinds pass the gate as scaffolded,

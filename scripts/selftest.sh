@@ -79,6 +79,25 @@ if [ "$MODE" != "--docs" ]; then
         check_format "$WORK/kind-$kind" "scaffold (--kind $kind)"
         run_gate "$WORK/kind-$kind" "scaffold (--kind $kind)" "$gate_mode"
     done
+    # Every optional brick is proven where it is used: added to a fresh service, which must
+    # still pass, its own tests included. Nothing scaffolds them, so nothing else would.
+    for brick in http-lifecycle grpc; do
+        "$KIT/scripts/new-project.sh" "$WORK/brick-$brick" --name selftest --no-pg >/dev/null
+        if out="$("$KIT/scripts/add-brick.sh" "$brick" "$WORK/brick-$brick" 2>&1)"; then
+            # grpc's generated crate needs the owner's exemption. The selftest owns its
+            # throwaway project, so it does what add-brick tells the owner to do.
+            if [ "$brick" = grpc ]; then
+                sed -i.bak 's/^LINT_EXEMPT=""/LINT_EXEMPT="proto"/' "$WORK/brick-$brick/gate.sh"
+                rm -f "$WORK/brick-$brick/gate.sh.bak"
+                (cd "$WORK/brick-$brick" && ./gate.sh relock >/dev/null)
+            fi
+            run_gate "$WORK/brick-$brick" "brick ($brick)" "$gate_mode"
+        else
+            echo "FAIL  brick ($brick): add-brick.sh"
+            printf '%s\n' "$out" | tail -20
+            STATUS=1
+        fi
+    done
 fi
 
 # ── docs snippets + stack pins ───────────────────────────────────────────────

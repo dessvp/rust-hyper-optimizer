@@ -123,7 +123,7 @@ fn run(args: &Args, mut input: impl BufRead, output: &mut impl Write) -> Result<
     writeln!(
         output,
         "{} {}/{}",
-        order.state().as_str(),
+        order.state().name(),
         order.filled(),
         order.quantity()
     )?;

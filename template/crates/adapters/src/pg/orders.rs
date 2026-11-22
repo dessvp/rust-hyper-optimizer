@@ -79,23 +79,17 @@ impl TryFrom<OrderRow> for Order {
     }
 }
 
-const fn state_code(state: OrderState) -> i16 {
-    match state {
-        OrderState::Open => 0,
-        OrderState::PartiallyFilled => 1,
-        OrderState::Filled => 2,
-        OrderState::Cancelled => 3,
-    }
+/// The state's stored code: the one byte `lifecycle!` gives it, widened for `smallint`.
+fn state_code(state: OrderState) -> i16 {
+    i16::from(state.code())
 }
 
-const fn state_from_code(code: i16) -> Result<OrderState, RowError> {
-    match code {
-        0 => Ok(OrderState::Open),
-        1 => Ok(OrderState::PartiallyFilled),
-        2 => Ok(OrderState::Filled),
-        3 => Ok(OrderState::Cancelled),
-        unknown => Err(RowError::State(unknown)),
-    }
+/// The state of a stored code, or the row's error for a code no state has.
+fn state_from_code(code: i16) -> Result<OrderState, RowError> {
+    u8::try_from(code)
+        .ok()
+        .and_then(OrderState::from_code)
+        .ok_or(RowError::State(code))
 }
 
 /// Locks one order for the rest of the transaction.

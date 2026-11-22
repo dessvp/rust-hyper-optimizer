@@ -33,8 +33,22 @@ Every kind shares the core (domain crate, lifecycle brick, gate, policy, proofs,
 benchmarks, mutation testing) and brings its own front end: `service` (HTTP; the default),
 `lib` (the core only), `cli`, `worker` (tokio, bounded queues, single-writer shards) or
 `engine` (binary frames, one writer, no locks). Pick the kind closest to the request; for
-anything else (gRPC, say) start from `service` and replace the HTTP layer. `--no-pg` leaves
+anything else start from `service` and replace the HTTP layer. `--no-pg` leaves
 out Postgres and sqlx from a service; the in-memory repository is wired in instead.
+
+Optional code that the kit has already proven comes as **bricks**. Nothing scaffolds them:
+add one when the project needs it (`scripts/add-brick.sh --list`), not before.
+
+```bash
+scripts/add-brick.sh http-lifecycle <repo>   # an entity's lifecycle over HTTP: describe, allowed events, fire one
+scripts/add-brick.sh grpc <repo>             # the same over gRPC (tonic + prost, generated code committed)
+```
+
+Each one runs on top of an entity's `lifecycle!` table and the ports `lifecycle::Lifecycle`
+and `lifecycle::Transitions`. Add `http-lifecycle` when an entity has events without data,
+instead of writing one handler per event. Add `grpc` when the request asks for gRPC. Its
+generated `proto` crate needs the owner to put it in `LINT_EXEMPT` and relock. `add-brick`
+prints that step: ask the owner, never do it yourself.
 The result compiles and passes its own gate before you change anything. The target is
 never inside this folder; if the user named no place, ask or use `~/code/<name>`.
 

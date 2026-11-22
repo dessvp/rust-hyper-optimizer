@@ -87,19 +87,6 @@ lifecycle::lifecycle! {
     tests order_table_tests;
 }
 
-impl OrderState {
-    /// Stable lower-case name used on the wire and in logs.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::PartiallyFilled => "partially_filled",
-            Self::Filled => "filled",
-            Self::Cancelled => "cancelled",
-        }
-    }
-}
-
 /// Something that happened to an order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrderEvent {
@@ -113,7 +100,7 @@ pub enum OrderEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TransitionError {
     /// The order already reached a terminal state.
-    #[error("order is already {}", .0.as_str())]
+    #[error("order is already {}", .0.name())]
     Terminal(OrderState),
     /// The fill is larger than the unfilled remainder.
     #[error("fill of {fill} exceeds the remaining {remaining}")]
@@ -127,7 +114,7 @@ pub enum TransitionError {
 
 /// Stored data that does not describe a valid order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("inconsistent order: {} with {filled} of {quantity} filled", .state.as_str())]
+#[error("inconsistent order: {} with {filled} of {quantity} filled", .state.name())]
 pub struct InvariantViolation {
     state: OrderState,
     filled: u64,
@@ -418,11 +405,14 @@ mod tests {
         }
     }
 
-    /// The wire names are a contract with every client and every stored row.
+    /// The wire names and storage codes are a contract with every client and every stored
+    /// row: `lifecycle!` writes them, and this test holds them still.
     #[test]
-    fn wire_names_are_stable() {
-        let names: Vec<&str> = OrderState::ALL.iter().map(|state| state.as_str()).collect();
+    fn wire_names_and_codes_are_stable() {
+        let names: Vec<&str> = OrderState::ALL.iter().map(|state| state.name()).collect();
         assert_eq!(names, ["open", "partially_filled", "filled", "cancelled"]);
+        let codes: Vec<u8> = OrderState::ALL.iter().map(|state| state.code()).collect();
+        assert_eq!(codes, [0, 1, 2, 3]);
     }
 
     #[test]
