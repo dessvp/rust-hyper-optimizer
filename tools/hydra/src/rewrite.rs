@@ -2472,8 +2472,16 @@ fn find_all(
         )
         .filter(|used| *used > 0);
         if let Some(used) = found {
+            // One name or literal for another (`req1 ==>> first_request`) means the same in
+            // every place an operand stands; after `.` or `::` the word is another thing's
+            // (a field, a path segment), so not this name at all.
+            let atom = is_atom_swap(pattern, replacement);
+            if atom && after_dot_or_path(tokens, at) {
+                at = at.saturating_add(1);
+                continue;
+            }
             // A statement or an item is whole by its keyword; no precedence applies to it.
-            let alone = if is_statement(pattern) {
+            let alone = if atom || is_statement(pattern) {
                 true
             } else if is_type_like(pattern) {
                 stands_alone_as_type(tokens, at, used)
@@ -2518,6 +2526,22 @@ fn find_all(
         }
         at = at.saturating_add(1);
     }
+}
+
+/// A rule of one identifier or literal to one identifier or literal.
+fn is_atom_swap(pattern: &[Pat], replacement: &str) -> bool {
+    let text = replacement.trim();
+    matches!(pattern, [Pat::Word(_) | Pat::Literal(_)])
+        && (syn::parse_str::<syn::Ident>(text).is_ok() || syn::parse_str::<syn::Lit>(text).is_ok())
+}
+
+/// Whether the token at `at` follows a `.` or a `::`: a field, a method or a path segment.
+fn after_dot_or_path(tokens: &[Tok], at: usize) -> bool {
+    at.checked_sub(1)
+        .and_then(|prev| tokens.get(prev))
+        .is_some_and(
+            |tok| matches!(&tok.tree, TokenTree::Punct(p) if matches!(p.as_char(), '.' | ':')),
+        )
 }
 
 /// The leading whitespace of the line holding byte `at`.
@@ -2579,6 +2603,32 @@ fn hole_mode(pattern: &[Pat]) -> Hole {
     } else {
         Hole::Operand
     }
+}
+
+/// How many tokens from the start stay inside one `<…>`: up to the `>` that closes it.
+fn generics_run(tokens: &[Tok]) -> usize {
+    let mut depth = 0_usize;
+    let mut arrow = false;
+    for (at, tok) in tokens.iter().enumerate() {
+        // The `>` of a `->` (`F: Fn() -> u8`) closes nothing.
+        let after_minus = std::mem::replace(
+            &mut arrow,
+            matches!(&tok.tree, TokenTree::Punct(p) if p.as_char() == '-' && p.spacing() == proc_macro2::Spacing::Joint),
+        );
+        match &tok.tree {
+            TokenTree::Punct(p) if p.as_char() == '>' && after_minus => {}
+            TokenTree::Punct(p) if p.as_char() == '<' => depth = depth.saturating_add(1),
+            TokenTree::Punct(p) if p.as_char() == '>' && depth == 0 => return at,
+            TokenTree::Punct(p) if p.as_char() == '>' => depth = depth.saturating_sub(1),
+            TokenTree::Punct(p) if p.as_char() == ';' => return 0,
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => return 0,
+            TokenTree::Punct(_)
+            | TokenTree::Group(_)
+            | TokenTree::Ident(_)
+            | TokenTree::Literal(_) => {}
+        }
+    }
+    0
 }
 
 /// How many tokens from the start form one type: names, paths, references, lifetimes, tuples
@@ -2952,55 +3002,61 @@ fn matches(
     };
     match first {
         Pat::Hole(name) => {
-            let lengths: Vec<usize> = if mode == Hole::Run {
-                // A statement or item rule: a hole takes a run of tokens short of a `;` and of
-                // the first `{…}` (a body), the longest that lets the rest match; the last one
-                // runs to the `;` or through that body.
-                // A `;`, a `,` or a `=>` at this level ends a statement, an argument, an arm.
-                let to_semi = tokens
-                    .iter()
-                    .enumerate()
-                    .position(|(at, tok)| match &tok.tree {
-                        TokenTree::Punct(p) if matches!(p.as_char(), ';' | ',') => true,
-                        TokenTree::Punct(p) if p.as_char() == '=' => {
-                            matches!(
-                                tokens.get(at.saturating_add(1)).map(|next| &next.tree),
-                                Some(TokenTree::Punct(next)) if next.as_char() == '>'
-                            ) && p.spacing() == proc_macro2::Spacing::Joint
-                        }
-                        TokenTree::Punct(_)
-                        | TokenTree::Group(_)
-                        | TokenTree::Ident(_)
-                        | TokenTree::Literal(_) => false,
-                    })
-                    .unwrap_or(tokens.len());
-                let body = tokens.iter().take(to_semi).position(|tok| {
+            let lengths: Vec<usize> =
+                if mode != Hole::Operand && matches!(rest.first(), Some(Pat::Punct('>'))) {
+                    // The rule puts the hole between `<` and `>` (`fn $f<$g>(…)`): it takes the
+                    // generics to their matching `>`, commas and nested `<…>` and all.
+                    let len = generics_run(tokens);
+                    (len > 0).then_some(len).into_iter().collect()
+                } else if mode == Hole::Run {
+                    // A statement or item rule: a hole takes a run of tokens short of a `;` and of
+                    // the first `{…}` (a body), the longest that lets the rest match; the last one
+                    // runs to the `;` or through that body.
+                    // A `;`, a `,` or a `=>` at this level ends a statement, an argument, an arm.
+                    let to_semi = tokens
+                        .iter()
+                        .enumerate()
+                        .position(|(at, tok)| match &tok.tree {
+                            TokenTree::Punct(p) if matches!(p.as_char(), ';' | ',') => true,
+                            TokenTree::Punct(p) if p.as_char() == '=' => {
+                                matches!(
+                                    tokens.get(at.saturating_add(1)).map(|next| &next.tree),
+                                    Some(TokenTree::Punct(next)) if next.as_char() == '>'
+                                ) && p.spacing() == proc_macro2::Spacing::Joint
+                            }
+                            TokenTree::Punct(_)
+                            | TokenTree::Group(_)
+                            | TokenTree::Ident(_)
+                            | TokenTree::Literal(_) => false,
+                        })
+                        .unwrap_or(tokens.len());
+                    let body = tokens.iter().take(to_semi).position(|tok| {
                     matches!(&tok.tree, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace)
                 });
-                if rest.is_empty() {
-                    let len = body.map_or(to_semi, |at| at.saturating_add(1));
-                    (len > 0).then_some(len).into_iter().collect()
+                    if rest.is_empty() {
+                        let len = body.map_or(to_semi, |at| at.saturating_add(1));
+                        (len > 0).then_some(len).into_iter().collect()
+                    } else {
+                        let longest = body.map_or(to_semi, |at| at.max(1));
+                        (1..=longest).rev().collect()
+                    }
                 } else {
-                    let longest = body.map_or(to_semi, |at| at.max(1));
-                    (1..=longest).rev().collect()
-                }
-            } else {
-                // An operand only: the run stops at the first token an operand cannot
-                // contain; a `{…}` block is an operand of its own.
-                let longest = match tokens.first().map(|tok| &tok.tree) {
-                    Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => 1,
-                    // In a type rule a hole is a whole type, generics and all (`Vec<Token>`).
-                    _ if mode == Hole::Type => type_run(tokens),
-                    _ => operand_run(tokens),
+                    // An operand only: the run stops at the first token an operand cannot
+                    // contain; a `{…}` block is an operand of its own.
+                    let longest = match tokens.first().map(|tok| &tok.tree) {
+                        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => 1,
+                        // In a type rule a hole is a whole type, generics and all (`Vec<Token>`).
+                        _ if mode == Hole::Type => type_run(tokens),
+                        _ => operand_run(tokens),
+                    };
+                    // At the end of the pattern the whole operand; inside it the shortest run that
+                    // lets the rest match. A repeated name must match the same text.
+                    if rest.is_empty() {
+                        (longest > 0).then_some(longest).into_iter().collect()
+                    } else {
+                        (1..=longest).collect()
+                    }
                 };
-                // At the end of the pattern the whole operand; inside it the shortest run that
-                // lets the rest match. A repeated name must match the same text.
-                if rest.is_empty() {
-                    (longest > 0).then_some(longest).into_iter().collect()
-                } else {
-                    (1..=longest).collect()
-                }
-            };
             for len in lengths {
                 let (Some(head), Some(last)) = (tokens.first(), tokens.get(len.saturating_sub(1)))
                 else {
@@ -3168,8 +3224,16 @@ fn fill(replacement: &str, bound: &BTreeMap<String, (usize, usize)>, source: &st
         let name = after.get(..len).unwrap_or("");
         match bound.get(name).and_then(|(s, e)| source.get(*s..*e)) {
             Some(text) if !name.is_empty() => {
+                // A body bound with its own line breaks (`{ $b }` over a multi-line block) keeps
+                // them: the rule's spaces beside it would trail a line or push the `}` over.
+                let mut rest_after = after.get(len..).unwrap_or("");
+                if text.trim_start_matches([' ', '\t']).starts_with('\n') {
+                    out.truncate(out.trim_end_matches([' ', '\t']).len());
+                }
+                if text.trim_end_matches([' ', '\t']).ends_with('\n') {
+                    rest_after = rest_after.trim_start_matches([' ', '\t']);
+                }
                 // `usize::from($a)` with `$a` = `(x >> 3)`: one pair of parentheses is enough.
-                let rest_after = after.get(len..).unwrap_or("");
                 let inside_call = out.ends_with('(') && rest_after.starts_with(')');
                 // A text with an operator of its own (`a + b`, bound by a statement rule) next to
                 // a method, `?`, an index or an operator keeps its meaning only in parentheses.
@@ -3187,13 +3251,14 @@ fn fill(replacement: &str, bound: &BTreeMap<String, (usize, usize)>, source: &st
                 } else {
                     out.push_str(text);
                 }
+                rest = rest_after;
             }
             Some(_) | None => {
                 out.push('$');
                 out.push_str(name);
+                rest = after.get(len..).unwrap_or("");
             }
         }
-        rest = after.get(len..).unwrap_or("");
     }
     out.push_str(rest);
     out
@@ -3268,6 +3333,27 @@ mod tests {
         assert_eq!(
             apply("old($a) ==>> {\n    let y = $a;\n    y\n}", source),
             "fn f() {\n        let x = {\n            let y = 1;\n            y\n        };\n}\n"
+        );
+    }
+
+    #[test]
+    fn a_hole_between_angle_brackets_takes_the_generics_and_a_body_keeps_its_lines() {
+        let source = "impl L {\n    pub fn with_name<N: Into<Cow<'static, str>>>(mut self, name: N) -> Self {\n        self.n = name.into();\n        self\n    }\n}\n";
+        assert_eq!(
+            apply(
+                "pub fn $f<$g>($a) -> Self { $b } ==>> #[must_use]\npub fn $f<$g>($a) -> Self { $b }",
+                source
+            ),
+            "impl L {\n    #[must_use]\n    pub fn with_name<N: Into<Cow<'static, str>>>(mut self, name: N) -> Self {\n        self.n = name.into();\n        self\n    }\n}\n"
+        );
+    }
+
+    #[test]
+    fn one_name_for_another_is_renamed_everywhere_it_stands_but_not_after_a_dot() {
+        let source = "fn f() { let req1 = g(); h(&req1, req1.len(), x.req1); }\n";
+        assert_eq!(
+            apply("req1 ==>> first", source),
+            "fn f() { let first = g(); h(&first, first.len(), x.req1); }\n"
         );
     }
 

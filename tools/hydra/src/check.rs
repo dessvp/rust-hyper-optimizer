@@ -524,6 +524,8 @@ fn shapes(
                 "no {lint} problem {}{} {}",
                 match scope {
                     Scope::Changed(_) => "anywhere in the code".to_owned(),
+                    Scope::Path(prefix) if prefix.is_empty() =>
+                        String::from("in the whole repository"),
                     Scope::Path(prefix) => format!("under {prefix}"),
                     Scope::Item(span) => format!("in {}", span.path),
                 },
@@ -568,8 +570,8 @@ fn shapes(
     Ok(Report { text: out, code: 1 })
 }
 
-/// The edits clippy suggests for one lint, by its exact name, at every place it fires: only
-/// confident ones (machine-applicable or maybe-incorrect) the kit allows.
+/// The edits clippy suggests for one lint, by its exact name, at every place it fires: whole
+/// texts (no placeholder) that the kit allows.
 /// Clippy's usable suggestions for one lint, and at how many places the lint fires.
 pub(crate) fn suggested_edits(repo: &Path, lint: &str) -> Result<(Vec<Suggested>, usize)> {
     let state = crate::state::dir_for(repo)?;
@@ -927,7 +929,7 @@ fn own_span<'a>(span: &'a Value, repo: &Path) -> Option<&'a Value> {
     None
 }
 
-/// The compiler's first suggestion it marks machine-applicable or maybe-incorrect, every edit of
+/// The compiler's first whole suggestion, every edit of
 /// it: one alternative, never a mix. Placeholder suggestions (`/* Type */`) are not fixes.
 fn suggested(message: &Value, repo: &Path) -> Vec<Suggested> {
     let children = message.get("children").and_then(Value::as_array);
@@ -953,11 +955,14 @@ fn suggested(message: &Value, repo: &Path) -> Vec<Suggested> {
         if defeats {
             continue; // the gate forbids what it would write: never offered, never accepted
         }
+        // Clippy marks many whole, exact texts `Unspecified` (`Id::default()`, `Arc::clone(&x)`)
+        // or `HasPlaceholders` with none in them (`ok_or_else(|| anyhow!(…))`). A rewrite
+        // compiles, tests and rolls back what breaks, so a text is usable unless it holds a
+        // placeholder for a human to fill.
         let confident = spans.iter().all(|span| {
-            matches!(
-                span.get("suggestion_applicability").and_then(Value::as_str),
-                Some("MachineApplicable" | "MaybeIncorrect")
-            )
+            span.get("suggested_replacement")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !has_placeholder(text))
         });
         if !confident {
             continue;
@@ -983,6 +988,34 @@ fn suggested(message: &Value, repo: &Path) -> Vec<Suggested> {
         }
     }
     Vec::new()
+}
+
+/// Where a check looked, in words: `in <item>`, `under <path>`, `in changed files`.
+fn scope_label(scope: &Scope) -> String {
+    match scope {
+        Scope::Item(span) => format!("in {}", span.label),
+        Scope::Path(prefix) if prefix.is_empty() => String::from("in the whole repository"),
+        Scope::Path(prefix) => format!("under {prefix}"),
+        Scope::Changed(_) => String::from("in changed files"),
+    }
+}
+
+/// How the footer names the problems it does not list: when nothing changed and some are
+/// elsewhere, how to see them.
+fn not_listed(elsewhere: usize, listed: usize) -> &'static str {
+    if elsewhere == 0 || listed > 0 {
+        "not listed"
+    } else {
+        "not listed; path=. lists them, lint=<name> shapes=true groups one lint into rules"
+    }
+}
+
+/// A suggestion a human must finish: `/* Type */`, `/* … */`, `..` in a body, `todo!()`.
+fn has_placeholder(text: &str) -> bool {
+    text.contains("/*")
+        || text.contains("todo!")
+        || text.contains("unimplemented!")
+        || text.contains("{ .. }")
 }
 
 /// The first suggested replacement among the message's children.
@@ -1054,7 +1087,7 @@ fn report(
         // Every lint here, to choose the next one to burn down; with one asked for, the summary
         // line counts it and this would only be noise.
         if focus.lint.is_none() {
-            lines.push(format!("under {prefix}: {}", per_lint(&in_path)));
+            lines.push(format!("{}: {}", scope_label(scope), per_lint(&in_path)));
         }
     }
     let (mut mine, others): (Vec<&Problem>, Vec<&Problem>) = warnings
@@ -1070,11 +1103,7 @@ fn report(
             lines.push(line.to_owned());
         }
     }
-    let where_ = match scope {
-        Scope::Item(span) => format!("in {}", span.label),
-        Scope::Path(prefix) => format!("under {prefix}"),
-        Scope::Changed(_) => String::from("in changed files"),
-    };
+    let where_ = scope_label(scope);
     // Outside the changed items, the changed files' problems are counted, not listed: the
     // change did not write them, and listing them costs more than it tells.
     let mut around: Vec<&Problem> = Vec::new();
@@ -1126,11 +1155,12 @@ fn report(
         .sum::<usize>()
         .div_ceil(4);
     lines.push(format!(
-        "check: {} compile errors, {} {}problems {where_}{more}, {} elsewhere (not listed), {} ~{tokens} tokens",
+        "check: {} compile errors, {} {}problems {where_}{more}, {} elsewhere ({}), {} ~{tokens} tokens",
         errors.len().saturating_add(parsed.errors.len()),
         mine.len().saturating_add(around.len()),
         focus.lint.as_deref().map_or_else(|| "lint ".to_owned(), |lint| format!("{lint} ")),
         others.len(),
+        not_listed(others.len(), mine.len().saturating_add(around.len())),
         elapsed(started)
     ));
     let code = u8::from(
@@ -1506,6 +1536,22 @@ mod tests {
 
     use super::*;
     use crate::testutil::{git, temp_dir};
+
+    #[test]
+    fn a_whole_suggestion_is_usable_whatever_clippy_marks_it_and_a_placeholder_is_not() {
+        let message = |text: &str, how: &str| -> serde_json::Value {
+            serde_json::json!({"children": [{"spans": [{"file_name": "src/a.rs", "byte_start": 4, "byte_end": 22, "suggested_replacement": text, "suggestion_applicability": how}]}]})
+        };
+        let repo = std::path::Path::new("/r");
+        let found = super::suggested(&message("Id::default()", "Unspecified"), repo);
+        assert_eq!(
+            found.first().map(|edit| edit.text.as_str()),
+            Some("Id::default()")
+        );
+        let placeholder =
+            super::suggested(&message("let x: /* Type */ = y;", "HasPlaceholders"), repo);
+        assert_eq!(placeholder.first().map(|edit| edit.text.as_str()), None);
+    }
 
     const WARNING: &str = r#"{"reason":"compiler-message","message":{"message":"used `unwrap()` on an `Option` value\nmore","code":{"code":"clippy::unwrap_used"},"level":"warning","spans":[{"file_name":"src/a.rs","line_start":3,"column_start":7,"is_primary":true}],"children":[{"spans":[{"suggested_replacement":"x?"}]}],"rendered":"w"}}"#;
     const ERROR: &str = r#"{"reason":"compiler-message","message":{"message":"boom","code":null,"level":"error","spans":[],"children":[],"rendered":"error: boom\n --> src/a.rs:1:1\n"}}"#;
