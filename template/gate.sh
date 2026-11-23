@@ -29,11 +29,12 @@ MODE="${1:-full}"
 [ "${CI:-}" = "true" ] && [ "$MODE" = "full" ] && MODE=ci
 
 # ── Pinned tool versions (part of the locked policy) ─────────────────────────
-DENY_VERSION=0.22.0
+DENY_VERSION=0.20.2
 SQLX_CLI_VERSION=0.9.1
 FUZZ_VERSION=0.13.2
 KANI_VERSION=0.68.0
 MUTANTS_VERSION=27.1.0
+MACHETE_VERSION=0.10.1
 # Kani proofs live in `mod proofs` under cfg(kani): ordinary tests never compile them, so a
 # mutant there says nothing about the tests.
 MUTANTS_EXCLUDE='\bproofs::'
@@ -357,6 +358,55 @@ $owned"
         return
     fi
     ok "arch ok"
+}
+
+# ── dependencies: nothing declared and unused ────────────────────────────────
+# Cargo's own lints for this (unused_dependencies, unused_workspace_dependencies in
+# [workspace.lints.cargo]) exist only from Cargo 1.100: the pinned Cargo does not read that
+# table, so the same two rules are held here. Drop this step when the pin reaches 1.100.
+# A dependency used in a way a source scan cannot see is named in the crate's manifest,
+# under [package.metadata.cargo-machete] ignored = ["name"]; each one is listed with the
+# escapes at the end of a run.
+have_machete() { cargo-machete --version 2>/dev/null | grep -qx "$MACHETE_VERSION"; }
+
+step_deps() {
+    [ -f "$TMP/meta.json" ] || return 0
+    local bad="" key used out code
+    # A [workspace.dependencies] entry that no crate inherits.
+    used="$(jq -r '.packages[].dependencies[] | (.rename // .name)' "$TMP/meta.json" | sort -u)"
+    for key in $(awk '/^\[/ { on = ($0 ~ /^\[workspace\.dependencies\][[:space:]]*$/); next }
+                      on && /^[A-Za-z0-9_-]+[[:space:]]*[.=]/ { sub(/[[:space:]]*[.=].*/, ""); print }' Cargo.toml | sort -u); do
+        printf '%s\n' "$used" | grep -qxF -- "$key" || bad="$bad
+unused workspace dependency \`$key\`: no crate inherits it; remove it from [workspace.dependencies]"
+    done
+    if have_machete; then
+        # Agent worktrees under .claude/ are checkouts of their own, and docs/ holds the
+        # reference pages: neither is this workspace. The tool refuses a path that is absent.
+        set -- --with-metadata --skip-target-dir
+        for key in .claude docs; do
+            [ -d "$key" ] && set -- "$@" --skip "$key"
+        done
+        out="$(cargo-machete "$@" . 2>&1)" && code=0 || code=$?
+        case "$code" in
+            0) ;;
+            1) bad="$bad
+$(printf '%s\n' "$out" | awk '/ -- .*Cargo\.toml:$/ { crate = $1; next }
+                               crate != "" && /^[[:space:]]+[A-Za-z0-9_-]+$/ { gsub(/[[:space:]]/, ""); print "unused dependency `" $0 "` in " crate ": remove it from the Cargo.toml of that crate" }
+                               /^$/ { crate = "" }')" ;;
+            *) bad="$bad
+the unused-dependency check could not run:
+$(printf '%s\n' "$out" | tail -5)" ;;
+        esac
+    fi
+    if [ -n "$bad" ]; then
+        section "deps"
+        echo "$bad" | sed '/^$/d'
+        echo "Every declared dependency is used: an unused one is build time, audit surface and a supply-chain risk for nothing."
+        fail deps
+        return
+    fi
+    have_machete || { skip deps "cargo-machete $MACHETE_VERSION"; return; }
+    ok "deps ok"
 }
 
 # ── database (only when ./migrations exists) ─────────────────────────────────
@@ -866,6 +916,9 @@ report_escapes() {
     # A mutation skip is an escape too: the code under it is not held to its tests.
     n="$(sources | xargs -0 grep -En 'mutants::skip' 2>/dev/null | wc -l | tr -d ' ')"
     [ "$n" -gt 0 ] && echo "mutation skips: $n" && sources | xargs -0 grep -En 'mutants::skip' 2>/dev/null | head -20
+    # A dependency excused from the unused-dependency check is an escape too.
+    n="$(tracked -name 'Cargo.toml' | xargs -0 grep -l 'package\.metadata\.cargo-machete' 2>/dev/null | wc -l | tr -d ' ')"
+    [ "$n" -gt 0 ] && echo "unused-dependency exceptions: in $n manifest(s)" && tracked -name 'Cargo.toml' | xargs -0 grep -n -A3 'package\.metadata\.cargo-machete' 2>/dev/null | head -20
     n="$(tracked -name '*.rs' -o -name '*.sql' -o -name 'Cargo.toml' | xargs -0 grep -l 'kit:example' 2>/dev/null | wc -l | tr -d ' ')"
     [ "$n" -gt 0 ] && echo "note: the template's example slice is still present in $n file(s) (marked kit:example)"
     return 0
@@ -881,6 +934,7 @@ doctor() {
     row "cargo-kani $KANI_VERSION" "cargo kani --version" "./gate.sh setup"
     row "cargo-fuzz $FUZZ_VERSION" "have cargo-fuzz" "./gate.sh setup"
     row "cargo-mutants $MUTANTS_VERSION" "have cargo-mutants" "./gate.sh setup"
+    row "cargo-machete $MACHETE_VERSION" "have_machete" "./gate.sh setup"
     row "$NIGHTLY (fuzz)" "rustup toolchain list | grep -q '^$NIGHTLY'" "./gate.sh setup"
     row "miri on $NIGHTLY (only for unsafe code)" "miri_ready" "./gate.sh setup"
     echo "tools directory: $TOOLS/bin"
@@ -892,6 +946,7 @@ setup() {
     have_sqlx || cargo install --locked --root "$TOOLS" "sqlx-cli@$SQLX_CLI_VERSION" --no-default-features --features rustls,postgres || return 1
     have cargo-fuzz || cargo install --locked --root "$TOOLS" "cargo-fuzz@$FUZZ_VERSION" || return 1
     have cargo-mutants || cargo install --locked --root "$TOOLS" "cargo-mutants@$MUTANTS_VERSION" || return 1
+    have_machete || cargo install --locked --root "$TOOLS" "cargo-machete@$MACHETE_VERSION" || return 1
     cargo kani --version >/dev/null 2>&1 || { cargo install --locked --root "$TOOLS" "kani-verifier@$KANI_VERSION" && cargo kani setup; } || return 1
     rustup toolchain install "$NIGHTLY" --profile minimal --component miri --component rust-src || return 1
     doctor
@@ -947,6 +1002,7 @@ echo "$$" >"$RUN_LOCK"
 
 step_policy
 step_arch
+[ "$STOP" -eq 0 ] && step_deps
 if [ "$MODE" = "arch" ]; then
     # No build, no stamp: this answers "does the design hold" and nothing else.
     if [ -z "$FAILED" ]; then

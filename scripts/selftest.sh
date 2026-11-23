@@ -116,7 +116,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.99.1"
 publish = false
 
 [workspace.dependencies]
@@ -146,6 +146,10 @@ EOF
     catalog | sed -n 's/^\([a-z0-9_-]*\) = .*/\1.workspace = true/p'
     # The kit's own bricks, used by the snippets that show them.
     echo "lifecycle = { path = \"$KIT/bricks/lifecycle\" }"
+    # The probe depends on the whole catalog on purpose, used by a snippet or not: its
+    # dependencies are excused from the gate's unused-dependency check by name.
+    printf '\n[package.metadata.cargo-machete]\nignored = [%s]\n' \
+        "$(catalog | sed -n 's/^\([a-z0-9_-]*\) = .*/"\1"/p' | paste -sd, -)"
 } >"$P/crates/probe/Cargo.toml"
 
 {

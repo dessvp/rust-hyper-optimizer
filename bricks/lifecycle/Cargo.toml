@@ -2,7 +2,7 @@
 name = "lifecycle"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.99.1"
 publish = false
 description = "A lifecycle table in, a total state machine out: no dependencies, no wildcard, checked at compile time."
 

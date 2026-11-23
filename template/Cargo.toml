@@ -6,7 +6,7 @@ exclude = ["fuzz"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.99.1"
 publish = false
 
 # Only crates that a member actually uses live here (cargo denies unused entries). A line

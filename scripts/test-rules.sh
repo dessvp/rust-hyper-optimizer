@@ -109,6 +109,28 @@ expect "the domain crate may borrow" pass
 restore
 expect "restored, it passes again" pass
 
+# ── dependencies: declared means used ────────────────────────────────────────
+# Cargo's own lints for these rules start at Cargo 1.100; the gate holds them itself.
+cp Cargo.toml "$W/root-manifest.keep"
+cp crates/domain/Cargo.toml "$W/domain-manifest.keep"
+restore_manifests() { cp "$W/root-manifest.keep" Cargo.toml; cp "$W/domain-manifest.keep" crates/domain/Cargo.toml; }
+if PATH="$HOME/.cargo/gate-tools/bin:$PATH" command -v cargo-machete >/dev/null 2>&1; then
+    awk '{ print } /^\[dependencies\]$/ { print "itoa = \"1\"" }' "$W/domain-manifest.keep" >crates/domain/Cargo.toml
+    expect "a dependency no source file uses" fail 'unused dependency `itoa` in domain'
+    printf '\n[package.metadata.cargo-machete]\nignored = ["itoa"]\n' >>crates/domain/Cargo.toml
+    expect "a dependency excused in its manifest is let through" pass
+    restore_manifests
+else
+    echo "note: cargo-machete is not installed, so the unused-dependency check was skipped"
+fi
+awk '{ print } /^\[workspace\.dependencies\]$/ { print "ryu = \"1\"" }' "$W/root-manifest.keep" >Cargo.toml
+expect "a workspace dependency no crate inherits" fail 'unused workspace dependency `ryu`'
+restore_manifests
+awk '/^\[lints\]$/ { skip = 1; next } skip && /^workspace *= *true$/ { skip = 0; next } { skip = 0; print }' "$W/domain-manifest.keep" >crates/domain/Cargo.toml
+expect "a crate that does not inherit the workspace lints" fail "must inherit the workspace lints"
+restore_manifests
+expect "restored, it passes again" pass
+
 # ── the full gate refuses it too ─────────────────────────────────────────────
 printf '\n/// A view.\npub struct View<'"'"'a>(pub &'"'"'a str);\n' >>"$ADAPTERS"
 out="$(GATE_NO_FIX=1 ./gate.sh fast 2>&1)"

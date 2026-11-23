@@ -116,14 +116,16 @@ advisories, superseded crates banned).
 ## How the code is checked and proven
 
 `./gate.sh` runs every step below, and `GATE PASS` means all of them passed. The tools are
-pinned: rustc 1.100.0 with clippy and rustfmt from `rust-toolchain.toml`; cargo-deny 0.22.0,
-sqlx-cli 0.9.1, cargo-fuzz 0.13.2, Kani 0.68.0 and cargo-mutants 27.1.0 are installed by
+pinned: rustc 1.99.1 with clippy and rustfmt from `rust-toolchain.toml`; cargo-deny 0.20.2,
+sqlx-cli 0.9.1, cargo-fuzz 0.13.2, Kani 0.68.0, cargo-mutants 27.1.0 and cargo-machete 0.10.1
+are installed by
 `./gate.sh setup` into `~/.cargo/gate-tools`; fuzzing and miri run on nightly-2026-08-21.
 
 | Step | What it proves |
 |---|---|
 | policy | the lints, `clippy.toml`, `deny.toml`, the toolchain and the gate itself are exactly as locked |
 | arch | each crate keeps to its role; a domain state machine names its pattern and why; a hand-written `transition` has a Kani proof; only crates declared audited lower `unsafe_code` |
+| deps | every declared dependency is used: none unused in a crate, none in `[workspace.dependencies]` that no crate inherits |
 | lint | clippy at the kit's levels: no panics, casts, unchecked arithmetic or `#[allow]`; every banned API named with its replacement (an adopted repository burns a ratchet down instead) |
 | test | unit, property, HTTP and race tests, and doc tests |
 | db | every query path against a real Postgres 17, and `.sqlx` refreshed from the live schema |
@@ -940,7 +942,7 @@ differs is listed here.
 | Lints apply to tests as written | Panic/cast/arithmetic family relaxed for tests, benches, examples (and only there) | As written, any test containing `unwrap()` or `as` fails `clippy --all-targets -D warnings` |
 | Four cast lints | Those four plus `as_conversions` | The spec says "zero `as` casts"; the four lints miss cases such as `usize as u64` |
 | — | Added: `unreachable`, `string_slice`, `panic_in_result_fn`, `unwrap_in_result`, `exit`, `allow_attributes`(+`_without_reason`), `let_underscore_must_use`, `undocumented_unsafe_blocks`, `clone_on_ref_ptr`, `pedantic` (three noisy lints allowed), three perf lints | Close the remaining panic paths, make escapes explicit, and catch what a reviewer would |
-| — | Cargo lints: unused dependencies, unused workspace dependencies, lint inheritance | Built into Cargo 1.100; replaces separate tools |
+| — | Unused dependencies, unused workspace dependencies, lint inheritance | Cargo's own lints for these start at Cargo 1.100, and the pin is 1.99.1 (the version the team's pipelines run). Until the pin moves, the gate holds them itself: its `deps` step (cargo-machete for a crate's dependencies, a manifest check for the workspace's) and the `arch` step (lint inheritance). The `[workspace.lints.cargo]` table stays in `Cargo.toml` for that day; Cargo 1.99 prints "unused manifest key" for it |
 | `cargo audit && cargo deny check` | `cargo deny check` | cargo-deny checks the same advisory database plus bans, licenses and sources |
 | `RUSTFLAGS="-C target-cpu=native"` | `x86-64-v3` per target in `.cargo/config.toml` | `native` produces binaries that crash on any older CPU in the fleet |
 | "Order struct fields largest to smallest" | Compile-time size assertions | rustc already reorders fields of ordinary structs; hand-ordering only matters for `repr(C)` |
@@ -964,7 +966,9 @@ run the service under a supervisor.
 
 ## Verified, and not
 
-Run on macOS (Apple silicon) with Rust 1.100.0 on 2026-11-20, unless a line says otherwise:
+Run on macOS (Apple silicon) with Rust 1.100.0 on 2026-11-20, unless a line says otherwise.
+The pins were then moved to Rust 1.99.1 and cargo-deny 0.20.2, and the `deps` step added;
+`scripts/selftest.sh --full` was run again on 2026-11-23 with those:
 
 - **The lean kit** (2026-11-22): `scripts/selftest.sh` passes on the kit without hydra:
   enforcement 192, update 72, rules 20 (with the new Kani rule: a hand-written `transition`
