@@ -243,6 +243,7 @@ if command -v jq >/dev/null 2>&1; then
     GUARD="$KIT/hooks/rust-guard.sh"
     F="$W/hooked"
     scaffold "$F"
+    "$KIT/scripts/kit.sh" enable "$F" >/dev/null # the guard applies only where it is enabled
     printf '# Working rules\n\nThe rules as an earlier kit shipped them.\n' >"$F/AGENTS.md"
     printf 'rules %s\n' "$(cksum <"$F/AGENTS.md" | awk '{ print $1 "-" $2 }')" >>"$F/docs/rust-kit/VERSION"
     (cd "$F" && printf '%s full %s\n%s\n' "$(./gate.sh fingerprint)" "2026-01-01T00:00:00Z" "GATE PASS · test" >.gate-pass)
