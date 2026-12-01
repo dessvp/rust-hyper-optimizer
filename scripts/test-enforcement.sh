@@ -471,6 +471,54 @@ is "disabling it from inside a worktree removes that one entry" sh -c "'$KITSH' 
 wt_new="$("$KIT/scripts/new-project.sh" "$WT/fresh" --name fresh --kind lib 2>&1)"
 is "scaffolding into a folder of a worktree installs no backstop and sets no hooks path" sh -c "[ -x '$WT/fresh/gate.sh' ] && [ ! -e '$WT/fresh/.githooks' ] && [ ! -e '$WT/.githooks' ] && [ ! -e '$WT/.claude' ] && [ -z \"\$(git -C '$WT' config --get core.hooksPath)\" ] && printf '%s' \"\$1\" | grep -q 'NOT installed'" _ "$wt_new"
 quiet "and that new folder is not enforced until it is enabled" pre "$(edit "$WT/fresh/clippy.toml" "$WT/fresh" Write w7)"
+# The same names inside and outside the enabled folder: a repository keeps old crates at its
+# top (servers/…) and gets a new workspace folder (here "stack") whose member crates carry
+# the same names. Only the workspace folder is enabled; a folder that merely starts with
+# its name is not it. Checked in the main checkout and in a worktree.
+SH="$O/shape"
+mkdir -p "$SH"
+git -C "$SH" init -q
+for c in mcp-zephyr mcp-trino stack-old; do
+    mkdir -p "$SH/$c/src"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\npublish = false\n' "$c" >"$SH/$c/Cargo.toml"
+    echo 'pub fn old() {}' >"$SH/$c/src/lib.rs"
+done
+"$KITSH" enable "$SH/stack" >/dev/null
+"$KIT/scripts/new-project.sh" "$SH/stack" --name stack --kind lib >/dev/null 2>&1 || echo "FAIL  could not scaffold the workspace folder"
+for c in mcp-kit mcp-zephyr mcp-trino; do
+    mkdir -p "$SH/stack/$c/src"
+    printf '[package]\nname = "%s"\nversion.workspace = true\nedition.workspace = true\n\n[lints]\nworkspace = true\n' "$c" >"$SH/stack/$c/Cargo.toml"
+    echo 'pub fn new() {}' >"$SH/stack/$c/src/lib.rs"
+done
+git -C "$SH" add -A
+git -C "$SH" -c user.name=t -c user.email=t@example.invalid commit -q -m "old crates at the top, the new workspace in a folder"
+git -C "$SH" worktree add -q -b shape-wt "$SH/.claude/worktrees/agent" 2>/dev/null
+is "scaffolding the workspace folder left the repository's git alone" sh -c "[ -z \"\$(git -C '$SH' config --get core.hooksPath)\" ] && [ ! -e '$SH/.githooks' ] && [ ! -e '$SH/stack/.githooks' ] && [ ! -e '$SH/stack/.git' ]"
+n=0
+for top in "$SH" "$SH/.claude/worktrees/agent"; do
+    n=$((n + 1))
+    check "the workspace folder is enforced: policy ($top)" "deny:locked gate policy" "$(run pre "$(edit "$top/stack/clippy.toml" "$top" Write "sh$n")")"
+    check "a session in a member crate is told the contract" "context:under the rust-hyper-optimizer gate" "$(run session "$(start "$top/stack/mcp-zephyr" "sh$n")")"
+    check "a member crate's code is edited freely" "allow" "$(run pre "$(edit "$top/stack/mcp-zephyr/src/lib.rs" "$top" Edit "sh$n")")"
+    for c in mcp-zephyr mcp-trino stack-old; do
+        quiet "the crate of the same name at the top is not enforced: session ($c)" session "$(start "$top/$c" "old$n")"
+        quiet "a Rust prompt there" prompt "$(prompt "fix the rust in src/lib.rs, cargo test" "$top/$c" "old$n")"
+        quiet "an edit to its code" pre "$(edit "$top/$c/src/lib.rs" "$top/$c" Edit "old$n")"
+        quiet "the same from the top of the repository" pre "$(edit "$top/$c/src/lib.rs" "$top" Edit "old$n")"
+        quiet "an edit to its Cargo.toml" pre "$(edit "$top/$c/Cargo.toml" "$top" Edit "old$n")"
+        quiet "a build of it" pre "$(bash_call "cd $c && cargo build && cargo test" "$top" "old$n")"
+        quiet "a build of it by its full path" pre "$(bash_call "cargo test --manifest-path \"$top/$c/Cargo.toml\"" "$top" "old$n")"
+        quiet "a Stop after working in it" stop "$(stop "$top/$c" false "old$n")"
+    done
+    check "from a session in the workspace folder, the old crate is still left alone" "allow" "$(run pre "$(edit "$top/mcp-zephyr/src/lib.rs" "$top/stack/mcp-zephyr" Edit "sh$n")")"
+    run pre "$(bash_call "cd stack/mcp-zephyr && cargo add serde" "$top" "mix$n")" >/dev/null
+    echo '// changed in the new crate' >>"$top/stack/mcp-zephyr/src/lib.rs"
+    check "a session at the top that changed the new crate is held at its Stop" "hold" "$(run stop "$(stop "$top" false "mix$n")")"
+    echo '// changed in the old crate' >>"$top/mcp-zephyr/src/lib.rs"
+    quiet "one that changed only the old crate is not" stop "$(stop "$top" false "old$n")"
+done
+"$KITSH" disable "$SH/stack" >/dev/null
+
 "$KITSH" off >/dev/null
 quiet "kit.sh off silences every enabled path: policy" pre "$(edit "$G/clippy.toml" "$G" Write m5)"
 quiet "kit.sh off: session" session "$(start "$G" m5)"
