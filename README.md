@@ -178,7 +178,7 @@ are installed by
 | fuzz | every fuzz target, briefly: parsers and machines never panic on hostile bytes |
 | miri | undefined behaviour in audited `unsafe` code |
 | bench | every benchmark builds; Claude reports the before and after numbers for a hot path |
-| mutants | the domain crates' changed code is mutated, and every mutation must make a test fail |
+| mutants | the domain crates' changed code is mutated, and every mutation must make a test fail. "Changed" is everything since the checkout parted from the default branch (`GATE_BASE` to name another), and only inside the project's folder; `./gate.sh mutants-scope` lists it without building |
 | fmt | formatting |
 
 **How a state machine is chosen.** Claude answers the five questions of
@@ -949,12 +949,14 @@ project's first full gate takes about a minute. Measured on one machine (10 core
 | `scripts/new-project.sh` | Scaffold a project from the template, of one kind (`--kind service|lib|cli|worker|engine`) |
 | `scripts/adopt.sh` | Put an existing repository under the gate, with a ratchet |
 | `scripts/update-project.sh` | Bring an existing project's rules (`AGENTS.md`) and reference pages up to this kit. Never its code or the gate's policy; `--check` only reports |
+| `scripts/eject.sh` | Take the kit out of a project before it is merged where the kit does not go: lists what it would remove, `--apply` does it. The owner's command |
 | `scripts/install-claude.sh` | Register the four hooks in `~/.claude/settings.json` (`--status`, `--uninstall`). Enables nothing by itself |
 | `scripts/kit.sh` | Where the kit applies: `enable <path>`, `disable <path>`, `list`, `off`, `on`. The owner's commands |
 | `scripts/test-enforcement.sh` | The checks of the hooks, the installer and the gate's bookkeeping, run in a sandbox |
 | `scripts/test-backstop.sh` | 12 checks of the pre-push hook against a real bare remote |
 | `scripts/test-rules.sh` | 18 checks that the gate's design rules hold on a scaffold, clean and broken |
 | `scripts/test-update.sh` | The checks of the updater, in a sandbox with a kit history of its own |
+| `scripts/test-eject.sh` | The checks of `eject.sh`: a scaffold, a folder of a larger repository, an adopted crate |
 | `scripts/selftest.sh` | Proves the kit itself: runs every test suite, scaffolds the service with and without Postgres and every other kind, checks each is formatted as scaffolded, runs their gates, compiles and runs every code block in `references/` against every pin in the stack |
 | `evals/` | Three test prompts with pass criteria (new service; harden a sloppy crate; build a feature as merge requests), in the layout `claude plugin eval` reads. Each run is a real, billed agent session |
 
@@ -1042,9 +1044,19 @@ The pins were then moved to Rust 1.99.1 and cargo-deny 0.20.2, and the `deps` st
   writes to the list and its `kit.sh` commands are refused. `new-project.sh` and `adopt.sh`
   in a folder of another repository leave `core.hooksPath` unset and write nothing above
   the folder. A silent hook call costs about 4 ms with nothing enabled and about 15 ms with
-  a list. Not seen live in the desktop app yet, and the full gate has not been run in a
-  project that is a folder of another repository (mutation testing scopes itself with
-  `git diff`, whose paths are relative to the top of the repository).
+  a list. Not seen live in the desktop app yet.
+
+- **A project in a folder of a larger repository, and eject** (2026-12-01): the mutation
+  step diffs with `git diff --relative` against the merge-base with the default branch
+  (the remote's HEAD, then `origin/main`, `origin/master`, `main`, `master`, the tracked
+  branch), so it mutates only Rust changed inside the folder; with no usable base it takes
+  the uncommitted work. `scripts/test-rules.sh` checks the scope without a build, and one
+  real `./gate.sh mutants` run in such a folder printed `mutants ok(5 caught, diff)` with a
+  change outside the folder left alone. The same suite runs `./gate.sh arch` on a workspace
+  of a framework and several servers with declared roles (it passes). `scripts/eject.sh`
+  is tested on a scaffold in its own repository, one in a folder of a larger repository and
+  an adopted crate with files of its own (`scripts/test-eject.sh`). The guard refuses
+  `cargo new` into an enabled folder that does not exist yet.
 
 - **Full gate** on the scaffold with Postgres and on the `--no-pg` scaffold: lint, 25
   tests, 4 database tests against a real Postgres 17, `cargo deny`, the Kani proof, a fuzz

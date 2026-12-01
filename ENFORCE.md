@@ -117,7 +117,35 @@ folder only. Everything they write is inside the folder. **The pre-push backstop
 installed there**, and the scripts say so: git has one hooks path for a repository, and it
 belongs to that repository. So in such a folder the guard also leaves `git push
 --no-verify` and `core.hooksPath` alone. Rust in the rest of the repository is not
-enforced, blocked or mentioned.
+enforced, blocked or mentioned. The gate's mutation step counts only the Rust changed in
+the folder, against the merge-base with the repository's default branch
+(`./gate.sh mutants-scope` shows the base and the files).
+
+A workspace of several crates (a framework and the servers built on it) declares each
+crate's role in its `Cargo.toml` (`[package.metadata.kit] role = "domain"`, `"adapters"`,
+`"app"`); names are free and several crates may share a role. Give every crate with logic
+a role: an undeclared crate is `other`, which none of the layer rules or mutation testing
+reach. A crate that mixes pure logic and I/O is split into a `domain` core and an `app`
+(or `adapters`) crate around it.
+
+### Ejecting the kit before merge
+
+The kit is a development aid. Before the folder is merged where the kit does not go:
+
+```bash
+scripts/eject.sh <project>            # lists what it would remove or change; touches nothing
+scripts/eject.sh <project> --apply    # does it (commit first, so git shows it)
+scripts/kit.sh disable <project>
+```
+
+It removes the gate and its records, the kit's `AGENTS.md` / `CLAUDE.md` and `.claude/`
+hook entries, `docs/rust-kit/`, the pre-push hook (and git's hooks path, in a repository
+of the project's own), the kit's `.gitignore` lines, the `*.kit` copies, the kit's policy
+files (`clippy.toml`, `deny.toml`, `rustfmt.toml`), and the marker comments and
+`[package.metadata.kit]` tables in the code. A file the kit placed and you changed is kept
+and named. `rust-toolchain.toml` and `.cargo/config.toml` are kept unless `--all`; the lint
+and profile tables in `Cargo.toml` and the vendored `crates/lifecycle` are always kept.
+Claude may run the dry run; `--apply` is refused to it.
 
 ## What is enforced, and by what
 
@@ -128,7 +156,7 @@ All of this holds under the enabled paths only.
 | New Rust projects start from the template | `PreToolUse` hook | Writing a `Cargo.toml` or running `cargo new` outside a gated repository is denied, with the `new-project.sh` command to run instead |
 | Existing Rust code is adopted before it is changed | `PreToolUse` hook | Editing a `.rs` file or `Cargo.toml` in a repository without the gate is denied, with the `adopt.sh` command |
 | The gate's policy cannot be weakened | `PreToolUse` hook, and the gate's own checksum | Edits to `gate.sh`, `clippy.toml`, `deny.toml`, the toolchain pin, `.cargo/config.toml`, the hook files and the generated `.sqlx/` query data are denied; a change to the lint or profile tables by any route fails the gate |
-| `relock` and `baseline` are yours | `PreToolUse` hook | `./gate.sh relock`, `./gate.sh baseline`, and writes to the gate's records (`.gate-lock`, `.gate-baseline`, `.gate-pass`, `.gate-run`) or to `.rust-gate-off` are denied |
+| `relock`, `baseline` and ejecting are yours | `PreToolUse` hook | `scripts/eject.sh --apply`, `./gate.sh relock`, `./gate.sh baseline`, and writes to the gate's records (`.gate-lock`, `.gate-baseline`, `.gate-pass`, `.gate-run`) or to `.rust-gate-off` are denied |
 | The kit is yours | `PreToolUse` hook | From a session in an enabled path, edits to the kit's own files are denied (the kit is changed in a session opened in the kit folder) |
 | Where the kit applies is yours | `PreToolUse` hook, in every session | Writes to `~/.claude/rust-guard/` and `kit.sh enable`, `disable`, `off`, `on` are denied |
 | Changed code is not "done" until it has passed | `Stop` hook + the gate's pass stamp | The turn is held open and Claude is told to run `./gate.sh`. After two pushes it is released, and **you** get a warning that the gate has not passed |
@@ -185,6 +213,7 @@ Anywhere else: nothing.
 | Bring a large old codebase in gradually | `adopt.sh` starts a lint ratchet; the gate passes while the count only falls |
 | Allow ungated Rust somewhere inside an enabled folder | `RUST_GUARD_SCRATCH=/path/a:/path/b` (default: none; `target/` is always allowed) |
 | Change the kit | Open a session in the kit folder, then `scripts/selftest.sh`; `tools/`, `bricks/`, `scripts/`, `hooks/`, `template/`, `references/` and `evals/` are the kit. Enable the kit folder too if its sessions should be refused a relative `relock` and get the Rust pointer |
+| Take the kit out of a project before merge | `scripts/eject.sh <project>` to see, `--apply` to do it |
 | Bring a project's rules and pages up to the current kit | `scripts/update-project.sh <project>` from the kit folder. It never touches code or policy, and keeps an `AGENTS.md` you edited |
 
 For the desktop app, set environment variables in the `env` block of
