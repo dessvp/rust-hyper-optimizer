@@ -161,26 +161,35 @@ advisories, superseded crates banned).
 
 `./gate.sh` runs every step below, and `GATE PASS` means all of them passed. The tools are
 pinned: rustc 1.99.1 with clippy and rustfmt from `rust-toolchain.toml`; cargo-deny 0.20.2,
-sqlx-cli 0.9.1, cargo-fuzz 0.13.2, Kani 0.68.0, cargo-mutants 27.1.0 and cargo-machete 0.10.1
+sqlx-cli 0.9.1, cargo-fuzz 0.13.2, Kani 0.68.0, cargo-mutants 27.1.0, cargo-machete 0.10.1,
+cargo-nextest 0.9.152, cargo-hack 0.6.46, cargo-semver-checks 0.51.0 and cargo-llvm-cov 0.9.2
 are installed by
-`./gate.sh setup` into `~/.cargo/gate-tools`; fuzzing and miri run on nightly-2026-08-21.
+`./gate.sh setup` into `~/.cargo/gate-tools`; fuzzing, miri and the lowest-versions
+resolution run on nightly-2026-08-21.
 
 | Step | What it proves |
 |---|---|
 | policy | the lints, `clippy.toml`, `deny.toml`, the toolchain and the gate itself are exactly as locked |
-| arch | each crate keeps to its role; a domain state machine names its pattern and why; a hand-written `transition` has a Kani proof; only crates declared audited lower `unsafe_code` |
+| arch | each crate keeps to its role; a domain state machine names its pattern and why; a hand-written `transition` has a Kani proof; only crates declared audited lower `unsafe_code`; lock-free code (a compare-and-swap: `compare_exchange`, `fetch_update`) has a loom model test |
 | deps | every declared dependency is used: none unused in a crate, none in `[workspace.dependencies]` that no crate inherits |
 | lint | clippy at the kit's levels: no panics, casts, unchecked arithmetic or `#[allow]`; every banned API named with its replacement (an adopted repository burns a ratchet down instead) |
-| test | unit, property, HTTP and race tests, and doc tests |
+| test | unit, property, HTTP and race tests through cargo-nextest (a process per test), and doc tests through `cargo test --doc`; the count in `test ok(N)` is the tests nextest passed, each criterion benchmark included (run once as a smoke test, as `cargo test` also does without counting it) |
 | db | every query path against a real Postgres 17, and `.sqlx` refreshed from the live schema |
 | deny | licences, security advisories, banned and duplicate-source crates |
 | doc | the API docs build with warnings denied: broken or private intra-doc links, malformed code blocks, invalid HTML in docs |
+| features | every combination of a crate's features builds (cargo-hack powerset, up to three at once); `features none(no crate has features)` otherwise |
+| semver | a crate that may be published keeps its public API against the merge-base with the default branch (cargo-semver-checks); `semver none(skipped: nothing published)` otherwise |
+| minver | a crate that may be published builds with the lowest dependency versions it declares; `minver none(skipped: nothing published)` otherwise |
+| loom | every loom model test (tests whose path contains `loom`), under `--cfg loom` |
 | kani | every `#[kani::proof]`: a transition holds its invariant for every state and event, not a sample |
 | fuzz | every fuzz target, briefly: parsers and machines never panic on hostile bytes |
 | miri | undefined behaviour in audited `unsafe` code |
 | bench | every benchmark builds; Claude reports the before and after numbers for a hot path |
 | mutants | the domain crates' changed code is mutated, and every mutation must make a test fail. "Changed" is everything since the checkout parted from the default branch (`GATE_BASE` to name another), and only inside the project's folder; `./gate.sh mutants-scope` lists it without building |
 | fmt | formatting |
+
+`./gate.sh coverage` prints line coverage (cargo-llvm-cov over nextest). It is a report: no
+threshold, no stamp, no effect on `GATE PASS`; mutation testing is what judges the tests.
 
 **How a state machine is chosen.** Claude answers the five questions of
 `docs/rust-kit/design-locks.md` in order and stops at the first yes. Is the state stored,

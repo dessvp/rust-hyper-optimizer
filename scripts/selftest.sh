@@ -6,7 +6,8 @@
 #                                 Postgres) and every other kind (lib, cli, worker, engine), check they are formatted as
 #                                 scaffolded and run the fast gate on each, then compile
 #                                 and run every Rust block in references/*.md
-#   scripts/selftest.sh --full    run the full gate on the scaffolds (Docker, Kani, fuzz)
+#   scripts/selftest.sh --full    run the full gate on the scaffolds (Docker, Kani, fuzz) and
+#                                 ./gate.sh coverage on the lib scaffold; shellcheck is required
 #   scripts/selftest.sh --docs    only the references/*.md snippets and the stack pins
 #
 # The docs are tests: each ```rust block in references/ becomes a module of a probe crate
@@ -30,9 +31,15 @@ STATUS=0
 run_gate() { # run_gate <dir> <label> [gate-mode]
     local out
     # GATE_NO_FIX: code must be clean exactly as written, not after clippy repairs it.
-    out="$(cd "$1" && GATE_NO_FIX=1 ./gate.sh ${3:-fast} 2>&1)" || true
+    out="$(cd "$1" && GATE_NO_FIX=1 ./gate.sh "${3:-fast}" 2>&1)" || true
     if printf '%s\n' "$out" | grep -q '^GATE PASS'; then
         echo "ok    $2: $(printf '%s\n' "$out" | grep '^GATE PASS')"
+        # No scaffold has crate features or a publishable crate: the full gate says so.
+        if [ "${3:-fast}" = full ]; then
+            for line in 'features none(no crate has features)' 'semver none(skipped: nothing published)' 'minver none(skipped: nothing published)'; do
+                printf '%s\n' "$out" | grep -qF "· $line" || { echo "FAIL  $2: the full gate did not say '$line'"; STATUS=1; }
+            done
+        fi
     else
         echo "FAIL  $2"
         printf '%s\n' "$out" | tail -40
@@ -54,6 +61,25 @@ check_format() { # check_format <dir> <label>
 }
 
 if [ "$MODE" != "--docs" ]; then
+    # The kit's own bash (hooks, the gate template, every script) passes shellcheck, with the
+    # settings in .shellcheckrc. Without shellcheck the default run says so; --full fails.
+    if command -v shellcheck >/dev/null 2>&1; then
+        sh_files="$(cd "$KIT" && git ls-files '*.sh' '*/.githooks/pre-push' 2>/dev/null)"
+        [ -n "$sh_files" ] || sh_files="$(cd "$KIT" && find hooks scripts template bricks evals -name '*.sh' -o -path '*/.githooks/pre-push' | sort)"
+        # shellcheck disable=SC2086 # one file name per word: the kit's names have no spaces
+        if out="$(cd "$KIT" && shellcheck $sh_files 2>&1)"; then
+            echo "ok    shellcheck: $(printf '%s\n' "$sh_files" | wc -l | tr -d ' ') files clean ($(shellcheck --version | sed -n 's/^version: //p'))"
+        else
+            echo "FAIL  shellcheck"
+            printf '%s\n' "$out" | head -60
+            STATUS=1
+        fi
+    elif [ "$MODE" = "--full" ]; then
+        echo "FAIL  shellcheck: not installed (brew install shellcheck | apt-get install shellcheck)"
+        STATUS=1
+    else
+        echo "skip  shellcheck: not installed (brew install shellcheck | apt-get install shellcheck)"
+    fi
     # Hooks, installer and updater, each in a sandbox: no Claude session, nothing global
     # touched.
     for suite in enforcement update rules backstop eject; do
@@ -79,6 +105,18 @@ if [ "$MODE" != "--docs" ]; then
         check_format "$WORK/kind-$kind" "scaffold (--kind $kind)"
         run_gate "$WORK/kind-$kind" "scaffold (--kind $kind)" "$gate_mode"
     done
+    # Coverage is a report: it prints a total, exits 0 and leaves the pass stamp alone.
+    if [ "$MODE" = "--full" ]; then
+        stamp="$(cat "$WORK/kind-lib/.gate-pass" 2>/dev/null)"
+        if out="$(cd "$WORK/kind-lib" && ./gate.sh coverage 2>&1)" && printf '%s\n' "$out" | grep -q '^TOTAL' &&
+            [ "$(cat "$WORK/kind-lib/.gate-pass" 2>/dev/null)" = "$stamp" ]; then
+            echo "ok    coverage (--kind lib): $(printf '%s\n' "$out" | grep '^TOTAL' | awk '{ print "lines " $(NF-3) }'), a report only, stamp unchanged"
+        else
+            echo "FAIL  coverage (--kind lib)"
+            printf '%s\n' "$out" | tail -20
+            STATUS=1
+        fi
+    fi
     # Every optional brick is proven where it is used: added to a fresh service, which must
     # still pass, its own tests included. Nothing scaffolds them, so nothing else would.
     for brick in http-lifecycle grpc; do

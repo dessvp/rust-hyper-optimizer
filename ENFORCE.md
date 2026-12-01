@@ -211,6 +211,8 @@ Anywhere else: nothing.
 | Switch the guard off for one launch | `RUST_GUARD=off claude` |
 | Make `Stop` warn instead of hold | set `RUST_GUARD_PUSHES=0` (default `2`) |
 | Bring a large old codebase in gradually | `adopt.sh` starts a lint ratchet; the gate passes while the count only falls |
+| See which lines the tests reach | `./gate.sh coverage` (a report only, never a gate) |
+| Check more features at once in the powerset | `GATE_FEATURE_DEPTH=<n>` (default `3`) |
 | Give the gate's throwaway Postgres more room | `GATE_PG_MEMORY=2g GATE_PG_CPUS=4` (defaults `1g`, `2`) |
 | Allow ungated Rust somewhere inside an enabled folder | `RUST_GUARD_SCRATCH=/path/a:/path/b` (default: none; `target/` is always allowed) |
 | Change the kit | Open a session in the kit folder, then `scripts/selftest.sh`; `tools/`, `bricks/`, `scripts/`, `hooks/`, `template/`, `references/` and `evals/` are the kit. Enable the kit folder too if its sessions should be refused a relative `relock` and get the Rust pointer |

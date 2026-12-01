@@ -23,7 +23,10 @@ pass on the first run.
    | code in a `domain` crate | tests that catch every mutation of it | the full gate mutates it and fails on a survivor |
    | `unsafe` (declared audited) | a `// SAFETY:` invariant per block | the gate runs miri |
    | a query path | a `#[sqlx::test]` against real Postgres | the gate's database step |
-   | something claimed atomic or concurrent | a race test (many tasks, several rounds, exact totals), loom for lock-free code | the gate's tests |
+   | something claimed atomic or concurrent | a race test (many tasks, several rounds, exact totals) | the gate's tests |
+   | lock-free code (a compare-and-swap: `compare_exchange`, `fetch_update`) | a loom model test under `#[cfg(loom)]` | the gate refuses the crate without one, then runs it |
+   | a feature in a crate | code that builds with every combination of the features | the full gate checks the powerset |
+   | a crate that may be published | no breaking API change without a major bump; builds with its lowest declared versions | the full gate (semver, minver) |
 
    `docs/rust-kit/verification.md` says how to write each. Nothing on this list is optional
    when its row applies, and the report names each one written.

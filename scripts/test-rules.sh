@@ -143,30 +143,72 @@ else
 fi
 restore
 
-# ── the supply-chain step names the fix for an unlicensed crate ──────────────
+# ── lock-free code owes loom model tests (arch, no build) ────────────────────
+printf '\n/// Claims a slot once.\npub fn claim(flag: &core::sync::atomic::AtomicBool) -> bool {\n    flag.compare_exchange(false, true, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok()\n}\n' >>"$DOMAIN"
+expect "a compare-and-swap with no loom model test" fail "no loom model test"
+printf '\n#[cfg(loom)]\nmod loom_tests {\n    #[test]\n    fn claim_once() {\n        loom::model(|| {});\n    }\n}\n' >>"$DOMAIN"
+expect "the same code with a loom model test" pass
+restore
+printf '\n/// Counts calls.\npub fn bump(n: &core::sync::atomic::AtomicU64) -> u64 {\n    n.fetch_add(1, core::sync::atomic::Ordering::Relaxed)\n}\n\n/// Publishes a stop request.\npub fn stop(flag: &core::sync::atomic::AtomicBool) {\n    flag.store(true, core::sync::atomic::Ordering::Release);\n}\n' >>"$DOMAIN"
+expect "a counter and a release flag need no loom test" pass
+restore
+printf '\n// x.compare_exchange(a, b) would be wrong here.\n' >>"$DOMAIN"
+expect "a comment that names an ordering is not code" pass
+restore
+
+# ── one full run: supply chain, docs, features, published crates, loom, tests ─
+# A crate made publishable gets the fix for its missing license named (deny), a broken doc
+# link fails (doc), a feature that builds only next to another fails (features), a public
+# item removed since the base branch fails (semver), the lowest dependency versions are
+# checked (minver), loom model tests run (loom), and nextest counts the tests.
 if PATH="$HOME/.cargo/gate-tools/bin:$PATH" command -v cargo-deny >/dev/null 2>&1; then
+    printf '\n/// Kept public until the next major version.\n#[must_use]\npub const fn semver_probe() -> u8 {\n    0\n}\n' >>"$DOMAIN"
+    git add -A >/dev/null 2>&1 && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm base >/dev/null 2>&1
+    git branch -M main >/dev/null 2>&1
+    restore # semver_probe is gone again: a breaking change against main
     sed -i.bak '/^publish.workspace = true/d' crates/domain/Cargo.toml && rm -f crates/domain/Cargo.toml.bak
+    printf '\n[features]\nfast = []\nwide = []\n' >>crates/domain/Cargo.toml
+    printf '\n[target.'"'"'cfg(loom)'"'"'.dependencies]\nloom.workspace = true\n' >>crates/domain/Cargo.toml
+    grep -q '^loom' Cargo.toml || awk '{ print } /^\[workspace\.dependencies\]$/ { print "loom = { version = \"0.7.3\", default-features = false }" }' Cargo.toml >Cargo.toml.new && mv Cargo.toml.new Cargo.toml
     # The same full run also builds the docs: a link to an item that does not exist fails it.
-    printf '\n/// See [`NoSuchItem`] for more.\npub const DOC_PROBE: u8 = 0;\n' >>crates/domain/src/lib.rs
+    {
+        printf '\n/// See [`NoSuchItem`] for more.\npub const DOC_PROBE: u8 = 0;\n'
+        printf '\n/// Only with `wide`.\n#[cfg(feature = "wide")]\n#[must_use]\npub const fn wide_probe() -> u8 {\n    0\n}\n\n/// Needs `wide`, which it does not enable.\n#[cfg(feature = "fast")]\n#[must_use]\npub const fn fast_probe() -> u8 {\n    wide_probe()\n}\n'
+        printf '\n#[cfg(all(test, loom))]\nmod loom_tests {\n    use loom::sync::atomic::{AtomicUsize, Ordering};\n    use loom::sync::Arc;\n\n    #[test]\n    fn two_threads_count_twice() {\n        loom::model(|| {\n            let n = Arc::new(AtomicUsize::new(0));\n            let m = Arc::clone(&n);\n            let t = loom::thread::spawn(move || m.fetch_add(1, Ordering::AcqRel));\n            n.fetch_add(1, Ordering::AcqRel);\n            t.join().unwrap();\n            assert_eq!(n.load(Ordering::Acquire), 2);\n        });\n    }\n}\n'
+    } >>"$DOMAIN"
     ./gate.sh relock >/dev/null 2>&1 # the scratch scaffold's own policy: this test is the owner
     out="$(PATH="$HOME/.cargo/gate-tools/bin:$PATH" GATE_NO_FIX=1 ./gate.sh 2>&1)"
-    if printf '%s\n' "$out" | grep -q 'SKIPPED(offline)'; then
-        echo "note: the advisory database could not be fetched, so the unlicensed-crate check was skipped"
-    elif printf '%s\n' "$out" | grep -q 'has no license and may be published' && printf '%s\n' "$out" | grep -q '^GATE FAIL'; then
+    printf '%s\n' "$out" >"$W/full.out"
+    has() { grep -q -- "$1" "$W/full.out"; }
+    check() { # check <label> <text…>: every text is in the full run's output
+        local label="$1" t
+        shift
+        for t in "$@"; do
+            has "$t" || { FAIL=$((FAIL + 1)); echo "FAIL  $label (no '$t')"; grep -E '^(GATE|──)' "$W/full.out" | head -12 | sed 's/^/      gate:  /'; return; }
+        done
         PASS=$((PASS + 1))
-        if printf '%s\n' "$out" | grep -q 'NoSuchItem' && printf '%s\n' "$out" | grep -q '· doc FAIL'; then
-            PASS=$((PASS + 1))
-        else
-            FAIL=$((FAIL + 1))
-            echo "FAIL  a broken intra-doc link does not fail the doc step"
-        fi
+    }
+    if has 'deny SKIPPED(offline)'; then
+        echo "note: the advisory database could not be fetched, so the full-run checks were skipped"
     else
-        FAIL=$((FAIL + 1))
-        echo "FAIL  an unlicensed publishable crate does not get the fix named"
-        printf '%s\n' "$out" | tail -8
+        check "an unlicensed publishable crate gets the fix named" 'has no license and may be published' '^GATE FAIL'
+        check "a broken intra-doc link fails the doc step" 'NoSuchItem' '· doc FAIL'
+        check "a feature that builds only next to another fails the features step" '· features FAIL' 'wide_probe'
+        check "a public item removed since main fails the semver step" '· semver FAIL' 'semver_probe'
+        if has 'minver SKIPPED(offline)'; then
+            echo "note: the registry could not be reached, so the lowest-versions check was skipped"
+        else
+            check "the lowest dependency versions of the published crate are checked" '· minver ok'
+        fi
+        check "loom model tests run with --cfg loom" '· loom ok(1)'
+        check "nextest runs the tests and counts them" '· test ok('
+        if has '· test ok(0)'; then FAIL=$((FAIL + 1)); echo "FAIL  the test count is zero"; fi
     fi
+    git reset -q --hard >/dev/null 2>&1
+    git clean -qfdx -e target >/dev/null 2>&1
+    restore
 else
-    echo "note: cargo-deny is not installed, so the unlicensed-crate check was skipped"
+    echo "note: cargo-deny is not installed, so the full-run checks were skipped"
 fi
 
 # ── the mutation step's scope, in a folder of a larger repository ────────────────
@@ -264,7 +306,7 @@ is "every crate of the servers workspace has the role it declares" sh -c 'printf
 is "no crate of the framework or the servers is role other" sh -c '! printf "%s\n" "$1" | grep -E "^(mcp|certify)" | grep -q " other$"' _ "$roles"
 out="$(cd "$F" && ./gate.sh arch 2>&1)"
 is "the gate's design rules hold on that layout" sh -c 'printf "%s" "$1" | grep -q "^ARCH PASS"' _ "$out"
-[ -n "$(printf '%s' "$out" | grep '^ARCH PASS')" ] || printf '%s\n' "$out" | tail -8 | sed 's/^/      gate:  /'
+printf '%s' "$out" | grep -q '^ARCH PASS' || printf '%s\n' "$out" | tail -8 | sed 's/^/      gate:  /'
 muts="$(cd "$F" && cargo metadata --format-version 1 --no-deps --offline 2>/dev/null | jq -r '.packages[] | select((.metadata.kit.role // (if .name == "domain" then "domain" else "" end)) == "domain") | .name' | sort | tr '\n' ' ')"
 is "mutation testing covers every domain crate: the protocol and each server's core" sh -c 'for c in mcp-protocol mcp-zephyr-core mcp-trino-core mcp-status-core certify-core; do printf "%s" "$1" | grep -qw "$c" || exit 1; done' _ "$muts"
 

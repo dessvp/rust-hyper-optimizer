@@ -8,6 +8,7 @@
 #   ./gate.sh ci         full gate, read-only; a missing tool is a failure
 #   ./gate.sh verified   exit 0 only if the tree is exactly what last passed the full gate
 #   ./gate.sh fingerprint  print the checksum `verified` compares (sources, manifests, policy)
+#   ./gate.sh coverage   line coverage of the tests, as a report: never a gate, never a stamp
 #   ./gate.sh doctor     list the tools the gate uses and how to install them
 #   ./gate.sh setup      install the missing tools, pinned, into ~/.cargo/gate-tools
 #   ./gate.sh relock     owner only: accept a deliberate policy change
@@ -20,6 +21,8 @@
 #
 # Output is compact on purpose: one line per problem, then one summary line.
 # Works with bash 3.2 (macOS) and newer.
+# Step functions run through bg() and cleanup through a trap, which shellcheck cannot follow.
+# shellcheck disable=SC2329
 set -u
 cd "$(dirname "$0")" || exit 2
 # No step may ever wait for keyboard input (an agent or CI would hang forever).
@@ -35,6 +38,13 @@ FUZZ_VERSION=0.13.2
 KANI_VERSION=0.68.0
 MUTANTS_VERSION=27.1.0
 MACHETE_VERSION=0.10.1
+NEXTEST_VERSION=0.9.152
+HACK_VERSION=0.6.46
+SEMVER_CHECKS_VERSION=0.51.0
+LLVM_COV_VERSION=0.9.2
+# The feature powerset is checked up to this many features at once (all of them, for up to
+# three features); every crate with features is checked this way.
+FEATURE_DEPTH="${GATE_FEATURE_DEPTH:-3}"
 # Kani proofs live in `mod proofs` under cfg(kani): ordinary tests never compile them, so a
 # mutant there says nothing about the tests.
 MUTANTS_EXCLUDE='\bproofs::'
@@ -116,6 +126,8 @@ BG_NAMES=""
 bg() { # bg <name> <step function>
     local name="$1" fn="$2"
     BG_NAMES="$BG_NAMES $name"
+    # The step's own SUMMARY and FAILED are meant to stay in this subshell; they travel by file.
+    # shellcheck disable=SC2030
     (
         began=$SECONDS
         SUMMARY=""
@@ -131,7 +143,9 @@ bg_collect() {
     wait
     for name in $BG_NAMES; do
         cat "$TMP/bg-$name.out"
+        # shellcheck disable=SC2031
         SUMMARY="$SUMMARY$(cat "$TMP/bg-$name.summary")"
+        # shellcheck disable=SC2031
         FAILED="$FAILED$(cat "$TMP/bg-$name.failed")"
         # A step that reported nothing had nothing to check: `none`, never a time that looks
         # like a run.
@@ -336,6 +350,24 @@ $(basename "$domain_dir") (role domain) has a transition function but no #[kani:
     done <<EOF
 $(role_dirs domain)
 EOF
+    # Lock-free code: a compare-and-swap (compare_exchange, fetch_update) is a hand-written
+    # synchronisation protocol, which no ordinary test can show correct. The crate holding
+    # one has loom model tests (step loom runs them). Counters, flags published with
+    # release/acquire, and locks from a crate (parking_lot, tokio) need none.
+    # The rule reads the source: a CAS in test code under src/ counts too.
+    local lf_name lf_dir lf_found
+    while IFS="$(printf '\t')" read -r lf_name lf_dir _role; do
+        [ -n "$lf_dir" ] && [ -d "$lf_dir/src" ] || continue
+        lf_found="$(grep -rnE '\.(compare_exchange(_weak)?|fetch_update)[[:space:]]*\(' "$lf_dir/src" 2>/dev/null |
+            grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' | head -3)"
+        [ -n "$lf_found" ] || continue
+        grep -rqE 'loom::model' "$lf_dir/src" "$lf_dir/tests" 2>/dev/null && continue
+        bad="$bad
+$lf_name has a hand-written compare-and-swap but no loom model test: add a #[cfg(loom)] test that runs it under loom::model (docs/rust-kit/verification.md, 'Lock-free code'), or use a crate that does it (crossbeam, parking_lot)
+$lf_found"
+    done <<EOF
+$(members)
+EOF
     # Ownership: adapters and app own their data. A public type there has no lifetime
     # parameter unless a `kit:borrow <reason>` comment sits directly above it.
     local layer_dir
@@ -377,11 +409,14 @@ step_deps() {
     local bad="" key used out code
     # A [workspace.dependencies] entry that no crate inherits.
     used="$(jq -r '.packages[].dependencies[] | (.rename // .name)' "$TMP/meta.json" | sort -u)"
-    for key in $(awk '/^\[/ { on = ($0 ~ /^\[workspace\.dependencies\][[:space:]]*$/); next }
-                      on && /^[A-Za-z0-9_-]+[[:space:]]*[.=]/ { sub(/[[:space:]]*[.=].*/, ""); print }' Cargo.toml | sort -u); do
+    while read -r key; do
+        [ -n "$key" ] || continue
         printf '%s\n' "$used" | grep -qxF -- "$key" || bad="$bad
 unused workspace dependency \`$key\`: no crate inherits it; remove it from [workspace.dependencies]"
-    done
+    done <<EOF_KEYS
+$(awk '/^\[/ { on = ($0 ~ /^\[workspace\.dependencies\][[:space:]]*$/); next }
+       on && /^[A-Za-z0-9_-]+[[:space:]]*[.=]/ { sub(/[[:space:]]*[.=].*/, ""); print }' Cargo.toml | sort -u)
+EOF_KEYS
     if have_machete; then
         # Agent worktrees under .claude/ are checkouts of their own, and docs/ holds the
         # reference pages: neither is this workspace. The tool refuses a path that is absent.
@@ -426,7 +461,7 @@ db_start() {
     if [ -n "${GATE_DATABASE_URL:-}" ]; then
         DATABASE_URL="$GATE_DATABASE_URL"
     else
-        have docker && docker info >/dev/null 2>&1 || { DB_REASON="docker"; return 0; }
+        { have docker && docker info >/dev/null 2>&1; } || { DB_REASON="docker"; return 0; }
         # A run that was killed outright cannot clean up; remove what it left for this checkout.
         local label stale
         label="rust-gate=$(pwd | cksum | awk '{ print $1 }')"
@@ -666,14 +701,35 @@ show_test_failures() {
             grep -v '^[[:space:]]*$' | head -150
         return
     fi
-    grep -vE '^(running [0-9]+ tests?|test result: ok\..*|[.iF]+( [0-9]+/[0-9]+)?|Testing .*|Success)$' "$1" |
+    grep -vE '^(running [0-9]+ tests?|test result: ok\..*|[.iF]+( [0-9]+/[0-9]+)?|Testing .*|Success)$|^ *(Starting [0-9]+ tests?|Cancelling) ' "$1" |
         grep -v '^[[:space:]]*$' | head -150
 }
 
+# The test runner is cargo-nextest: every test in a process of its own (no test leans on
+# another's global state), failures listed once at the end. Doc tests are not something
+# nextest runs, so `cargo test --doc` still runs them. Without nextest, `cargo test` runs
+# the same tests, and in CI a missing nextest fails.
+nextest_passed() {
+    awk '/^ *Summary \[/ { for (i = 2; i <= NF; i++) if ($i ~ /^passed/) n = $(i - 1) } END { print n + 0 }' "$1"
+}
+
 step_test() {
-    if cargo test --workspace --all-targets --all-features --no-fail-fast -q >"$TMP/test.out" 2>&1; then
-        local passed
+    local passed
+    if have cargo-nextest; then
+        cargo nextest run --workspace --all-targets --all-features --no-fail-fast --no-tests=pass \
+            --cargo-quiet --hide-progress-bar --status-level fail --final-status-level fail \
+            >"$TMP/test.out" 2>&1
+        TEST_STATUS=$?
+        passed="$(nextest_passed "$TMP/test.out")"
+    elif [ "$MODE" = "ci" ]; then
+        skip test "cargo-nextest"
+        return
+    else
+        cargo test --workspace --all-targets --all-features --no-fail-fast -q >"$TMP/test.out" 2>&1
+        TEST_STATUS=$?
         passed="$(count_passed "$TMP/test.out")"
+    fi
+    if [ "$TEST_STATUS" -eq 0 ]; then
         # Doc tests exist only in library targets: a binary-only workspace has none to run.
         if [ "$MODE" != "fast" ] && jq -e '[.packages[].targets[].kind[] | select(. == "lib" or . == "rlib" or . == "proc-macro")] | length > 0' "$TMP/meta.json" >/dev/null 2>&1 &&
             ! cargo test --workspace --doc --all-features -q >"$TMP/doctest.out" 2>&1; then
@@ -798,7 +854,7 @@ mutants_base() { # prints "<label> <commit>", or nothing
     local b c
     for b in ${GATE_BASE:-} "$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)" \
         origin/main origin/master main master '@{upstream}'; do
-        [ -n "$b" ] && git rev-parse -q --verify "$b^{commit}" >/dev/null 2>&1 || continue
+        { [ -n "$b" ] && git rev-parse -q --verify "$b^{commit}" >/dev/null 2>&1; } || continue
         c="$(git merge-base HEAD "$b" 2>/dev/null)" || continue
         [ -n "$c" ] || continue
         [ "$b" = '@{upstream}' ] && b="$(git rev-parse --abbrev-ref '@{upstream}')"
@@ -914,6 +970,187 @@ step_doc() {
     fi
 }
 
+# ── feature combinations ─────────────────────────────────────────────────────
+# A crate with features must build with every combination of them, not only the default and
+# --all-features the other steps use: a feature that compiles only next to another is a bug
+# its users find. cargo-hack checks the powerset, in a build directory of its own.
+features_crates() {
+    jq -r '.packages[] | select([.features | keys[] | select(. != "default")] | length > 0) | .name' "$TMP/meta.json"
+}
+
+step_features() {
+    local pkgs pkg args=""
+    pkgs="$(features_crates)"
+    if [ -z "$pkgs" ]; then
+        ok "features none(no crate has features)"
+        return
+    fi
+    have cargo-hack || { skip features "cargo-hack"; return; }
+    for pkg in $pkgs; do args="$args -p $pkg"; done
+    # shellcheck disable=SC2086 # one package option per word
+    if CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/features" cargo hack check $args \
+        --feature-powerset --depth "$FEATURE_DEPTH" --all-targets >"$TMP/features.out" 2>&1; then
+        ok "features ok($(printf '%s\n' "$pkgs" | wc -l | tr -d ' ') crates, powerset)"
+    else
+        section "features"
+        grep -E '^(info: running|error)' -A 8 "$TMP/features.out" | grep -vE '^[[:space:]]*$' | tail -40
+        echo "The combination after the last 'info: running' does not build: gate the code on the feature it needs."
+        fail features
+    fi
+}
+
+# ── published crates: API compatibility and lowest dependency versions ──────
+# Only for crates that may be published (no `publish = false`): an application has no API
+# to keep and no users who resolve its dependencies differently.
+published_crates() {
+    jq -r '.packages[] | select(.publish == null or (.publish | length > 0)) | "\(.name)\t\(.manifest_path | sub("/Cargo.toml$"; ""))"' "$TMP/meta.json"
+}
+
+# cargo-semver-checks compares each published crate's public API with the same crate at the
+# merge-base with the default branch (the base the mutation step uses): a breaking change
+# without a major version bump fails. A crate that did not exist there has nothing to break.
+step_semver() {
+    local list base pkg dir rel checked=0 new=""
+    list="$(published_crates)"
+    if [ -z "$list" ]; then
+        ok "semver none(skipped: nothing published)"
+        return
+    fi
+    have cargo-semver-checks || { skip semver "cargo-semver-checks"; return; }
+    base="$(mutants_base)"
+    if [ -z "$base" ]; then
+        ok "semver none(no base branch to compare with; GATE_BASE=<branch>)"
+        return
+    fi
+    while IFS="$(printf '\t')" read -r pkg dir; do
+        [ -n "$pkg" ] || continue
+        rel="$(git ls-files --full-name "$dir/Cargo.toml" 2>/dev/null)"
+        if [ -z "$rel" ] || ! git cat-file -e "${base#* }:$rel" 2>/dev/null; then
+            new="$new $pkg"
+            continue
+        fi
+        if ! CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/semver" cargo semver-checks check-release \
+            -p "$pkg" --baseline-rev "${base#* }" --all-features >"$TMP/semver.out" 2>&1; then
+            section "semver: $pkg (against ${base% *})"
+            grep -vE '^[[:space:]]*(Cloning|Building|Built|Parsing|Parsed|Checking|Checked|Finished|Summary|Compiling)' "$TMP/semver.out" | grep -v '^[[:space:]]*$' | head -40
+            echo "A breaking change to a published API needs a major version bump (or a compatible shape)."
+            fail semver
+            return
+        fi
+        checked=$((checked + 1))
+    done <<EOF
+$list
+EOF
+    ok "semver ok($checked against ${base% *}${new:+, new:$new})"
+}
+
+# The lowest versions the manifests allow must build: a published crate's users resolve them,
+# and a `serde = "1"` that needs 1.0.200 breaks there and nowhere here. The workspace is
+# copied and resolved with every direct dependency at its lowest allowed version (the dated
+# nightly's -Z direct-minimal-versions), then checked with the pinned toolchain.
+# The copy keeps only what a user of the published crates resolves: those crates and the
+# workspace crates they reach through normal and build path dependencies are the members,
+# and their dev-dependencies go (an unpublished member's or a test's loose bound is not
+# this step's business).
+minver_narrow() { # minver_narrow <copy> <published names, one per line>
+    local copy="$1" root keep dir m
+    root="$(jq -r '.workspace_root' "$TMP/meta.json")"
+    keep="$(jq -r --arg names "$2" '
+        (.packages | map({ key: .name, value: . }) | from_entries) as $p
+        | def close(s): (s + [s[] as $n | $p[$n].dependencies[] | select(.path != null and .kind != "dev" and $p[.name] != null) | .name] | unique) as $t
+            | if $t == s then s else close($t) end;
+        close($names | split("\n") | map(select(. != "")))[] | $p[.].manifest_path | sub("/Cargo.toml$"; "")' "$TMP/meta.json")" || return 1
+    m=""
+    while IFS= read -r dir; do
+        [ -n "$dir" ] || continue
+        if [ "$dir" = "$root" ]; then dir="."; else dir="${dir#"$root"/}"; fi
+        m="$m\"$dir\", "
+        awk '/^\[/ { drop = ($0 ~ /^\[(target\..*\.)?dev-dependencies\]/) } !drop' "$copy/$dir/Cargo.toml" >"$copy/$dir/Cargo.toml.minver" &&
+            mv "$copy/$dir/Cargo.toml.minver" "$copy/$dir/Cargo.toml"
+    done <<EOF
+$keep
+EOF
+    awk -v m="members = [${m%, }]" '
+        /^\[/ { ws = ($0 ~ /^\[workspace\][[:space:]]*$/) }
+        ws && /^(default-)?members[[:space:]]*=/ { if ($0 ~ /^members/) print m; skip = ($0 !~ /\]/); next }
+        skip { if ($0 ~ /\]/) skip = 0; next }
+        { print }' "$copy/Cargo.toml" >"$copy/Cargo.toml.minver" && mv "$copy/Cargo.toml.minver" "$copy/Cargo.toml"
+}
+
+step_minver() {
+    local list pkg args="" copy target
+    list="$(published_crates)"
+    if [ -z "$list" ]; then
+        ok "minver none(skipped: nothing published)"
+        return
+    fi
+    rustup toolchain list 2>/dev/null | grep -q "^$NIGHTLY" || { skip minver "$NIGHTLY"; return; }
+    copy="$TMP/minver"
+    target="${CARGO_TARGET_DIR:-$PWD/target}/minver"
+    mkdir -p "$copy"
+    tracked -name '*' | tar --null -T - -cf - 2>/dev/null | tar -C "$copy" -xf - 2>/dev/null
+    for pkg in $(printf '%s\n' "$list" | cut -f1); do args="$args -p $pkg"; done
+    minver_narrow "$copy" "$(printf '%s\n' "$list" | cut -f1)" || { section "minver"; echo "could not narrow the workspace copy to the published crates"; fail minver; return; }
+    if ! (cd "$copy" && rm -f Cargo.lock && cargo "+$NIGHTLY" -Z direct-minimal-versions generate-lockfile) >"$TMP/minver.out" 2>&1; then
+        if [ "$MODE" != "ci" ] && grep -qiE 'failed to (fetch|download|query)|could not resolve host|offline' "$TMP/minver.out"; then
+            SUMMARY="$SUMMARY · minver SKIPPED(offline)"
+            return
+        fi
+        section "minver: resolve"
+        grep -E '^error' -A 10 "$TMP/minver.out" | head -30
+        echo "The lowest versions the manifests allow cannot be resolved together: raise the lower bound that conflicts."
+        fail minver
+        return
+    fi
+    # shellcheck disable=SC2086 # one package option per word
+    if (cd "$copy" && CARGO_TARGET_DIR="$target" cargo check $args --all-features -q) >"$TMP/minver.out" 2>&1; then
+        ok "minver ok"
+    else
+        section "minver"
+        grep -E '^error' -A 12 "$TMP/minver.out" | head -50
+        echo "A published crate does not build with the lowest dependency versions it declares: raise that lower bound in Cargo.toml."
+        fail minver
+    fi
+}
+
+# ── lock-free code: loom ─────────────────────────────────────────────────────
+# Loom model tests (`#[cfg(loom)]`, `loom::model`) explore every interleaving of hand-written
+# atomic code. Ordinary test runs never compile them, so the gate runs them with --cfg loom,
+# in a build directory of its own. Under that cfg the crate's atomics are loom's, which work
+# only inside loom::model: so only tests whose path names loom run (a `loom_tests` module, a
+# `tests/loom*.rs` file's `loom_*` tests), and a crate where none matches fails.
+step_loom() {
+    local pkgs pkg n total=0
+    pkgs="$(members_with_loom_tests)"
+    [ -n "$pkgs" ] || return 0
+    for pkg in $pkgs; do
+        if ! RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/loom" \
+            cargo test -p "$pkg" --release --lib --tests -q -- loom >"$TMP/loom.out" 2>&1; then
+            section "loom: $pkg"
+            show_test_failures "$TMP/loom.out"
+            fail loom
+            return
+        fi
+        n="$(count_passed "$TMP/loom.out")"
+        if [ "$n" -eq 0 ]; then
+            section "loom: $pkg"
+            echo "$pkg has loom::model code but no test whose name contains 'loom' ran under --cfg loom."
+            echo "Put the model tests in a module named loom_tests (or name each test loom_…), gated #[cfg(loom)]."
+            fail loom
+            return
+        fi
+        total=$((total + n))
+    done
+    ok "loom ok($total)"
+}
+
+# Packages whose source (src/ or tests/) holds a loom model.
+members_with_loom_tests() {
+    members | while IFS="$(printf '\t')" read -r name dir _role; do
+        grep -rqE 'loom::model' "$dir/src" "$dir/tests" 2>/dev/null && echo "$name"
+    done
+}
+
 step_bench_apart() {
     CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/bench-profile" step_bench
 }
@@ -962,6 +1199,11 @@ doctor() {
     row "cargo-fuzz $FUZZ_VERSION" "have cargo-fuzz" "./gate.sh setup"
     row "cargo-mutants $MUTANTS_VERSION" "have cargo-mutants" "./gate.sh setup"
     row "cargo-machete $MACHETE_VERSION" "have_machete" "./gate.sh setup"
+    row "cargo-nextest $NEXTEST_VERSION (test runner)" "have cargo-nextest" "./gate.sh setup"
+    row "cargo-hack $HACK_VERSION (feature combinations)" "have cargo-hack" "./gate.sh setup"
+    row "cargo-semver-checks $SEMVER_CHECKS_VERSION (published crates)" "have cargo-semver-checks" "./gate.sh setup"
+    row "cargo-llvm-cov $LLVM_COV_VERSION (./gate.sh coverage)" "have cargo-llvm-cov" "./gate.sh setup"
+    row "llvm-tools (./gate.sh coverage)" "rustup component list --installed | grep -q '^llvm-tools'" "./gate.sh setup"
     row "$NIGHTLY (fuzz)" "rustup toolchain list | grep -q '^$NIGHTLY'" "./gate.sh setup"
     row "miri on $NIGHTLY (only for unsafe code)" "miri_ready" "./gate.sh setup"
     echo "tools directory: $TOOLS/bin"
@@ -974,6 +1216,12 @@ setup() {
     have cargo-fuzz || cargo install --locked --root "$TOOLS" "cargo-fuzz@$FUZZ_VERSION" || return 1
     have cargo-mutants || cargo install --locked --root "$TOOLS" "cargo-mutants@$MUTANTS_VERSION" || return 1
     have_machete || cargo install --locked --root "$TOOLS" "cargo-machete@$MACHETE_VERSION" || return 1
+    have cargo-nextest || cargo install --locked --root "$TOOLS" "cargo-nextest@$NEXTEST_VERSION" || return 1
+    have cargo-hack || cargo install --locked --root "$TOOLS" "cargo-hack@$HACK_VERSION" || return 1
+    have cargo-semver-checks || cargo install --locked --root "$TOOLS" "cargo-semver-checks@$SEMVER_CHECKS_VERSION" || return 1
+    have cargo-llvm-cov || cargo install --locked --root "$TOOLS" "cargo-llvm-cov@$LLVM_COV_VERSION" || return 1
+    # For the pinned toolchain of this checkout (rust-toolchain.toml), which coverage builds with.
+    rustup component add llvm-tools || return 1
     cargo kani --version >/dev/null 2>&1 || { cargo install --locked --root "$TOOLS" "kani-verifier@$KANI_VERSION" && cargo kani setup; } || return 1
     rustup toolchain install "$NIGHTLY" --profile minimal --component miri --component rust-src || return 1
     doctor
@@ -1000,8 +1248,8 @@ case "$MODE" in
         lint_histogram
         exit 0
         ;;
-    full | fast | ci | arch | mutants) ;;
-    *) echo "usage: ./gate.sh [arch|fast|mutants|mutants-scope|ci|verified|fingerprint|doctor|setup|relock|baseline]"; exit 2 ;;
+    full | fast | ci | arch | mutants | coverage) ;;
+    *) echo "usage: ./gate.sh [arch|fast|mutants|mutants-scope|coverage|ci|verified|fingerprint|doctor|setup|relock|baseline]"; exit 2 ;;
 esac
 
 have jq || { echo "gate.sh needs jq:  brew install jq  |  apt-get install jq"; exit 2; }
@@ -1011,6 +1259,26 @@ if [ -f ../SKILL.md ] && [ -d ../references ] && [ "${GATE_IN_KIT:-}" != "1" ]; 
     echo "This is the kit's template, not a project. Scaffold one with scripts/new-project.sh"
     echo "and run the gate there. To check the kit itself: scripts/selftest.sh"
     exit 2
+fi
+
+if [ "$MODE" = "coverage" ]; then
+    # A report, never a verdict: it has no threshold, writes no stamp and changes no file
+    # outside its own build directory. Mutation testing is what holds the tests to account.
+    have cargo-llvm-cov || { echo "coverage needs cargo-llvm-cov and llvm-tools: ./gate.sh setup"; exit 2; }
+    if have cargo-nextest; then
+        cargo llvm-cov nextest --workspace --all-features --no-tests=pass --hide-progress-bar --summary-only >"$TMP/cov.out" 2>&1
+    else
+        cargo llvm-cov --workspace --all-features --summary-only >"$TMP/cov.out" 2>&1
+    fi
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        grep -E '^error|FAIL|panicked' -A 6 "$TMP/cov.out" | head -40
+        echo "coverage: no report (the tests did not run to the end). This is not a gate result."
+        exit 1
+    fi
+    awk '/^Filename/ { on = 1 } on' "$TMP/cov.out"
+    echo "coverage report only: no threshold, no stamp. The gate's mutation step is what judges the tests."
+    exit 0
 fi
 
 # One run at a time per checkout: a second one would replace the first one's database and
@@ -1068,6 +1336,10 @@ lap db
 if [ -z "$FAILED" ] && [ "$MODE" != "fast" ]; then
     bg deny step_deny
     bg doc step_doc
+    bg features step_features
+    bg semver step_semver
+    bg minver step_minver
+    bg loom step_loom
     bg kani step_kani
     bg fuzz step_fuzz
     bg miri step_miri
