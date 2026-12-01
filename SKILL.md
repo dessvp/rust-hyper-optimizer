@@ -133,9 +133,11 @@ point it at a real database.
 ## Enforcement
 
 `ENFORCE.md` explains how the workflow is enforced rather than requested:
-`scripts/install-claude.sh` registers four Claude Code hooks that refuse hand-written
-workspaces and edits to ungated Rust, protect the gate's policy, and hold a turn open
-while changed code is unverified. If a hook blocks a tool call, follow its message; do not
+`scripts/install-claude.sh` registers four Claude Code hooks that, under the paths the
+owner enabled with `scripts/kit.sh` and nowhere else, refuse hand-written workspaces and
+edits to ungated Rust, protect the gate's policy, and hold a turn open while changed code
+is unverified. Which paths are enabled is the owner's decision: never write the list or
+run `kit.sh enable`, `disable`, `on` or `off`. If a hook blocks a tool call, follow its message; do not
 look for another route.
 
 ## Maintaining the kit

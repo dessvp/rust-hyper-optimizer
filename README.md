@@ -22,8 +22,9 @@ These are the steps it runs, in order. Each is safe to run again.
    ```bash
    git clone https://github.com/dessvp/rust-hyper-optimizer.git ~/rust-hyper-optimizer
    ```
-3. **Register it with Claude Code**: the skill link, four hooks, and one marked block in
-   `~/.claude/CLAUDE.md`. Existing settings are kept, with a backup:
+3. **Register it with Claude Code**: four hooks in `~/.claude/settings.json`, and nothing
+   else. Existing settings are kept, with a backup. This alone changes nothing in any
+   session: the kit applies only where you enable it (step 5).
    ```bash
    ~/rust-hyper-optimizer/scripts/install-claude.sh
    ```
@@ -33,19 +34,26 @@ These are the steps it runs, in order. Each is safe to run again.
    ```bash
    ~/rust-hyper-optimizer/template/gate.sh setup
    ```
-5. **Verify.** Every line must read `ok`, and the guard must answer the probe:
+5. **Enable it where you want it** ([Where it applies](#where-it-applies)): a repository,
+   one folder of a monorepo, or the folder a new project will go into. This step is yours:
+   Claude is refused it.
+   ```bash
+   ~/rust-hyper-optimizer/scripts/kit.sh enable <path>
+   ```
+6. **Verify.** Every line must read `ok`, the guard must answer the probe, and the enabled
+   paths are listed:
    ```bash
    ~/rust-hyper-optimizer/scripts/install-claude.sh --status
    ```
-6. **Start a new Claude Code session.** Hooks load when a session starts.
+7. **Start a new Claude Code session** in an enabled folder. Hooks load when a session starts.
 
-**Update:** run `git -C ~/rust-hyper-optimizer pull`, then step 3 again. Every project
-brings its policy files up to the kit's at its next session.
+**Update:** run `git -C ~/rust-hyper-optimizer pull`, then step 3 again. Every enabled
+project brings its policy files up to the kit's at its next session.
 
 **Uninstall:**
 
-1. Remove everything step 3 added (the skill link, the hooks with the settings restored,
-   the CLAUDE.md block):
+1. Remove everything the kit added to `~/.claude` (the hooks, with the settings restored,
+   and the list of enabled paths):
    ```bash
    ~/rust-hyper-optimizer/scripts/install-claude.sh --uninstall
    ```
@@ -57,6 +65,37 @@ brings its policy files up to the kit's at its next session.
      `~/.local/state/hydra` (the removed hydra tool's builds and indexes).
 3. Projects keep their `gate.sh` and policy files and stay valid on their own: `./gate.sh`
    needs only cargo.
+
+## Where it applies
+
+The kit is opt-in. Its hooks do something only under the paths you enable; in every other
+folder, repository and session they print nothing, block nothing and add nothing to a
+prompt, as if the kit were not installed. Installing it enables nothing.
+
+```bash
+~/rust-hyper-optimizer/scripts/kit.sh enable ~/code/my-service        # a repository
+~/rust-hyper-optimizer/scripts/kit.sh enable ~/work/monorepo/mcp      # one folder of a monorepo
+~/rust-hyper-optimizer/scripts/kit.sh enable ~/code/tool/src/main.rs  # a single file
+~/rust-hyper-optimizer/scripts/kit.sh disable ~/code/my-service       # stop applying it there
+~/rust-hyper-optimizer/scripts/kit.sh list                            # where it applies now
+~/rust-hyper-optimizer/scripts/kit.sh off                             # off everywhere, the list is kept
+~/rust-hyper-optimizer/scripts/kit.sh on                              # back on
+```
+
+- The list is `~/.claude/rust-guard/enabled`, one absolute path per line. A directory
+  covers everything below it. A path may be enabled before it exists, so you can enable
+  the folder a new project will be scaffolded into.
+- A change takes effect at the next tool call. The rules are given to Claude when a session
+  starts, so start a new session in a folder after enabling it.
+- Only you change the list: Claude's writes to it, and `kit.sh enable`, `disable`, `off`
+  and `on` run by Claude, are refused. That one protection is all the hooks do outside the
+  enabled paths.
+- A project can be one folder of a repository that is not yours (a monorepo). Enable that
+  folder: Rust elsewhere in the repository is not touched, and `new-project.sh` and
+  `adopt.sh` leave the repository's git settings and hooks alone (see `ENFORCE.md`).
+- A session opened above an enabled folder (at the top of the monorepo) is held to the
+  gate and refused the same things when it works in that folder, but is not given the
+  rules at its start. Open sessions in the enabled folder.
 
 ## The lean kit: what enforces what
 
@@ -71,13 +110,14 @@ that hold Claude to them, and nothing else to install or maintain:
 | Which crates: rustls only, no superseded error or CLI crates, licences, advisories | `deny.toml`, crates and versions taken from `docs/rust-kit/stack.md` |
 | Architecture: what goes in `domain`, `adapters` and `app`, the state machine written down | `./gate.sh arch` |
 | Format, tests, mutation testing of the domain, miri on audited `unsafe` | `./gate.sh` |
-| Done means checked | the Stop hook: a turn in a gated repository does not end until `./gate.sh` passes |
-| How a project starts | the PreToolUse hook: no `cargo new` or hand-written workspace; no Rust edits in a repository that has not been adopted |
-| What is the owner's | the PreToolUse hook: the policy files, `relock` and `baseline`, the kit's own files, the pre-push backstop |
-| The idioms and the reasons behind them | `SKILL.md`, `AGENTS.md` and the `references/` pages, put in front of Claude at session start |
-| Merge requests of about 1,500–2,000 changed lines | `AGENTS.md` and the standing rule (larger only when the functionality cannot be split) |
+| Done means checked | the Stop hook: a turn in a gated repository under an enabled path does not end until `./gate.sh` passes |
+| How a project starts | the PreToolUse hook, under an enabled path: no `cargo new` or hand-written workspace; no Rust edits in a repository that has not been adopted |
+| What is the owner's | the PreToolUse hook: the policy files, `relock` and `baseline`, the kit's own files, the pre-push backstop, and the list of enabled paths |
+| The idioms and the reasons behind them | `SKILL.md`, `AGENTS.md` and the `references/` pages, put in front of Claude at session start in an enabled path |
+| Merge requests of about 1,500–2,000 changed lines | `AGENTS.md` and the rule given at session start (larger only when the functionality cannot be split) |
 
-How Claude reads, searches or counts is never refused.
+How Claude reads, searches or counts is never refused. Outside the enabled paths nothing
+at all is refused or added ([Where it applies](#where-it-applies)).
 
 **Why hydra is gone (2026-11-22).** hydra was a code-intelligence tool for Claude: an index,
 a measured map of which tests reach each function, and an MCP server. Its last version was
@@ -163,11 +203,13 @@ writes them with the change, not when asked.
 
 ## Use it
 
-**Once per machine: make Claude enforce it.** This registers the hooks that turn the
-workflow from a request into a rule (details and limits in `ENFORCE.md`):
+**Once per machine: register the hooks,** which turn the workflow from a request into a
+rule (details and limits in `ENFORCE.md`). **Then enable it** for each repository or folder
+it should apply to; it applies nowhere else:
 
 ```bash
 scripts/install-claude.sh
+scripts/kit.sh enable <path>
 ```
 
 **Once per machine: install the verification tools** at the pinned versions (cargo-deny,
@@ -179,16 +221,17 @@ runs, and reports those steps as `SKIPPED`.
 template/gate.sh setup
 ```
 
-**Then just ask.** With the hooks installed there is nothing to remember: a Rust request
-is routed to the skill, a new project is scaffolded from the template, an existing
-repository is adopted before it is changed, and a turn does not end while changed code is
-unverified. Ready-to-paste prompts for every kind of task are under [Prompts](#prompts).
+**Then just ask, in a session opened in an enabled folder.** There is nothing to remember:
+a Rust request is routed to the skill, a new project is scaffolded from the template, an
+existing repository is adopted before it is changed, and a turn does not end while changed
+code is unverified. Ready-to-paste prompts for every kind of task are under [Prompts](#prompts).
 
 > Build a Rust `<service / tool / library>` in `<dir>`: `<what it should do>`.
 
 > In the Rust repository `<repo>`: `<harden / refactor / optimise what>`.
 
-Without the hooks (another agent, or a chat without tools), name the skill explicitly:
+Without the hooks, or in a folder that is not enabled (another agent, a chat without
+tools), name the skill explicitly:
 "Use the skill in `<path to this folder>` (read `SKILL.md` first)…".
 
 Or run the scripts yourself:
@@ -215,10 +258,11 @@ the entities and their rules, the lifecycle, the limits on input, the hot path, 
 storage. A field you leave out is one Claude has to guess or ask about.
 
 Open the session in the right folder: where your projects live for a new project (never
-the kit folder), the project itself for everything else.
+the kit folder), the project itself for everything else. That folder has to be enabled
+(`scripts/kit.sh enable <path>`) for the hooks to apply.
 
-If the hooks are not installed (`scripts/install-claude.sh --status` tells you), or the
-agent is not Claude Code, put this line first when you start or adopt a project. A
+If the hooks are not installed or the folder is not enabled (`scripts/install-claude.sh
+--status` shows both), or the agent is not Claude Code, put this line first when you start or adopt a project. A
 project that already has `gate.sh` carries its own rules and does not need it:
 
 ```text
@@ -777,8 +821,8 @@ A hook denied that. What does it protect, and what would I have to do to allow i
 
 ### Change the kit itself
 
-Open the session in the kit folder. With the hooks installed, its files cannot be edited
-from anywhere else.
+Open the session in the kit folder. From a session in an enabled path its files cannot be
+edited.
 
 ```text
 Bring the pins up to date: the latest stable Rust, cargo update in the template, newer
@@ -901,7 +945,8 @@ project's first full gate takes about a minute. Measured on one machine (10 core
 | `scripts/new-project.sh` | Scaffold a project from the template, of one kind (`--kind service|lib|cli|worker|engine`) |
 | `scripts/adopt.sh` | Put an existing repository under the gate, with a ratchet |
 | `scripts/update-project.sh` | Bring an existing project's rules (`AGENTS.md`) and reference pages up to this kit. Never its code or the gate's policy; `--check` only reports |
-| `scripts/install-claude.sh` | Register the skill, the hooks and the standing rule in `~/.claude` (`--status`, `--uninstall`) |
+| `scripts/install-claude.sh` | Register the four hooks in `~/.claude/settings.json` (`--status`, `--uninstall`). Enables nothing by itself |
+| `scripts/kit.sh` | Where the kit applies: `enable <path>`, `disable <path>`, `list`, `off`, `on`. The owner's commands |
 | `scripts/test-enforcement.sh` | The checks of the hooks, the installer and the gate's bookkeeping, run in a sandbox |
 | `scripts/test-backstop.sh` | 12 checks of the pre-push hook against a real bare remote |
 | `scripts/test-rules.sh` | 18 checks that the gate's design rules hold on a scaffold, clean and broken |
@@ -979,6 +1024,20 @@ The pins were then moved to Rust 1.99.1 and cargo-deny 0.20.2, and the `deps` st
   · fmt ok`. `install-claude.sh` installs four hooks and the standing rule into a sandbox
   config and `--uninstall` leaves it exactly as it was; on a real installation it also takes
   away the old hydra MCP server.
+
+- **Opt-in** (2026-12-01): the hooks apply only under the paths enabled with
+  `scripts/kit.sh`; the install no longer writes a block into `~/.claude/CLAUDE.md` or links
+  the skill into `~/.claude/skills`. `scripts/test-enforcement.sh` (304 checks) proves, in a
+  sandboxed config directory: a cargo repository and a gated project that are not enabled
+  get no output, exit 0 and no state from all four events (a prompt that says Rust, an edit
+  to a `.rs` file, `cargo new`, a Stop); an enabled folder of a git repository is enforced
+  while a sibling crate is not; a single enabled file; enable, disable, off and on; Claude's
+  writes to the list and its `kit.sh` commands are refused. `new-project.sh` and `adopt.sh`
+  in a folder of another repository leave `core.hooksPath` unset and write nothing above
+  the folder. A silent hook call costs about 4 ms with nothing enabled and about 15 ms with
+  a list. Not seen live in the desktop app yet, and the full gate has not been run in a
+  project that is a folder of another repository (mutation testing scopes itself with
+  `git diff`, whose paths are relative to the top of the repository).
 
 - **Full gate** on the scaffold with Postgres and on the `--no-pg` scaffold: lint, 25
   tests, 4 database tests against a real Postgres 17, `cargo deny`, the Kani proof, a fuzz
