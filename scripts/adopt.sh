@@ -33,7 +33,8 @@ REPO="$(cd "$REPO_ARG" && pwd)"
 
 # Adoption should be one reviewable change, separate from work in progress.
 if git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    if [ "$ALLOW_DIRTY" -eq 0 ] && [ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ]; then
+    # Only this folder counts: in a monorepo the rest of the repository is not ours to judge.
+    if [ "$ALLOW_DIRTY" -eq 0 ] && [ -n "$(git -C "$REPO" status --porcelain -- . 2>/dev/null)" ]; then
         echo "$REPO has uncommitted changes: commit or stash them first (or pass --allow-dirty)." >&2
         exit 1
     fi

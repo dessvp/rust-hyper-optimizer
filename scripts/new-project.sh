@@ -115,11 +115,11 @@ if command -v cargo >/dev/null 2>&1; then
     cargo metadata --format-version 1 --offline >/dev/null 2>&1 ||
         cargo metadata --format-version 1 >/dev/null 2>&1 || true
 fi
-./gate.sh relock >/dev/null
 if command -v git >/dev/null 2>&1 && ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     git init -q .
 fi
-install_git_backstop "$KIT" "$TARGET"
+install_git_backstop "$KIT" "$TARGET" # before the lock: a folder of someone else's repository gets no pre-push hook
+./gate.sh relock >/dev/null
 
 cat <<EOF
 Scaffolded $TARGET  (kind: $KIND, binary: $NAME, postgres: $([ "$PG" -eq 1 ] && echo yes || echo no))

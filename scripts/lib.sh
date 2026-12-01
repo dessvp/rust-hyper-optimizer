@@ -154,12 +154,36 @@ install_agent_hooks() { # install_agent_hooks <kit> <project>
     chmod +x "$2/.claude/hooks/rust-guard.sh"
 }
 
+# A project may be a folder inside a git repository that is not the project's own (one
+# folder of a monorepo). That repository's git settings, hooks and other folders are not the
+# kit's to touch.
+inside_other_repo() { # inside_other_repo <existing dir>: it lies below the top of a git work tree
+    local top dir
+    top="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" || return 1
+    [ -n "$top" ] || return 1
+    top="$(cd -P "$top" && pwd)"
+    dir="$(cd -P "$1" && pwd)"
+    [ "$top" != "$dir" ]
+}
+
 # The backstop that needs no forge: a pre-push hook that refuses to send anything the full
 # gate has not passed. Git runs it from .githooks/ once core.hooksPath points there. A
 # repository that already routes its hooks elsewhere keeps its setting and is told how to
-# chain the gate's hook in.
+# chain the gate's hook in. A project in a folder of someone else's repository gets no
+# backstop: git has one hooks path for the whole repository, and it is not the kit's.
 install_git_backstop() { # install_git_backstop <kit> <project>
     local project="${2:?}" current
+    if inside_other_repo "$project"; then
+        # The scaffold copied the template's hook: take it out again. A hook of the owner's stays.
+        if cmp -s "$1/template/.githooks/pre-push" "$project/.githooks/pre-push"; then
+            rm -f "$project/.githooks/pre-push"
+            rmdir "$project/.githooks" 2>/dev/null || true
+        fi
+        echo "note: $project is a folder inside the git repository $(git -C "$project" rev-parse --show-toplevel)." >&2
+        echo "      That repository's git settings and hooks are left alone, so the pre-push backstop is NOT installed:" >&2
+        echo "      nothing stops a push of code the gate has not passed. The gate and the Claude hooks work as usual." >&2
+        return 0
+    fi
     mkdir -p "$project/.githooks"
     if [ ! -e "$project/.githooks/pre-push" ]; then
         cp "$1/template/.githooks/pre-push" "$project/.githooks/pre-push"
