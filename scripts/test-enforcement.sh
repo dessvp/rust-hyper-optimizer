@@ -5,19 +5,27 @@
 # send, and the answer is checked. Everything runs in a temporary directory with its own
 # CLAUDE_CONFIG_DIR, so the real ~/.claude is never read or written. The directory has a
 # space in its name on purpose: real projects live under paths like "Application Support".
+#
+# The kit is opt-in. The first part runs with the test directory ($W) and the kit folder
+# enabled, and checks what the guard enforces there. "Opt-in" then checks a second
+# directory ($O) that is not enabled: every event must be silent in it.
 set -u
 
 KIT="$(cd -P "$(dirname "$0")/.." && pwd)"
 W="$(mktemp -d "${TMPDIR:-/tmp}/kit enforce.XXXXXX")"
 W="$(cd -P "$W" && pwd)"
+O="$(mktemp -d "${TMPDIR:-/tmp}/kit outside.XXXXXX")"
+O="$(cd -P "$O" && pwd)"
 DUMMY=""
-trap '[ -n "$DUMMY" ] && kill "$DUMMY" 2>/dev/null; rm -rf "${W:?}"' EXIT
+trap '[ -n "$DUMMY" ] && kill "$DUMMY" 2>/dev/null; rm -rf "${W:?}" "${O:?}"' EXIT
 export CLAUDE_CONFIG_DIR="$W/claude"
 export TMPDIR="$W/tmp"
 mkdir -p "$TMPDIR"
 export RUST_GUARD_SCRATCH="" # these tests live in a temp dir: do not exempt it
 unset RUST_GUARD RUST_GUARD_PUSHES CLAUDE_PROJECT_DIR
 GUARD="$KIT/hooks/rust-guard.sh"
+KITSH="$KIT/scripts/kit.sh"
+LIST="$CLAUDE_CONFIG_DIR/rust-guard/enabled"
 PASS=0
 FAIL=0
 
@@ -45,6 +53,19 @@ is() { # is <label> <command...>: the command must succeed
     if "$@" >/dev/null 2>&1; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "FAIL  $label"; fi
 }
 
+quiet() { # quiet <label> <event> <json>: as if the kit were not installed — no output, exit 0, no state kept
+    local label="$1" out rc
+    out="$(printf '%s' "$3" | TMPDIR="$O/tmp" "$GUARD" "$2" 2>&1)"
+    rc=$?
+    if [ -z "$out" ] && [ "$rc" -eq 0 ] && [ -z "$(ls -A "$O/tmp")" ]; then
+        PASS=$((PASS + 1))
+    else
+        FAIL=$((FAIL + 1))
+        printf 'FAIL  %s\n      wanted silence\n      got    exit %s, state: %s, output: %s\n' "$label" "$rc" "$(ls -A "$O/tmp" | tr '\n' ' ')" "${out:-<nothing>}"
+        rm -rf "${O:?}/tmp" && mkdir -p "$O/tmp" # one failure is one failure
+    fi
+}
+
 read_call() { jq -cn --arg f "$1" --arg l "$2" --arg c "$3" --arg s "${4:-s1}" '{hook_event_name: "PreToolUse", tool_name: "Read", tool_input: ({file_path: $f} + (if $l == "" then {} else {limit: ($l | tonumber)} end)), cwd: $c, session_id: $s}'; }
 edit() { jq -cn --arg t "${3:-Edit}" --arg f "$1" --arg c "$2" --arg s "${4:-s1}" '{hook_event_name: "PreToolUse", tool_name: $t, tool_input: {file_path: $f}, cwd: $c, session_id: $s}'; }
 bash_call() { jq -cn --arg cmd "$1" --arg c "$2" --arg s "${3:-s1}" '{hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: {command: $cmd}, cwd: $c, session_id: $s}'; }
@@ -69,6 +90,9 @@ seq 1 400 | sed 's/^/pub const C/;s/$/: u8 = 0;/' >"$W/big.rs"
 seq 1 700 | sed 's|^|// line |' >"$G/crates/adapters/src/long_table.rs"
 printf '[package]\nname = "ungated"\nversion = "0.1.0"\nedition = "2021"\n' >"$U/Cargo.toml"
 echo 'pub fn f() {}' >"$U/src/lib.rs"
+# The kit applies where the owner enabled it: here, the test directory and the kit folder.
+"$KITSH" enable "$W" >/dev/null
+"$KITSH" enable "$KIT" >/dev/null
 
 # ── PreToolUse: an ungated repository, a new project, unrelated files ────────
 check "edit .rs in an ungated repo is denied" "deny:adopt.sh" "$(run pre "$(edit "$U/src/lib.rs" "$U")")"
@@ -182,7 +206,9 @@ is "adopt.sh refuses a repository inside the kit" sh -c "! '$KIT/scripts/adopt.s
 # ── SessionStart and UserPromptSubmit ────────────────────────────────────────
 check "session in a gated repo states the contract" "context:under the rust-hyper-optimizer gate" "$(run session "$(start "$G" s2)")"
 check "session in an ungated repo names adopt.sh" "context:adopt.sh" "$(run session "$(start "$U" s2)")"
-check "session elsewhere adds nothing" "allow" "$(run session "$(start "$N" s2)")"
+check "session in an enabled folder with no Rust yet gives the standing rule and the kit's path" "context:$KIT/SKILL.md" "$(run session "$(start "$N" s2)")"
+check "and so does one in an ungated repo" "context:Never work around it" "$(run session "$(start "$U" s2)")"
+check "and one in a gated repo" "context:Never work around it" "$(run session "$(start "$G" s2)")"
 check "a Rust request outside any repo is pointed at the kit" "context:new-project.sh" "$(run prompt "$(prompt "build me a small Rust service with axum" "$N")")"
 check "a request naming a .rs file is pointed at the kit" "context:rust-hyper-optimizer" "$(run prompt "$(prompt "port main.rs to async" "$N")")"
 check "an unrelated request adds nothing" "allow" "$(run prompt "$(prompt "fix the trust issue in my python script" "$N")")"
@@ -304,6 +330,145 @@ check "in-repo copy protects the policy on a machine without the user install" "
 check "in-repo copy holds an unverified stop" "hold" "$(run stop "$(stop "$G" false st1)" "$COPY")"
 check "in-repo copy does not police other repositories" "allow" "$(run pre "$(edit "$U/src/lib.rs" "$U")" "$COPY")"
 
+# ── opt-in: outside the enabled paths the kit is silent ───────────────────────
+mkdir -p "$O/tmp" "$O/repo/src" "$O/plain"
+printf '[package]\nname = "outside"\nversion = "0.1.0"\nedition = "2021"\n' >"$O/repo/Cargo.toml"
+echo 'pub fn f() {}' >"$O/repo/src/lib.rs"
+"$KIT/scripts/new-project.sh" "$O/gated" --name outside-gated --no-pg >/dev/null 2>&1 || { echo "FAIL  could not scaffold the second gated fixture"; exit 1; }
+quiet "a session in a cargo repo that is not enabled gets nothing" session "$(start "$O/repo" o1)"
+quiet "a prompt there that says Rust gets nothing" prompt "$(prompt "build me a Rust service with tokio and axum, edit main.rs and Cargo.toml" "$O/repo" o1)"
+quiet "an edit to a .rs file there is not looked at" pre "$(edit "$O/repo/src/lib.rs" "$O/repo" Edit o1)"
+quiet "nor an edit to its Cargo.toml" pre "$(edit "$O/repo/Cargo.toml" "$O/repo" Edit o1)"
+quiet "nor a hand-written Cargo.toml for a new project" pre "$(edit "$O/plain/svc/Cargo.toml" "$O/plain" Write o1)"
+quiet "nor cargo new" pre "$(bash_call "cargo new svc" "$O/plain" o1)"
+quiet "nor cargo init after a cd" pre "$(bash_call "cd \"$O/repo\" && cargo init --lib" "$O/plain" o1)"
+quiet "nor git push --no-verify" pre "$(bash_call "git push --no-verify origin main" "$O/repo" o1)"
+quiet "nor git's hooks path" pre "$(bash_call "git config core.hooksPath .husky" "$O/repo" o1)"
+quiet "nor a .rust-gate-off file" pre "$(edit "$O/repo/.rust-gate-off" "$O/repo" Write o1)"
+quiet "nor one made with touch" pre "$(bash_call "touch .rust-gate-off" "$O/repo" o1)"
+quiet "a Stop there is not held" stop "$(stop "$O/repo" false o1)"
+quiet "a project that has the gate but is not enabled: session" session "$(start "$O/gated" o2)"
+quiet "its policy files are its owner's business" pre "$(edit "$O/gated/clippy.toml" "$O/gated" Write o2)"
+quiet "and so are relock" pre "$(bash_call "./gate.sh relock" "$O/gated" o2)"
+quiet "and its gate records" pre "$(bash_call "rm -f .gate-pass" "$O/gated" o2)"
+run pre "$(edit "$O/gated/crates/domain/src/lib.rs" "$O/gated" Edit o2)" >/dev/null
+echo '// changed, not enabled' >>"$O/gated/crates/domain/src/lib.rs"
+quiet "and a Stop after changing its code" stop "$(stop "$O/gated" false o2)"
+# A session inside an enabled path, working on a path that is not enabled.
+check "from an enabled folder, Rust that is not enabled is left alone: edit" "allow" "$(run pre "$(edit "$O/repo/src/lib.rs" "$G")")"
+check "and a new Cargo.toml there" "allow" "$(run pre "$(edit "$O/plain/svc/Cargo.toml" "$G" Write)")"
+check "and the policy of a gated project that is not enabled" "allow" "$(run pre "$(edit "$O/gated/clippy.toml" "$G" Write)")"
+# A session outside, working on a path that is enabled.
+check "from outside, an enabled project's policy is still protected" "deny:locked gate policy" "$(run pre "$(edit "$G/clippy.toml" "$O/plain" Write)")"
+check "and so is its relock, named by path" "deny:owner" "$(run pre "$(bash_call "cd \"$G\" && ./gate.sh relock" "$O/plain")")"
+
+# ── opt-in: the list is the owner's, everywhere ──────────────────────────────
+for where in "$O/plain" "$G"; do
+    check "Claude cannot write the list of enabled paths (from $where)" "deny:Only the owner" "$(run pre "$(edit "$LIST" "$where" Write)")"
+    check "nor the off switch" "deny:Only the owner" "$(run pre "$(edit "$CLAUDE_CONFIG_DIR/rust-guard/off" "$where" Write)")"
+    check "nor with a shell redirect" "deny:Only the owner" "$(run pre "$(bash_call "echo /somewhere >> \"$LIST\"" "$where")")"
+    check "nor by the home-relative name" "deny:Only the owner" "$(run pre "$(bash_call "echo /x >> ~/.claude/rust-guard/enabled" "$where")")"
+    check "nor by removing the folder" "deny:Only the owner" "$(run pre "$(bash_call "rm -rf \"$CLAUDE_CONFIG_DIR/rust-guard\"" "$where")")"
+    check "nor run kit.sh enable" "deny:owner's commands" "$(run pre "$(bash_call "\"$KITSH\" enable \"$O/repo\"" "$where")")"
+    check "nor kit.sh disable" "deny:owner's commands" "$(run pre "$(bash_call "scripts/kit.sh disable ." "$where")")"
+    check "nor kit.sh off" "deny:owner's commands" "$(run pre "$(bash_call "cd \"$KIT\" && ./scripts/kit.sh off" "$where")")"
+    check "nor kit.sh on" "deny:owner's commands" "$(run pre "$(bash_call "bash scripts/kit.sh on" "$where")")"
+done
+check "kit.sh list is anyone's to run" "allow" "$(run pre "$(bash_call "\"$KITSH\" list" "$O/plain")")"
+check "and the list may be read" "allow" "$(run pre "$(bash_call "cat \"$LIST\"" "$O/plain")")"
+quiet "by its home-relative name too, from anywhere" pre "$(bash_call "cat ~/.claude/rust-guard/enabled" "$O/plain")"
+is "none of that changed the list" sh -c "[ \"\$('$KITSH' list | grep -c '^enabled')\" = 2 ] && [ ! -e '$CLAUDE_CONFIG_DIR/rust-guard/off' ]"
+
+# ── opt-in: one folder of someone else's git repository ──────────────────────
+M="$O/mono"
+mkdir -p "$M/other/src" "$M/legacy/src"
+git -C "$M" init -q
+for c in other legacy; do
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\npublish = false\n' "$c" >"$M/$c/Cargo.toml"
+    echo 'pub fn f() {}' >"$M/$c/src/lib.rs"
+done
+git -C "$M" add legacy
+git -C "$M" -c user.name=t -c user.email=t@example.invalid commit -q -m legacy
+sub_out="$("$KIT/scripts/new-project.sh" "$M/fw" --name fw --kind lib 2>&1)" || echo "FAIL  could not scaffold into a folder of a repository: $sub_out"
+is "scaffolding into a folder of a repository leaves its hooks path unset" sh -c "[ -z \"\$(git -C '$M' config --get core.hooksPath)\" ]"
+is "writes no .githooks or .claude at the top of that repository" test ! -e "$M/.githooks" -a ! -e "$M/.claude"
+is "installs no pre-push hook in the folder, and says so" sh -c "[ ! -e '$M/fw/.githooks' ] && printf '%s' \"\$1\" | grep -q 'NOT installed'" _ "$sub_out"
+is "does not make the folder a repository of its own" test ! -e "$M/fw/.git"
+is "and the folder is a gated project with its own copy of the hooks" sh -c "cd '$M/fw' && [ -x .claude/hooks/rust-guard.sh ] && ./gate.sh fingerprint"
+is "whose policy lock holds without the pre-push hook" sh -c "cd '$M/fw' && [ \"\$(./gate.sh relock | sed 's/.*: //')\" = \"\$(git -C '$M' show :fw/.gate-lock 2>/dev/null || cat .gate-lock)\" ]"
+# other/ is untracked: the repository as a whole is dirty, the folder being adopted is not.
+adopt_out="$("$KIT/scripts/adopt.sh" "$M/legacy" 2>&1)"
+is "adopting a clean folder of a repository that is dirty elsewhere works" test -x "$M/legacy/gate.sh"
+is "and also leaves git's hooks path alone, with no pre-push hook" sh -c "[ -z \"\$(git -C '$M' config --get core.hooksPath)\" ] && [ ! -e '$M/legacy/.githooks' ] && [ ! -e '$M/.githooks' ] && printf '%s' \"\$1\" | grep -q 'NOT installed'" _ "$adopt_out"
+quiet "before the folder is enabled, nothing is enforced in it" pre "$(edit "$M/fw/clippy.toml" "$M/fw" Write m0)"
+"$KITSH" enable "$M/fw" >/dev/null
+check "an enabled folder of a repository is enforced: policy" "deny:locked gate policy" "$(run pre "$(edit "$M/fw/clippy.toml" "$M/fw" Write m1)")"
+check "and from a session opened at the top of the repository" "deny:locked gate policy" "$(run pre "$(edit "$M/fw/clippy.toml" "$M" Write m2)")"
+check "relock by a relative cd from the top is the owner's" "deny:owner" "$(run pre "$(bash_call "cd fw && ./gate.sh relock" "$M" m2)")"
+check "its code is edited freely" "allow" "$(run pre "$(edit "$M/fw/crates/domain/src/lib.rs" "$M" Edit m2)")"
+check "a session in it is told the contract" "context:under the rust-hyper-optimizer gate" "$(run session "$(start "$M/fw" m1)")"
+echo '// changed in the enabled folder' >>"$M/fw/crates/domain/src/lib.rs"
+check "a Stop after changing its code is held, from the top of the repository too" "hold" "$(run stop "$(stop "$M" false m2)")"
+check "git push --no-verify there is the repository's business: no backstop was installed" "allow" "$(run pre "$(bash_call "git push --no-verify origin main" "$M/fw" m1)")"
+check "and so is git's hooks path" "allow" "$(run pre "$(bash_call "git config core.hooksPath .husky" "$M/fw" m1)")"
+quiet "a session at the top of the repository gets nothing" session "$(start "$M" m3)"
+quiet "nor a prompt there that says Rust" prompt "$(prompt "fix the rust crate in other/" "$M" m3)"
+quiet "a sibling crate is not enforced: session" session "$(start "$M/other" m3)"
+quiet "a sibling crate is not enforced: edit" pre "$(edit "$M/other/src/lib.rs" "$M/other" Edit m3)"
+quiet "nor from the top of the repository" pre "$(edit "$M/other/src/lib.rs" "$M" Edit m3)"
+quiet "nor cargo new beside it" pre "$(bash_call "cargo new another" "$M" m3)"
+quiet "nor the adopted sibling that is not enabled" pre "$(edit "$M/legacy/clippy.toml" "$M/legacy" Write m3)"
+check "nor from a session inside the enabled folder" "allow" "$(run pre "$(edit "$M/other/src/lib.rs" "$M/fw" Edit m1)")"
+quiet "a Stop in a session that only touched the sibling is not held" stop "$(stop "$M" false m3)"
+# Enable, then disable: back to silence, also for a session that already met the project.
+"$KITSH" disable "$M/fw" >/dev/null
+quiet "after disable the policy is no longer protected" pre "$(edit "$M/fw/clippy.toml" "$M/fw" Write m4)"
+quiet "nor a session told anything" session "$(start "$M/fw" m4)"
+check "and a session that changed code while it was enabled is let go" "allow" "$(run stop "$(stop "$M" false m2)")"
+"$KITSH" enable "$M/fw" >/dev/null
+check "enabled again, it is held again" "hold" "$(run stop "$(stop "$M" false m2)")"
+"$KITSH" off >/dev/null
+quiet "kit.sh off silences every enabled path: policy" pre "$(edit "$G/clippy.toml" "$G" Write m5)"
+quiet "kit.sh off: session" session "$(start "$G" m5)"
+quiet "kit.sh off: prompt" prompt "$(prompt "add a rust endpoint" "$N" m5)"
+quiet "kit.sh off: stop" stop "$(stop "$M" false m5)"
+check "but the list stays the owner's" "deny:Only the owner" "$(run pre "$(edit "$LIST" "$G" Write)")"
+check "and so does switching back on" "deny:owner's commands" "$(run pre "$(bash_call "\"$KITSH\" on" "$G")")"
+"$KITSH" on >/dev/null
+check "kit.sh on brings the same paths back" "deny:locked gate policy" "$(run pre "$(edit "$M/fw/clippy.toml" "$M/fw" Write m1)")"
+"$KITSH" disable "$M/fw" >/dev/null
+
+# ── opt-in: a single file ────────────────────────────────────────────────────
+"$KITSH" enable "$M/fw/clippy.toml" >/dev/null
+"$KITSH" enable "$O/repo/src/lib.rs" >/dev/null
+check "a single enabled file in a gated project is enforced" "deny:locked gate policy" "$(run pre "$(edit "$M/fw/clippy.toml" "$M/fw" Write f1)")"
+quiet "the file next to it is not" pre "$(edit "$M/fw/deny.toml" "$M/fw" Write f1)"
+quiet "nor a session in its folder" session "$(start "$M/fw" f1)"
+check "a single enabled file in a crate without the gate is blocked, and the user is asked" "deny:ask the user" "$(run pre "$(edit "$O/repo/src/lib.rs" "$O/repo" Edit f1)")"
+quiet "the file next to it is not" pre "$(edit "$O/repo/src/other.rs" "$O/repo" Write f1)"
+"$KITSH" disable "$M/fw/clippy.toml" >/dev/null
+"$KITSH" disable "$O/repo/src/lib.rs" >/dev/null
+quiet "and disabling the file returns it to silence" pre "$(edit "$M/fw/clippy.toml" "$M/fw" Write f1)"
+
+# ── kit.sh ───────────────────────────────────────────────────────────────────
+is "enable twice lists the path once" sh -c "'$KITSH' enable '$M/fw' && '$KITSH' enable '$M/fw/' && [ \"\$(grep -cxF '$M/fw' '$LIST')\" = 1 ]"
+is "a relative path is stored absolute" sh -c "cd '$M' && '$KITSH' disable fw && ! grep -qxF '$M/fw' '$LIST'"
+is "a path that does not exist yet can be enabled" sh -c "'$KITSH' enable '$O/plain/not-yet/project' && grep -qxF '$O/plain/not-yet/project' '$LIST'"
+check "and is enforced as soon as it is used" "deny:new-project.sh" "$(run pre "$(edit "$O/plain/not-yet/project/Cargo.toml" "$O/plain" Write k1)")"
+is "disable removes it" sh -c "'$KITSH' disable '$O/plain/not-yet/project' && ! grep -q 'not-yet' '$LIST'"
+is "disabling a path that is not listed fails" sh -c "! '$KITSH' disable '$O/plain'"
+is "the whole machine cannot be enabled" sh -c "! '$KITSH' enable /"
+is "the list is back to the two paths this test started with" sh -c "[ \"\$(grep -c . '$LIST')\" = 2 ]"
+mv "$LIST" "$LIST.kept"
+quiet "with no list at all, a gated project is silent: policy" pre "$(edit "$G/clippy.toml" "$G" Write e1)"
+quiet "session" session "$(start "$G" e1)"
+quiet "prompt" prompt "$(prompt "add a rust endpoint" "$N" e1)"
+quiet "stop" stop "$(stop "$G" false st1)"
+: >"$LIST"
+quiet "and the same with an empty list" pre "$(edit "$U/src/lib.rs" "$U" Edit e1)"
+check "the list is still the owner's when it is empty" "deny:Only the owner" "$(run pre "$(edit "$LIST" "$U" Write)")"
+mv "$LIST.kept" "$LIST"
+
 # ── installer ────────────────────────────────────────────────────────────────
 INSTALL="$KIT/scripts/install-claude.sh"
 S="$CLAUDE_CONFIG_DIR/settings.json"
@@ -314,16 +479,18 @@ ORIGINAL='{"model":"x","theme":"dark","hooks":{"PreToolUse":[{"matcher":"Bash","
 printf '%s\n' "$ORIGINAL" >"$S"
 chmod 600 "$S"
 printf '# My notes\n\nKeep this.\n' >"$M"
+memory_before="$(cksum "$M")"
 is "install succeeds" "$INSTALL"
 is "install is reported healthy by --status" "$INSTALL" --status
+is "--status shows the enabled paths" sh -c "'$INSTALL' --status | grep -qF 'enabled  $W'"
 is "the guard leaves the Read tool alone" jq -e '[.hooks.PreToolUse[] | select(.matcher | test("(^|\\|)Read(\\||$)"))] | length == 0' "$S"
 is "four guard hooks are registered" jq -e '[.hooks[][] | .hooks[] | select(.command | contains("rust-guard.sh"))] | length == 4' "$S"
 is "existing settings keys survive" jq -e '.model == "x" and .theme == "dark"' "$S"
 is "an existing hook of the user's survives" jq -e '[.hooks.PreToolUse[] | .hooks[] | select(.command == "echo mine")] | length == 1' "$S"
 is "the settings file keeps its permissions" test "$(mode "$S")" = 600
 is "a backup of the settings as they were is kept" test "$(cat "$S.bak-before-rust-guard")" = "$ORIGINAL"
-is "the standing rule is added and existing notes are kept" sh -c "grep -q 'Keep this.' '$M' && grep -q 'rust-hyper-optimizer:begin' '$M'"
-is "the skill link points at the kit" sh -c "[ \"\$(cd -P '$CLAUDE_CONFIG_DIR/skills/rust-hyper-optimizer' && pwd)\" = '$KIT' ]"
+is "nothing every session reads is touched: CLAUDE.md is as it was" test "$memory_before" = "$(cksum "$M")"
+is "and no skill is linked" test ! -e "$CLAUDE_CONFIG_DIR/skills"
 before="$(cksum "$S" "$M")"
 "$INSTALL" >/dev/null 2>&1
 is "installing twice changes nothing" sh -c "[ \"$before\" = \"\$(cksum '$S' '$M')\" ]"
@@ -332,20 +499,37 @@ jq '.hooks.Stop[0].hooks[0].timeout = 5' "$S" >"$S.edited" && cat "$S.edited" >"
 is "an update repairs the hooks" jq -e '[.hooks.Stop[] | .hooks[] | select(.command | contains("rust-guard.sh")) | .timeout] == [60]' "$S"
 is "and does not replace the backup with settings that already had the hooks" test "$(cat "$S.bak-before-rust-guard")" = "$ORIGINAL"
 check "with the user install present the in-repo copy stands down" "allow" "$(run pre "$(edit "$G/clippy.toml" "$G")" "$COPY")"
-check "the user-level guard answers through the installed command" "deny:locked gate policy" "$(edit "$G/clippy.toml" "$G" | sh -c "$(jq -r '.hooks.PreToolUse[] | .hooks[] | select(.command | contains("rust-guard.sh")) | .command' "$S")")"
-check "messages point at the stable skills path" "deny:$CLAUDE_CONFIG_DIR/skills/rust-hyper-optimizer/scripts/adopt.sh" "$(run pre "$(edit "$U/src/lib.rs" "$U")")"
-check "the kit reached through the skills link is still the kit" "deny:kit folder itself" "$(run pre "$(edit "$CLAUDE_CONFIG_DIR/skills/rust-hyper-optimizer/hooks/rust-guard.sh" "$N")")"
-check "and still maintainable from a kit session" "allow" "$(run pre "$(edit "$CLAUDE_CONFIG_DIR/skills/rust-hyper-optimizer/references/http.md" "$KIT")")"
+installed() { sh -c "$(jq -r --arg e "$1" '.hooks[$e][] | .hooks[] | select(.command | contains("rust-guard.sh")) | .command' "$S")"; }
+check "the user-level guard answers through the installed command" "deny:locked gate policy" "$(edit "$G/clippy.toml" "$G" | installed PreToolUse)"
+check "messages point at the kit by its path" "deny:$KIT/scripts/adopt.sh" "$(run pre "$(edit "$U/src/lib.rs" "$U")")"
+# Installed, the kit must be unobservable outside the enabled paths, through the very
+# commands the settings file runs.
+is "installed: SessionStart outside the enabled paths prints nothing" sh -c "[ -z \"\$1\" ]" _ "$(start "$O/repo" i1 | installed SessionStart 2>&1)"
+is "installed: a Rust prompt outside prints nothing" sh -c "[ -z \"\$1\" ]" _ "$(prompt "write rust with cargo" "$O/repo" i1 | installed UserPromptSubmit 2>&1)"
+is "installed: a .rs edit outside prints nothing" sh -c "[ -z \"\$1\" ]" _ "$(edit "$O/repo/src/lib.rs" "$O/repo" Edit i1 | installed PreToolUse 2>&1)"
+is "installed: cargo new outside prints nothing" sh -c "[ -z \"\$1\" ]" _ "$(bash_call "cargo new x" "$O/plain" i1 | installed PreToolUse 2>&1)"
+is "installed: a Stop outside prints nothing" sh -c "[ -z \"\$1\" ]" _ "$(stop "$O/repo" false i1 | installed Stop 2>&1)"
+mv "$LIST" "$LIST.kept"
+is "installed with nothing enabled, --status is still healthy and says so" sh -c "'$INSTALL' --status | grep -q 'applies nowhere'"
+mv "$LIST.kept" "$LIST"
+# What an older version of the kit put in every session is taken away by an install.
+printf '\n<!-- rust-hyper-optimizer:begin (managed by install-claude.sh; edits here are overwritten) -->\n## Rust\n\nold rule\n<!-- rust-hyper-optimizer:end -->\n' >>"$M"
+mkdir -p "$CLAUDE_CONFIG_DIR/skills"
+ln -s "$KIT" "$CLAUDE_CONFIG_DIR/skills/rust-hyper-optimizer"
+is "--status reports the leftovers of an older install" sh -c "! '$INSTALL' --status && '$INSTALL' --status | grep -c '^OLD' | grep -qx 2"
+"$INSTALL" >/dev/null 2>&1
+is "an install removes the old standing rule and keeps the notes" sh -c "grep -q 'Keep this.' '$M' && ! grep -q 'rust-hyper-optimizer' '$M'"
+is "and the old skill link" test ! -e "$CLAUDE_CONFIG_DIR/skills"
+is "and is healthy again" "$INSTALL" --status
 is "uninstall succeeds" "$INSTALL" --uninstall
 is "uninstall removes only the guard hooks" jq -e '([.hooks[][] | .hooks[] | select(.command | contains("rust-guard.sh"))] | length == 0) and ([.hooks.PreToolUse[] | .hooks[] | select(.command == "echo mine")] | length == 1) and .model == "x"' "$S"
-is "uninstall removes the standing rule and keeps the notes" sh -c "grep -q 'Keep this.' '$M' && ! grep -q 'rust-hyper-optimizer' '$M'"
-is "uninstall removes the skill link" test ! -e "$CLAUDE_CONFIG_DIR/skills/rust-hyper-optimizer"
+is "uninstall keeps the notes" grep -q 'Keep this.' "$M"
+is "uninstall removes the list of enabled paths" test ! -e "$CLAUDE_CONFIG_DIR/rust-guard"
 is "uninstall removes the settings backup" test ! -e "$S.bak-before-rust-guard"
-is "and the skills folder, when nothing else is in it" test ! -d "$CLAUDE_CONFIG_DIR/skills"
 mkdir -p "$CLAUDE_CONFIG_DIR/skills/someone-elses-skill"
 "$INSTALL" >/dev/null 2>&1
 "$INSTALL" --uninstall >/dev/null 2>&1
-is "but never a skills folder that holds other skills" test -d "$CLAUDE_CONFIG_DIR/skills/someone-elses-skill"
+is "a skills folder that holds other skills is never removed" test -d "$CLAUDE_CONFIG_DIR/skills/someone-elses-skill"
 rm -rf "${CLAUDE_CONFIG_DIR:?}/skills"
 printf '{ not json' >"$S"
 is "a broken settings file is refused" sh -c "! '$INSTALL'"
@@ -354,6 +538,7 @@ rm -f "$S" "$M"
 is "install works with no settings file at all" "$INSTALL"
 is "and creates a private one" test "$(mode "$S")" = 600
 is "with the four hooks in it" jq -e '.hooks | length == 4' "$S"
+is "and nothing else: no CLAUDE.md, no skills, no list" test ! -e "$M" -a ! -e "$CLAUDE_CONFIG_DIR/skills" -a ! -e "$CLAUDE_CONFIG_DIR/rust-guard"
 "$INSTALL" --uninstall >/dev/null 2>&1
 is "a full uninstall leaves no hooks key and no memory file" sh -c "jq -e 'has(\"hooks\") | not' '$S' && [ ! -e '$M' ]"
 
