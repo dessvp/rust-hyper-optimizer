@@ -215,5 +215,50 @@ is "a base with no common history falls back to the uncommitted work, without an
 out="$(cd "$MR/stack" && GATE_MUTANTS=all ./gate.sh mutants-scope 2>&1)"
 is "GATE_MUTANTS=all still means everything" sh -c 'printf "%s" "$1" | grep -q "^mutants scope: all"' _ "$out"
 
+# ── a workspace of one framework and several servers, each crate with a declared role ──
+# The layout of an MCP workspace: the framework (protocol, kit, testing), servers that each
+# split into a pure core and a binary, and a certification tool. Roles are declared, not
+# taken from crate names; several domain crates and nested member paths are ordinary.
+F="$W/servers"
+"$KIT/scripts/new-project.sh" "$F" --name servers --kind lib >/dev/null 2>&1 || echo "FAIL  could not scaffold the servers workspace"
+member() { # member <path> <name> <role> <lib|bin> [path dependency…]
+    local dir="$F/$1" name="$2" role="$3" kind="$4" dep
+    shift 4
+    mkdir -p "$dir/src"
+    {
+        printf '[package]\nname = "%s"\ndescription = "%s"\nversion.workspace = true\nedition.workspace = true\nrust-version.workspace = true\npublish.workspace = true\n' "$name" "$name"
+        printf '\n[package.metadata.kit]\nrole = "%s"\n' "$role"
+        if [ "$#" -gt 0 ]; then
+            printf '\n[dependencies]\n'
+            for dep in "$@"; do printf '%s = { path = "%s" }\n' "${dep##*/}" "$(printf '%s' "$1" | sed 's|[^/]*|..|g')/$dep"; done
+        fi
+        printf '\n[lints]\nworkspace = true\n'
+    } >"$dir/Cargo.toml"
+    if [ "$kind" = bin ]; then
+        printf '//! The %s binary.\n\nfn main() {}\n' "$name" >"$dir/src/main.rs"
+    else
+        printf '//! The %s crate.\n' "$name" >"$dir/src/lib.rs"
+    fi
+}
+member mcp-kit/protocol mcp-protocol domain lib
+member mcp-kit/kit mcp-kit adapters lib
+member mcp-kit/testing mcp-testing adapters lib
+for srv in zephyr trino status; do
+    member "mcp-$srv/core" "mcp-$srv-core" domain lib
+    member "mcp-$srv/server" "mcp-$srv" app bin
+done
+member certify/core certify-core domain lib
+member certify/cli certify app bin
+awk '/^members = \[/ { print "members = [\"crates/*\", \"mcp-kit/*\", \"mcp-zephyr/*\", \"mcp-trino/*\", \"mcp-status/*\", \"certify/*\"]"; skip = 1; next }
+     skip && /\]/ { skip = 0; next } skip { next } { print }' "$F/Cargo.toml" >"$F/Cargo.toml.tmp" && mv "$F/Cargo.toml.tmp" "$F/Cargo.toml"
+roles="$(cd "$F" && cargo metadata --format-version 1 --no-deps --offline 2>/dev/null | jq -r '.packages[] | "\(.name) \(.metadata.kit.role // "other")"' | sort)"
+is "every crate of the servers workspace has the role it declares" sh -c 'printf "%s\n" "$1" | grep -qx "mcp-protocol domain" && printf "%s\n" "$1" | grep -qx "mcp-trino app" && [ "$(printf "%s\n" "$1" | grep -c " domain$")" -ge 5 ]' _ "$roles"
+is "no crate of the framework or the servers is role other" sh -c '! printf "%s\n" "$1" | grep -E "^(mcp|certify)" | grep -q " other$"' _ "$roles"
+out="$(cd "$F" && ./gate.sh arch 2>&1)"
+is "the gate's design rules hold on that layout" sh -c 'printf "%s" "$1" | grep -q "^ARCH PASS"' _ "$out"
+[ -n "$(printf '%s' "$out" | grep '^ARCH PASS')" ] || printf '%s\n' "$out" | tail -8 | sed 's/^/      gate:  /'
+muts="$(cd "$F" && cargo metadata --format-version 1 --no-deps --offline 2>/dev/null | jq -r '.packages[] | select((.metadata.kit.role // (if .name == "domain" then "domain" else "" end)) == "domain") | .name' | sort | tr '\n' ' ')"
+is "mutation testing covers every domain crate: the protocol and each server's core" sh -c 'for c in mcp-protocol mcp-zephyr-core mcp-trino-core mcp-status-core certify-core; do printf "%s" "$1" | grep -qw "$c" || exit 1; done' _ "$muts"
+
 echo "rule tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
