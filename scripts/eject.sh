@@ -62,7 +62,7 @@ first_line() { sed -n '1p' "$1" 2>/dev/null; }
 # lines, which adoption fits to the project.
 unbanned() { grep -vE '^[[:space:]]*(\{ *crate *= *"|# [^ ]+: in the dependency graph before the kit came)' "$1"; }
 kit_file() { # kit_file <path in project> <path in the kit>
-    local f="$P/$1" src="$2" commit form tmp ver found=1
+    local f="$P/$1" src="$2" commit form tmp found=1
     [ -f "$f" ] || return 1
     tmp="$(mktemp "${TMPDIR:-/tmp}/kit-eject.XXXXXX")"
     for commit in working $(git -C "$KIT" log --format=%H -- "$src" 2>/dev/null); do

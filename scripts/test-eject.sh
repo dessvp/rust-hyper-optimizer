@@ -49,11 +49,11 @@ for item in gate.sh .gate-lock .gate-pass AGENTS.md CLAUDE.md docs/rust-kit .cla
 done
 is "it lists the hooks path, the ignore lines and the marked code" sh -c 'printf "%s" "$1" | grep -q "core.hooksPath" && printf "%s" "$1" | grep -q "/.gate-pass" && printf "%s" "$1" | grep -q "crates/domain/src/order.rs"' _ "$dry"
 is "it says what it keeps: the build settings, the lint tables, the vendored crate" sh -c 'printf "%s" "$1" | grep -q "rust-toolchain.toml.*--all" && printf "%s" "$1" | grep -q "Cargo.toml.*lint" && printf "%s" "$1" | grep -q "crates/lifecycle"' _ "$dry"
-out="$("$EJECT" "$S" --apply 2>&1)"
+"$EJECT" "$S" --apply >/dev/null 2>&1
 is "--apply succeeds" test $? -eq 0
 left="$(traces "$S")"
 is "no trace of the kit is left" test -z "$left"
-[ -z "$left" ] || printf '      left: %s\n' $left
+[ -z "$left" ] || printf '%s\n' "$left" | sed 's/^/      left: /'
 is "git's own hooks folder is used again" test -z "$(git -C "$S" config --get core.hooksPath)"
 is "the code is all there" sh -c "cd '$S' && [ -f crates/domain/src/order.rs ] && [ -f crates/lifecycle/src/lib.rs ] && [ -f Cargo.lock ] && [ -f fuzz/fuzz_targets/order_events.rs ]"
 is "the manifests still parse" sh -c "cd '$S' && cargo metadata --format-version 1 --no-deps --offline"
@@ -63,7 +63,6 @@ is "a kit:borrow reason survives as a plain comment" grep -q '^// a view over an
 is "a doc block keeps its own lines when its kit:example note goes" sh -c "head -3 '$S/crates/domain/src/order.rs' | grep -q '^//! The order entity' && ! grep -q 'Mirror its shape' '$S/crates/domain/src/order.rs'"
 is "no doc block is left ending in an empty //! line" sh -c "! grep -rn -A1 '^//!\$' '$S/crates' --include='*.rs' | grep -qE '^[^:]+-[0-9]+-(use |\$|#!?\[|pub |mod )'"
 is "the change is only removals and the marker edits git can show" sh -c "cd '$S' && git status --porcelain | grep -qv '^ [DM] \\|^D '; [ \$? -ne 0 ]"
-again="$("$EJECT" "$S" 2>&1)"
 is "ejecting twice is refused: nothing of the kit is left" sh -c '! "$1" "$2" >/dev/null 2>&1' _ "$EJECT" "$S"
 "$EJECT" "$S" --apply --all >/dev/null 2>&1 || true
 g "$S" stash -q 2>/dev/null

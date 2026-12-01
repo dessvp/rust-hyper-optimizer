@@ -43,7 +43,7 @@ UPDATE="$K/scripts/update-project.sh"
 printf '# Working rules\n\nThe rules as an earlier kit shipped them.\n' >"$K/template/AGENTS.md"
 printf '\nA sentence only the earlier page had.\n' >>"$K/references/refactor.md"
 echo "2020.01.01" >"$K/VERSION"
-git init -q "$K" && kgit add -A && kgit commit -qm "kit version 1" || { echo "FAIL  could not create the test kit"; exit 1; }
+{ git init -q "$K" && kgit add -A && kgit commit -qm "kit version 1"; } || { echo "FAIL  could not create the test kit"; exit 1; }
 
 A="$W/from history"   # no note of its rules: found in the kit's git history
 B="$W/from note"      # carries the note of its rules
@@ -61,7 +61,7 @@ is "a project scaffolded from version 1 notes which rules it holds" grep -q '^ru
 cp "$KIT/template/AGENTS.md" "$K/template/AGENTS.md"
 cp "$KIT/references/refactor.md" "$K/references/refactor.md"
 echo "2020.02.02" >"$K/VERSION"
-kgit add -A && kgit commit -qm "kit version 2" || { echo "FAIL  could not create version 2 of the test kit"; exit 1; }
+{ kgit add -A && kgit commit -qm "kit version 2"; } || { echo "FAIL  could not create version 2 of the test kit"; exit 1; }
 K2="$W/kit without history"
 cp -R "$K" "$K2"
 rm -rf "${K2:?}/.git"
@@ -124,7 +124,7 @@ printf '\nA later rule.\n' >>"$K/template/AGENTS.md"
 before="$(tree "$C")"
 "$UPDATE" "$C" >/dev/null 2>&1
 same "a kit change not yet committed reaches no project" "$before" "$(tree "$C")"
-kgit add -A && kgit commit -qm "a later rule" || { echo "FAIL  could not commit the later rule"; exit 1; }
+{ kgit add -A && kgit commit -qm "a later rule"; } || { echo "FAIL  could not commit the later rule"; exit 1; }
 "$UPDATE" "$C" >/dev/null 2>&1
 is "a later version of the kit's rules is offered again" cmp -s "$C/AGENTS.md.kit" "$K/template/AGENTS.md"
 same "and the edited rules are still untouched" "$rules_before" "$(cksum <"$C/AGENTS.md")"
@@ -190,7 +190,7 @@ printf '\n# the owner allows one more\n' >>"$H/deny.toml"
 (cd "$H" && ./gate.sh relock >/dev/null 2>&1)
 # Version 3 of the kit allows one more licence.
 sed -i.bak 's/^  "Zlib",$/  "Zlib",\n  "0BSD",/' "$K/template/deny.toml" && rm -f "$K/template/deny.toml.bak"
-kgit add -A && kgit commit -qm "kit version 3: one more licence" || { echo "FAIL  could not create version 3 of the test kit"; exit 1; }
+{ kgit add -A && kgit commit -qm "kit version 3: one more licence"; } || { echo "FAIL  could not create version 3 of the test kit"; exit 1; }
 out="$("$UPDATE" "$G" --check 2>&1)"
 is "--check names the policy file that would follow the kit" sh -c 'printf "%s" "$1" | grep -q "would be replaced with the kit.s: deny.toml"' _ "$out"
 "$UPDATE" "$G" >/dev/null 2>&1
@@ -231,7 +231,7 @@ sed -i.bak 's/^missing_docs = "warn"$/missing_docs = "deny"/' "$M/Cargo.toml" &&
 (cd "$M" && ./gate.sh relock >/dev/null 2>&1)
 # Version 4 of the kit lowers a lint's level.
 sed -i.bak 's/^unreachable_pub = "deny"$/unreachable_pub = "warn"/; s/^missing_docs = "warn"$/missing_docs = "allow"/' "$K/template/Cargo.toml" && rm -f "$K/template/Cargo.toml.bak"
-kgit add -A && kgit commit -qm "kit version 4: lint levels" || { echo "FAIL  could not create version 4 of the test kit"; exit 1; }
+{ kgit add -A && kgit commit -qm "kit version 4: lint levels"; } || { echo "FAIL  could not create version 4 of the test kit"; exit 1; }
 out="$("$UPDATE" "$L" 2>&1)"
 is "a lint line at a value the kit shipped follows the kit" grep -q '^unreachable_pub = "warn"$' "$L/Cargo.toml"
 is "and the answer says which" sh -c 'printf "%s" "$1" | grep -q "follow the kit: .*unreachable_pub"' _ "$out"

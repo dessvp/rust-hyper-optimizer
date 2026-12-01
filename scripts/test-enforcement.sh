@@ -61,7 +61,7 @@ quiet() { # quiet <label> <event> <json>: as if the kit were not installed — n
         PASS=$((PASS + 1))
     else
         FAIL=$((FAIL + 1))
-        printf 'FAIL  %s\n      wanted silence\n      got    exit %s, state: %s, output: %s\n' "$label" "$rc" "$(ls -A "$O/tmp" | tr '\n' ' ')" "${out:-<nothing>}"
+        printf 'FAIL  %s\n      wanted silence\n      got    exit %s, state: %s, output: %s\n' "$label" "$rc" "$(find "$O/tmp" -mindepth 1 -maxdepth 1 -exec basename {} \; | tr '\n' ' ')" "${out:-<nothing>}"
         rm -rf "${O:?}/tmp" && mkdir -p "$O/tmp" # one failure is one failure
     fi
 }

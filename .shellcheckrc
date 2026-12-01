@@ -1,0 +1,4 @@
+# shellcheck settings for the kit's own scripts (scripts/selftest.sh runs it over every one).
+# SC2016: the kit passes jq programs, awk programs and `sh -c` bodies in single quotes on
+# purpose: they are expanded by that program, never by this shell.
+disable=SC2016
