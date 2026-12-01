@@ -11,58 +11,102 @@
 # The script always exits 0 and fails open with a visible message: a broken guard must
 # never brick a session.
 #
-# Owner controls:
-#   RUST_GUARD=off               switch the guard off (environment variable)
-#   touch <repo>/.rust-gate-off  exempt one repository, and everything below it
-#   RUST_GUARD_PUSHES=2          times Stop pushes back before letting go with a warning
-#   RUST_GUARD_SCRATCH=a:b       path prefixes where ungated Rust is allowed (default: temp dirs)
+# The guard is opt-in. It applies only under the paths the owner has enabled, one absolute
+# path per line (a directory and everything below it, or one file), in
+#   ~/.claude/rust-guard/enabled        (or $CLAUDE_CONFIG_DIR/rust-guard/enabled)
+# Everywhere else each event prints nothing and exits 0, as if the kit were not installed.
+# The one thing it does everywhere is keep that list the owner's: Claude may not write it
+# or run the commands that change it.
 #
-# This runs before every tool call, so it is written for speed: paths are walked with
-# shell built-ins, and the helpers answer in $R instead of printing (no subshell each).
+# Owner controls:
+#   scripts/kit.sh enable|disable <path>   add or remove an enabled path
+#   scripts/kit.sh list                    show the enabled paths
+#   scripts/kit.sh off | on                switch the guard off everywhere, and back on
+#   RUST_GUARD=off               switch the guard off (environment variable)
+#   touch <repo>/.rust-gate-off  exempt one repository inside an enabled path
+#   RUST_GUARD_PUSHES=2          times Stop pushes back before letting go with a warning
+#   RUST_GUARD_SCRATCH=a:b       path prefixes inside enabled paths where ungated Rust is allowed
+#
+# This runs before every tool call, so it is written for speed: the enabled list is read
+# and the "nothing to do here" answer is reached with shell built-ins only; paths are walked
+# with built-ins, and the helpers answer in $R instead of printing (no subshell each).
 set -u
 : "${HOME:=/}"
+EVENT="${1:-}"
+[ "${RUST_GUARD:-on}" = "off" ] && exit 0
+CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+LIST_DIR="$CLAUDE_DIR/rust-guard"
+
+# ── where am I running from, and where do I apply ────────────────────────────
+# Installed for the user: this file lives in the kit, and the owner's list decides where it
+# applies. Copied into a repository (.claude/hooks/): there is no kit and no list, and the
+# copy applies to the project that carries it, nowhere else.
+SELF="${0%/*}"
+[ "$SELF" != "$0" ] || SELF="."
+ENABLED=()
+N_ENABLED=0
+KIT=""
+if [ -f "$SELF/../SKILL.md" ] && [ -f "$SELF/../template/gate.sh" ]; then
+    KIT="kit"
+    if [ ! -e "$LIST_DIR/off" ] && [ -r "$LIST_DIR/enabled" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in /?*) ;; *) continue ;; esac
+            ENABLED[N_ENABLED]="${line%/}"
+            N_ENABLED=$((N_ENABLED + 1))
+        done <"$LIST_DIR/enabled"
+    fi
+    # Nothing is enabled: say nothing, at the cost of starting this shell. Only a tool call
+    # that could touch the owner's list is looked at.
+    if [ "$N_ENABLED" -eq 0 ]; then
+        [ "$EVENT" = "pre" ] || exit 0
+        IFS= read -r -d '' INPUT || :
+        case "$INPUT" in *rust-guard* | *kit.sh*) ;; *) exit 0 ;; esac
+    else
+        IFS= read -r -d '' INPUT || :
+    fi
+    SELF="$(cd -P "$SELF" 2>/dev/null && pwd)"
+    KIT="${SELF%/*}"
+else
+    # A repository's own copy stands down when the user-level guard is installed, so each
+    # event is handled exactly once, by the newest logic, and where the owner's list says.
+    if grep -q 'rust-guard.sh' "$CLAUDE_DIR/settings.json" 2>/dev/null; then
+        exit 0
+    fi
+    SELF="$(cd -P "$SELF" 2>/dev/null && pwd)"
+    ENABLED[0]="${SELF%/.claude/hooks}"
+    N_ENABLED=1
+    IFS= read -r -d '' INPUT || :
+fi
+
 # Hooks run in the app's environment, which may not have the PATH of the user's shell.
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin"
 export PATH
-
-EVENT="${1:-}"
 command -v jq >/dev/null 2>&1 || {
-    printf '%s\n' '{"systemMessage":"rust-guard: jq is not installed, so the Rust gate is NOT being enforced. Install jq (brew install jq / apt-get install jq)."}'
+    # Without jq the input cannot be read. Say so only when it names an enabled path.
+    i=0
+    while [ "$i" -lt "$N_ENABLED" ]; do
+        case "$INPUT" in *"${ENABLED[i]}"*)
+            printf '%s\n' '{"systemMessage":"rust-guard: jq is not installed, so the Rust gate is NOT being enforced. Install jq (brew install jq / apt-get install jq)."}'
+            exit 0
+            ;;
+        esac
+        i=$((i + 1))
+    done
     exit 0
 }
-[ "${RUST_GUARD:-on}" = "off" ] && exit 0
 
 CWD="" SESSION="none" TOOL="" FILE="" CMD="" ACTIVE="false" PROMPT=""
-eval "$(jq -r '@sh "CWD=\(.cwd // "") SESSION=\((.session_id // "none") | gsub("[^A-Za-z0-9._-]"; "_")) TOOL=\(.tool_name // "") FILE=\(.tool_input.file_path // .tool_input.notebook_path // "") CMD=\((.tool_input.command // "")[0:4000]) ACTIVE=\(.stop_hook_active // false) PROMPT=\((.prompt // "")[0:2000])"' 2>/dev/null)"
+eval "$(printf '%s' "$INPUT" | jq -r '@sh "CWD=\(.cwd // "") SESSION=\((.session_id // "none") | gsub("[^A-Za-z0-9._-]"; "_")) TOOL=\(.tool_name // "") FILE=\(.tool_input.file_path // .tool_input.notebook_path // "") CMD=\((.tool_input.command // "")[0:4000]) ACTIVE=\(.stop_hook_active // false) PROMPT=\((.prompt // "")[0:2000])"' 2>/dev/null)"
 [ -n "$CWD" ] || CWD="${CLAUDE_PROJECT_DIR:-$PWD}"
 case "$CWD" in ?*/) CWD="${CWD%/}" ;; esac
 
-# ── where am I running from ──────────────────────────────────────────────────
-# Installed for the user: this file lives in the kit, and KIT points at it.
-# Copied into a repository (.claude/hooks/): there is no kit, and KIT stays empty.
-SELF="${0%/*}"
-[ "$SELF" != "$0" ] || SELF="."
-SELF="$(cd -P "$SELF" 2>/dev/null && pwd)"
-KIT=""
-if [ -f "$SELF/../SKILL.md" ] && [ -f "$SELF/../template/gate.sh" ]; then
-    KIT="${SELF%/*}"
-fi
-CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-# A repository's own copy stands down when the user-level guard is installed, so each
-# event is handled exactly once and always by the newest logic.
-if [ -z "$KIT" ] && grep -q 'rust-guard.sh' "$CLAUDE_DIR/settings.json" 2>/dev/null; then
-    exit 0
-fi
-# The path to show Claude: the stable skills link when it exists, else the kit itself.
-KIT_LINK="$CLAUDE_DIR/skills/rust-hyper-optimizer"
-KIT_SHOWN="$KIT"
-[ -n "$KIT" ] && [ -f "$KIT_LINK/SKILL.md" ] && KIT_SHOWN="$KIT_LINK"
-
 STATE="${TMPDIR:-/tmp}/rust-guard-${UID:-0}"
-[ -d "$STATE" ] || mkdir -p "$STATE" 2>/dev/null
-SCRATCH="${RUST_GUARD_SCRATCH-/tmp:/private/tmp:/var/folders:/private/var/folders}"
+SCRATCH="${RUST_GUARD_SCRATCH-}"
 PUSHES="${RUST_GUARD_PUSHES:-2}"
 POLICY='gate.sh, clippy.toml, deny.toml, rust-toolchain.toml, rustfmt.toml, .cargo/config.toml, .claude/settings.json, .claude/hooks/, .githooks/, the lint and profile tables in Cargo.toml'
+
+# The standing rule, given at session start inside an enabled path.
+RULE="All Rust work here goes through the rust-hyper-optimizer skill, and hooks enforce it: read $KIT/SKILL.md first. New project: scaffold with \"$KIT/scripts/new-project.sh\" <dir> [--kind service|lib|cli|worker|engine] [--name <binary>] [--no-pg]; never hand-write a workspace or use cargo new. Existing repository without gate.sh: run \"$KIT/scripts/adopt.sh\" <repo> before changing code. Repository with gate.sh: its AGENTS.md is the contract, and work is done only when ./gate.sh prints GATE PASS. Merge requests: about 1,500-2,000 changed lines each; larger only when the functionality cannot be split. The gate's policy files and ./gate.sh relock / baseline are the owner's, and so is the list of paths the kit applies to. When a rule or a hook blocks you, fix the code or ask the user. Never work around it."
 
 # ── answers ──────────────────────────────────────────────────────────────────
 deny() {
@@ -154,8 +198,42 @@ in_kit() {
 }
 names_kit() { # the command spells out the kit's own location
     [ -n "$KIT" ] || return 1
-    case "$CMD" in *"$KIT/"* | *"$KIT_LINK/"*) return 0 ;; esac
+    case "$CMD" in *"$KIT/"*) return 0 ;; esac
     return 1
+}
+# ── the enabled paths ────────────────────────────────────────────────────────
+ENTRY=""
+under() { # the path $1 is an enabled entry or lies below one; ENTRY = that entry
+    local i=0
+    while [ "$i" -lt "$N_ENABLED" ]; do
+        ENTRY="${ENABLED[i]}"
+        case "$1" in "$ENTRY" | "$ENTRY"/*) return 0 ;; esac
+        i=$((i + 1))
+    done
+    return 1
+}
+enabled() { # the same, for $1 as given or with symbolic links resolved
+    under "$1" && return 0
+    local dir
+    existing_dir "$1"
+    dir="$R"
+    physical "$dir"
+    [ "$R" != "$dir" ] || return 1
+    under "${R%/}${1#"${dir%/}"}"
+}
+covers() { # the gated repository $1 lies under an enabled entry, or holds one
+    enabled "$1" && return 0
+    local i=0
+    while [ "$i" -lt "$N_ENABLED" ]; do
+        case "${ENABLED[i]}" in "$1"/*) return 0 ;; esac
+        i=$((i + 1))
+    done
+    return 1
+}
+adopt_target() { # R = the crate or workspace to adopt for the enabled path $1, never one outside the enabled paths
+    cargo_root "$1" || return 1
+    enabled "$R" && return 0
+    up_find "$1" Cargo.toml && enabled "$R"
 }
 switched_off() {
     existing_dir "$1"
@@ -173,8 +251,15 @@ scratch() {
     return 1
 }
 physical "$CWD"
+CWD_REAL="$R"
+CWD_ON=0
+if under "$CWD" || under "$CWD_REAL"; then CWD_ON=1; fi
 CWD_IN_KIT=0
-in_kit "$R" && CWD_IN_KIT=1
+setup() { # called once an event is known to concern an enabled path
+    [ -d "$STATE" ] || mkdir -p "$STATE" 2>/dev/null
+    in_kit "$CWD_REAL" && CWD_IN_KIT=1
+    return 0
+}
 
 # ── session state ────────────────────────────────────────────────────────────
 root_id() { # R = a short, stable file name for the path $1
@@ -239,21 +324,37 @@ named_paths() {
 }
 # Remember every gated repository a shell command works in or names, so a change made
 # with sed, a script or a heredoc is held to the gate like one made with the edit tools.
+# Only repositories under an enabled path count. BACKSTOP says one of them is its own git
+# repository, where the kit's pre-push hook is in force.
+NAMED=""
+BACKSTOP=0
 note_roots() {
     local p
-    if [ "$CWD_IN_KIT" -eq 0 ] && gate_root "$CWD"; then remember "$R"; fi
-    case "$CMD" in */* | *cd[[:space:]]* | *pushd[[:space:]]* | *-C[[:space:]]*) ;; *) return 0 ;; esac
-    named_paths | while IFS= read -r p; do
+    if [ "$CWD_ON" -eq 1 ] && [ "$CWD_IN_KIT" -eq 0 ] && gate_root "$CWD"; then
+        remember "$R"
+        [ -e "$R/.git" ] && BACKSTOP=1
+    fi
+    [ -n "$NAMED" ] || return 0
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        enabled "$p" || continue
         existing_dir "$p"
         p="$R"
         physical "$p"
         in_kit "$R" && continue
-        gate_root "$p" && remember "$R" </dev/null
-    done
+        if gate_root "$p"; then
+            remember "$R"
+            [ -e "$R/.git" ] && BACKSTOP=1
+        fi
+    done <<EOF
+$NAMED
+EOF
 }
 
 # ── SessionStart ─────────────────────────────────────────────────────────────
 do_session() {
+    [ "$CWD_ON" -eq 1 ] || exit 0
+    setup
     find "$STATE" -type f -mtime +7 -delete 2>/dev/null
     [ "$CWD_IN_KIT" -eq 1 ] && exit 0
     switched_off "$CWD" && exit 0
@@ -269,20 +370,22 @@ do_session() {
         fi
         status="$(cd "$root" && ./gate.sh verified 2>&1 | head -1)"
         [ -n "$updated" ] && status="$status · kit update: $updated"
-        context SessionStart "Rust gate: this repository ($root) is under the rust-hyper-optimizer gate. AGENTS.md there is the contract: read it before changing code, and write the code its rules and docs/rust-kit/ pages describe. Done means GATE PASS from ./gate.sh (./gate.sh fast while iterating), and a Stop hook holds you to it. Policy files ($POLICY) and the gate's relock and baseline commands are the owner's: fix the code instead. The gate's setup installs tools: only when the user says so. Merge requests: about 1,500-2,000 changed lines each; larger only when the functionality cannot be split.
+        context SessionStart "Rust gate: this repository ($root) is under the rust-hyper-optimizer gate. AGENTS.md there is the contract: read it before changing code, and write the code its rules and docs/rust-kit/ pages describe, with the crates they name. Done means GATE PASS from ./gate.sh (./gate.sh fast while iterating), and a Stop hook holds you to it; report that line. Policy files ($POLICY) and the gate's relock and baseline commands are the owner's: fix the code instead. The gate's setup installs tools: only when the user says so. Merge requests: about 1,500-2,000 changed lines each, each passing the gate on its own; larger only when the functionality cannot be split, and the description says why. When a rule or a hook blocks you, fix the code or ask the user. Never work around it.${KIT:+ The kit and its skill are at $KIT (SKILL.md).}
 Current state: $status"
     fi
     scratch "$CWD" && exit 0
-    if cargo_root "$CWD"; then
+    [ -n "$KIT" ] || exit 0
+    if adopt_target "$CWD"; then
         root="$R"
-        [ -n "$KIT" ] || exit 0
-        context SessionStart "Rust gate: this Rust repository ($root) is NOT under the gate yet, and edits to Rust files are blocked until it is. Before changing any code run: \"$KIT_SHOWN/scripts/adopt.sh\" \"$root\" — then read AGENTS.md and docs/rust-kit/refactor.md there. (Commit or stash uncommitted work first; the script refuses a dirty tree.)"
+        context SessionStart "Rust gate: this Rust repository ($root) is NOT under the gate yet, and edits to Rust files are blocked until it is. Before changing any code run: \"$KIT/scripts/adopt.sh\" \"$root\" — then read AGENTS.md and docs/rust-kit/refactor.md there. (Commit or stash uncommitted work in it first; the script refuses a dirty tree.) $RULE"
     fi
-    exit 0
+    context SessionStart "Rust gate: this folder is one the owner enabled for the rust-hyper-optimizer kit ($ENTRY). $RULE"
 }
 
 # ── UserPromptSubmit ─────────────────────────────────────────────────────────
 do_prompt() {
+    [ "$CWD_ON" -eq 1 ] || exit 0
+    setup
     switched_off "$CWD" && exit 0
     if [ "$CWD_IN_KIT" -eq 0 ]; then
         if gate_root "$CWD"; then
@@ -293,7 +396,7 @@ do_prompt() {
     fi
     [ -n "$KIT" ] || exit 0
     if printf '%s' "$PROMPT" | grep -Eiq '(^|[^a-z])(rust|cargo|tokio|axum|tonic|sqlx|rustc|clippy)([^a-z]|$)|\.rs([^a-z]|$)|Cargo\.toml'; then
-        context UserPromptSubmit "Rust gate: Rust work goes through the rust-hyper-optimizer skill ($KIT_SHOWN/SKILL.md — read it first). New project: \"$KIT_SHOWN/scripts/new-project.sh\" <dir> [--kind service|lib|cli|worker|engine] [--name <binary>] [--no-pg], in a directory outside the kit folder. Existing repository: \"$KIT_SHOWN/scripts/adopt.sh\" <repo>. Hand-written Cargo.toml files, cargo new, and Rust edits outside a gated repository are blocked by a hook."
+        context UserPromptSubmit "Rust gate: Rust work here goes through the rust-hyper-optimizer skill ($KIT/SKILL.md — read it first). New project: \"$KIT/scripts/new-project.sh\" <dir> [--kind service|lib|cli|worker|engine] [--name <binary>] [--no-pg], in a directory outside the kit folder. Existing repository: \"$KIT/scripts/adopt.sh\" <repo>. Hand-written Cargo.toml files, cargo new, and Rust edits outside a gated repository are blocked by a hook here."
     fi
     exit 0
 }
@@ -302,13 +405,14 @@ do_prompt() {
 # The guard protects what is not Claude's to change: the owner's gate policy and its commands,
 # the kit, the backstop, and the way projects start. How Claude reads, counts or searches is
 # never refused.
+RE_KIT_SWITCH='kit\.sh["'"'"']?[[:space:]]+(enable|disable|on|off)([[:space:];&|"'"'"']|$)'
 RE_RELOCK='gate\.sh["'"'"']?[[:space:]]+(relock|baseline)([[:space:];&|]|$)'
 RE_PUSH_SKIP='(^|[;&|[:space:]])git[[:space:]]([^;&|]*[[:space:]])?push[[:space:]]([^;&|]*[[:space:]])?--no-verify'
 RE_HOOKS_PATH='core\.hooksPath'
 RE_CARGO_NEW='(^|[;&|[:space:]])cargo[[:space:]]+(new|init)([[:space:]]|$)'
 
 do_pre() {
-    local path dir real root rel base first
+    local path dir real root rel base first on p
     case "$TOOL" in
         Edit | Write | MultiEdit | NotebookEdit)
             [ -n "$FILE" ] || exit 0
@@ -317,18 +421,30 @@ do_pre() {
                 *) path="$CWD/$FILE" ;;
             esac
             base="${path##*/}"
-            # The opt-out marker is the owner's switch, wherever it would be created.
-            [ "$base" = ".rust-gate-off" ] &&
-                deny ".rust-gate-off exempts a repository from the Rust gate, and only the repository owner creates it. Continue under the gate, or ask the user."
             existing_dir "${path%/*}"
             dir="$R"
-            # The kit may be reached through the skills link: compare real locations.
+            # A path may run through a symbolic link: compare real locations too.
             physical "$dir"
             real="${R%/}/${path#"${dir%/}"/}"
+            # The list of enabled paths is the owner's. This holds everywhere.
+            case "$path|$real" in
+                "$LIST_DIR"/* | *"|$LIST_DIR"/* | */rust-guard/enabled* | */rust-guard/off*)
+                    deny "$LIST_DIR holds the list of paths the rust-hyper-optimizer kit applies to, and its off switch. Only the owner changes them, with the kit's scripts/kit.sh. If the kit should apply somewhere else, or not here, ask the user."
+                    ;;
+            esac
+            on=0
+            if under "$path" || under "$real"; then on=1; fi
+            [ "$on" -eq 1 ] || [ "$CWD_ON" -eq 1 ] || exit 0
+            setup
+            # The opt-out marker is the owner's switch.
+            [ "$on" -eq 1 ] && [ "$base" = ".rust-gate-off" ] &&
+                deny ".rust-gate-off exempts a repository from the Rust gate, and only the repository owner creates it. Continue under the gate, or ask the user."
             if in_kit "$path" || in_kit "$real"; then
                 [ "$CWD_IN_KIT" -eq 1 ] && exit 0
                 deny "This file belongs to the rust-hyper-optimizer kit ($KIT), which every project's gate and these hooks come from. It is changed only in a session opened in the kit folder itself. If the kit is wrong, tell the user what and why; do not edit it from here."
             fi
+            # A file outside the enabled paths is none of the kit's business.
+            [ "$on" -eq 1 ] || exit 0
             switched_off "$dir" && exit 0
             if gate_root "$dir"; then
                 root="$R"
@@ -351,16 +467,54 @@ do_pre() {
             esac
             scratch "$path" && exit 0
             [ -n "$KIT" ] || exit 0
+            if adopt_target "$dir"; then
+                deny "This Rust repository ($R) is not under the gate, so Rust edits here are blocked. Run: \"$KIT/scripts/adopt.sh\" \"$R\" (it refuses uncommitted changes in it: commit or stash first), then read AGENTS.md and docs/rust-kit/refactor.md there and continue. (If the user wants this repository left alone, they create .rust-gate-off in it themselves.)"
+            fi
             if cargo_root "$dir"; then
-                deny "This Rust repository ($R) is not under the gate, so Rust edits here are blocked. Run: \"$KIT_SHOWN/scripts/adopt.sh\" \"$R\" (it refuses a dirty git tree: commit or stash first), then read AGENTS.md and docs/rust-kit/refactor.md there and continue. (If the user wants this repository left alone, they create .rust-gate-off in it themselves.)"
+                deny "This file is under a path the owner enabled for the rust-hyper-optimizer kit, but the crate it belongs to ($R) is not under the gate and lies outside the enabled paths. Do not adopt it yourself: stop and ask the user."
             fi
             if [ "$base" = "Cargo.toml" ]; then
-                deny "New Rust projects are scaffolded, not hand-written. Run: \"$KIT_SHOWN/scripts/new-project.sh\" <dir> [--kind service|lib|cli|worker|engine] [--name <binary>] [--no-pg] with a directory outside the kit folder — then read AGENTS.md there and replace the example slice. Read $KIT_SHOWN/SKILL.md first if you have not."
+                deny "New Rust projects are scaffolded, not hand-written. Run: \"$KIT/scripts/new-project.sh\" <dir> [--kind service|lib|cli|worker|engine] [--name <binary>] [--no-pg] with a directory outside the kit folder — then read AGENTS.md there and replace the example slice. Read $KIT/SKILL.md first if you have not."
             fi
             exit 0
             ;;
         Bash)
             [ -n "$CMD" ] || exit 0
+            # The list of enabled paths is the owner's: readable, changed only by the owner.
+            # This holds everywhere, and is all the guard does outside the enabled paths.
+            case "$CMD" in
+                *rust-guard/enabled* | *rust-guard/off* | *"$LIST_DIR"* | *.claude/rust-guard*)
+                    first="${CMD#"${CMD%%[![:space:]]*}"}"
+                    first="${first%%[[:space:]]*}"
+                    case "$first" in
+                        git | cat | head | tail | less | wc | ls | stat | diff | grep | rg)
+                            case "$CMD" in *\>*) first="" ;; esac
+                            ;;
+                        *) first="" ;;
+                    esac
+                    [ -n "$first" ] ||
+                        deny "$LIST_DIR holds the list of paths the rust-hyper-optimizer kit applies to, and its off switch. Only the owner changes them, with the kit's scripts/kit.sh. If the kit should apply somewhere else, or not here, ask the user."
+                    ;;
+            esac
+            if [[ "$CMD" =~ $RE_KIT_SWITCH ]]; then
+                deny "kit.sh enable, disable, on and off decide where the rust-hyper-optimizer kit applies, and they are the owner's commands (kit.sh list is yours to run). If the kit should apply somewhere else, or not here, ask the user to run the command."
+            fi
+            # Everything below concerns enabled paths only: the folder the command runs in,
+            # or a path it names.
+            case "$CMD" in */* | *cd[[:space:]]* | *pushd[[:space:]]* | *-C[[:space:]]*) NAMED="$(named_paths)" ;; esac
+            on="$CWD_ON"
+            if [ "$on" -eq 0 ] && [ -n "$NAMED" ]; then
+                while IFS= read -r p; do
+                    if [ -n "$p" ] && enabled "$p"; then
+                        on=1
+                        break
+                    fi
+                done <<EOF
+$NAMED
+EOF
+            fi
+            [ "$on" -eq 1 ] || exit 0
+            setup
             # The gate's own records and the opt-out marker: readable, never hand-written.
             case "$CMD" in
                 *.gate-lock* | *.gate-baseline* | *.gate-pass* | *.gate-run* | *.rust-gate-off*)
@@ -385,18 +539,20 @@ do_pre() {
                 fi
                 deny "./gate.sh relock and ./gate.sh baseline are the repository owner's commands: they accept a policy change or reset the lint ratchet. Do not run them to make a failure go away. Fix the code; if the policy really must change, stop and ask the user to run the command themselves."
             fi
-            # The pre-push hook is the backstop: it is neither skipped nor routed around.
-            if [[ "$CMD" =~ $RE_PUSH_SKIP ]]; then
+            # The pre-push hook is the backstop: it is neither skipped nor routed around. It
+            # exists only where the gated project is its own git repository; a project in a
+            # subfolder of someone else's repository leaves that repository's git alone.
+            if [ "$BACKSTOP" -eq 1 ] && [[ "$CMD" =~ $RE_PUSH_SKIP ]]; then
                 deny "git push --no-verify skips the pre-push hook, the check that nothing leaves this checkout without a passing gate. Run the full gate (./gate.sh) and push normally; if the push must go out unverified, the user does it."
             fi
-            if [[ "$CMD" =~ $RE_HOOKS_PATH ]]; then
+            if [ "$BACKSTOP" -eq 1 ] && [[ "$CMD" =~ $RE_HOOKS_PATH ]]; then
                 deny "core.hooksPath decides whether the pre-push backstop runs; it is the repository owner's setting. Leave it as it is."
             fi
-            if [[ "$CMD" =~ $RE_CARGO_NEW ]]; then
+            if [ "$CWD_ON" -eq 1 ] && [[ "$CMD" =~ $RE_CARGO_NEW ]]; then
                 [ "$CWD_IN_KIT" -eq 0 ] && gate_root "$CWD" && exit 0 # a new member crate inside a gated workspace
                 scratch "$CWD" && exit 0
                 [ -n "$KIT" ] || exit 0
-                deny "New Rust projects are scaffolded, not created with cargo new. Run: \"$KIT_SHOWN/scripts/new-project.sh\" <dir> [--kind service|lib|cli|worker|engine] [--name <binary>] [--no-pg] with a directory outside the kit folder — then read AGENTS.md there."
+                deny "New Rust projects are scaffolded, not created with cargo new. Run: \"$KIT/scripts/new-project.sh\" <dir> [--kind service|lib|cli|worker|engine] [--name <binary>] [--no-pg] with a directory outside the kit folder — then read AGENTS.md there."
             fi
             exit 0
             ;;
@@ -407,8 +563,10 @@ do_pre() {
 # ── Stop ─────────────────────────────────────────────────────────────────────
 do_stop() {
     local roots="" root out base now n pending="" detail="" skipped="" running="" blocked="" odd=""
+    [ "$CWD_ON" -eq 1 ] || [ -f "$STATE/$SESSION.roots" ] || exit 0
+    setup
     [ -f "$STATE/$SESSION.roots" ] && roots="$(cat "$STATE/$SESSION.roots")"
-    if [ "$CWD_IN_KIT" -eq 0 ] && gate_root "$CWD" && ! known_root "$R"; then
+    if [ "$CWD_ON" -eq 1 ] && [ "$CWD_IN_KIT" -eq 0 ] && gate_root "$CWD" && ! known_root "$R"; then
         roots="$roots
 $R"
     fi
@@ -416,6 +574,7 @@ $R"
 
     while IFS= read -r root; do
         [ -n "$root" ] && [ -x "$root/gate.sh" ] || continue
+        covers "$root" || continue # disabled since this session met it
         switched_off "$root" && continue
         physical "$root"
         in_kit "$R" && continue
