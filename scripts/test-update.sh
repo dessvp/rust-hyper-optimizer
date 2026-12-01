@@ -253,8 +253,9 @@ if command -v jq >/dev/null 2>&1; then
     is "the updater replaced the rules there" cmp -s "$F/AGENTS.md" "$K/template/AGENTS.md"
     stop="$(jq -cn --arg c "$F" '{hook_event_name: "Stop", cwd: $c, stop_hook_active: false, session_id: "u1"}')"
     same "and the stop hook does not hold the turn after an update" "$(printf '%s' "$stop" | "$GUARD" stop)" ""
+    jq -cn --arg f "$F/crates/domain/src/lib.rs" --arg c "$F" '{hook_event_name: "PreToolUse", tool_name: "Edit", tool_input: {file_path: $f}, cwd: $c, session_id: "u1"}' | "$GUARD" pre >/dev/null
     echo '// a real change' >>"$F/crates/domain/src/lib.rs"
-    is "while a change to the code afterwards is still held" sh -c 'printf "%s" "$1" | "$2" stop | jq -e ".decision == \"block\""' _ "$stop" "$GUARD"
+    is "while its own change to the code afterwards is still held" sh -c 'printf "%s" "$1" | "$2" stop | jq -e ".decision == \"block\""' _ "$stop" "$GUARD"
 else
     echo "note: jq is not installed, so the checks against the agent hooks were skipped"
 fi

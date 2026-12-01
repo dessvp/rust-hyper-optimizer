@@ -222,6 +222,8 @@ check "but a Rust request there is still pointed at the scripts" "context:new-pr
 # ── Stop ─────────────────────────────────────────────────────────────────────
 run session "$(start "$G" st1)" >/dev/null
 check "stop with nothing changed is allowed" "allow" "$(run stop "$(stop "$G" false st1)")"
+own_edit() { run pre "$(edit "$1" "$2" Edit "$3")" >/dev/null; } # own_edit <file> <cwd> <session>: the session's own Edit
+own_edit "$G/crates/domain/src/lib.rs" "$G" st1
 echo '// changed by the test' >>"$G/crates/domain/src/lib.rs"
 check "stop after an unverified change is held" "hold" "$(run stop "$(stop "$G" false st1)")"
 check "second stop while still unverified is held again" "hold" "$(run stop "$(stop "$G" true st1)")"
@@ -233,6 +235,8 @@ check "a fast-gate pass does not count as done" "hold" "$(run stop "$(stop "$G" 
 stamp "$G" full
 check "stop after a full gate pass is allowed" "allow" "$(run stop "$(stop "$G" false st1)")"
 is "gate.sh verified agrees" sh -c "cd '$G' && ./gate.sh verified"
+sleep 1 # the pass above and the change below fall in different seconds
+own_edit "$G/crates/domain/src/lib.rs" "$G" st1
 echo '// second change' >>"$G/crates/domain/src/lib.rs"
 is "gate.sh verified notices a later change" sh -c "cd '$G' && ! ./gate.sh verified"
 check "a change after the pass is held again" "hold" "$(run stop "$(stop "$G" false st1)")"
@@ -253,6 +257,7 @@ rm -f "$G/.gate-run"
 stamp "$G" blocked "SQL changed and no database is available to check it (missing: sqlx-cli 0.9.x)"
 is "gate.sh verified reports a blocked gate" sh -c "cd '$G' && ./gate.sh verified | grep -q '^not verified: blocked: SQL changed'"
 check "a blocked gate releases the stop and tells the user what is missing" "warn:BLOCKED" "$(run stop "$(stop "$G" false st1)")"
+own_edit "$G/crates/domain/src/lib.rs" "$G" st1
 echo '// change after the block' >>"$G/crates/domain/src/lib.rs"
 check "a change after the block is held again" "hold" "$(run stop "$(stop "$G" false st1)")"
 stamp "$G" full "GATE PASS · lint ok · deny SKIPPED(cargo-deny)"
@@ -287,6 +292,45 @@ check "and only once per session" "allow" "$(run stop "$(stop "$W/oldgate" false
 touch "$G/.rust-gate-off"
 check ".rust-gate-off releases the stop hook too" "allow" "$(run stop "$(stop "$G" false st1)")"
 rm "$G/.rust-gate-off"
+
+# ── Stop holds only the session that changed the code ────────────────────────
+# Two sessions in the same gated folder: a helper that edits, and one that only looks.
+stamp "$G" full
+sleep 1
+run session "$(start "$G" look)" >/dev/null
+run pre "$(bash_call "git status && cat crates/domain/src/lib.rs | head -3 && ./gate.sh verified" "$G" look)" >/dev/null
+own_edit "$G/crates/domain/src/lib.rs" "$G" helper
+echo '// the helper is half way' >>"$G/crates/domain/src/lib.rs"
+check "the session that edited is held" "hold" "$(run stop "$(stop "$G" false helper)")"
+check "a session that only read there is not, though its folder is the same" "allow" "$(run stop "$(stop "$G" false look)")"
+check "nor a session that only started there" "allow" "$(run stop "$(stop "$G" false st1b)")"
+check "an edit to a file the gate does not judge marks nothing" "allow" "$(run pre "$(edit "$G/README.md" "$G" Edit notes)")"
+echo '// more of the helper' >>"$G/crates/domain/src/lib.rs"
+check "so that session is not held for the helper's work" "allow" "$(run stop "$(stop "$G" false notes)")"
+# A shell command that changes code is this session's change; PostToolUse settles it at once.
+post_bash() { jq -cn --arg cmd "$1" --arg c "$2" --arg s "$3" '{hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: {command: $cmd}, cwd: $c, session_id: $s}'; }
+run pre "$(bash_call "cargo fmt --all" "$G" fmt1)" >/dev/null
+echo '// what the command changed' >>"$G/crates/domain/src/lib.rs"
+run post "$(post_bash "cargo fmt --all" "$G" fmt1)" >/dev/null
+check "a shell command that changed code holds its session" "hold" "$(run stop "$(stop "$G" false fmt1)")"
+run pre "$(bash_call "cargo build" "$G" build1)" >/dev/null
+run post "$(post_bash "cargo build" "$G" build1)" >/dev/null
+echo '// another session, after that command ended' >>"$G/crates/domain/src/lib.rs"
+check "one that changed nothing does not, whatever changed after it ended" "allow" "$(run stop "$(stop "$G" false build1)")"
+run pre "$(bash_call "git log --oneline > \"$G/log.txt\"" "$G" redir)" >/dev/null
+is "a redirect into a file is not a read: the command is noted" sh -c "ls '$TMPDIR'/rust-guard-*/redir.*.shell"
+run pre "$(bash_call "git status" "$G" redir2)" >/dev/null
+is "a read is not noted" sh -c "! ls '$TMPDIR'/rust-guard-*/redir2.*.shell"
+# A full pass after a session's change covers it, even if someone else changes code later.
+own_edit "$G/crates/domain/src/lib.rs" "$G" early
+sleep 1
+stamp "$G" full
+sleep 1
+echo '// someone else, after the pass' >>"$G/crates/domain/src/lib.rs"
+check "a session whose change a later full pass covered is not held" "allow" "$(run stop "$(stop "$G" false early)")"
+stamp "$G" fast
+check "a fast pass does not cover it" "hold" "$(run stop "$(stop "$G" false early)")"
+stamp "$G" full
 
 # ── the gate's own bookkeeping (no build needed) ─────────────────────────────
 a="$(fp)"
@@ -325,11 +369,14 @@ rm -f "$G/.gate-run"
 # ── the repository's own copy of the guard ───────────────────────────────────
 COPY="$G/.claude/hooks/rust-guard.sh"
 is "the scaffold carries the guard and its settings" test -x "$COPY" -a -f "$G/.claude/settings.json"
-is "the scaffold's settings are valid and wire four hooks" jq -e '[.hooks[][] | .hooks[] | select(.command | contains("rust-guard.sh"))] | length == 4' "$G/.claude/settings.json"
+is "the scaffold's settings are valid and wire five hooks" jq -e '[.hooks[][] | .hooks[] | select(.command | contains("rust-guard.sh"))] | length == 5' "$G/.claude/settings.json"
 is "the copy is identical to the kit's guard" cmp -s "$COPY" "$GUARD"
 is "the scaffold keeps a reference copy of the worked slice" test -f "$G/docs/rust-kit/example/crates/domain/src/order.rs" -a ! -e "$G/docs/rust-kit/example/crates/domain/Cargo.toml"
 is "the scaffold records the kit version" grep -q '^kit ' "$G/docs/rust-kit/VERSION"
 check "in-repo copy protects the policy on a machine without the user install" "deny:locked gate policy" "$(run pre "$(edit "$G/clippy.toml" "$G")" "$COPY")"
+sleep 1
+run pre "$(edit "$G/crates/domain/src/lib.rs" "$G" Edit st1)" "$COPY" >/dev/null
+echo '// changed under the in-repo copy' >>"$G/crates/domain/src/lib.rs"
 check "in-repo copy holds an unverified stop" "hold" "$(run stop "$(stop "$G" false st1)" "$COPY")"
 check "in-repo copy does not police other repositories" "allow" "$(run pre "$(edit "$U/src/lib.rs" "$U")" "$COPY")"
 
@@ -591,7 +638,8 @@ is "install succeeds" "$INSTALL"
 is "install is reported healthy by --status" "$INSTALL" --status
 is "--status shows the enabled paths" sh -c "'$INSTALL' --status | grep -qF 'enabled  $W'"
 is "the guard leaves the Read tool alone" jq -e '[.hooks.PreToolUse[] | select(.matcher | test("(^|\\|)Read(\\||$)"))] | length == 0' "$S"
-is "four guard hooks are registered" jq -e '[.hooks[][] | .hooks[] | select(.command | contains("rust-guard.sh"))] | length == 4' "$S"
+is "five guard hooks are registered" jq -e '[.hooks[][] | .hooks[] | select(.command | contains("rust-guard.sh"))] | length == 5' "$S"
+is "PostToolUse watches shell commands only" jq -e '[.hooks.PostToolUse[] | select(.hooks[].command | contains("rust-guard.sh")) | .matcher] == ["Bash"]' "$S"
 is "existing settings keys survive" jq -e '.model == "x" and .theme == "dark"' "$S"
 is "an existing hook of the user's survives" jq -e '[.hooks.PreToolUse[] | .hooks[] | select(.command == "echo mine")] | length == 1' "$S"
 is "the settings file keeps its permissions" test "$(mode "$S")" = 600
@@ -644,7 +692,7 @@ is "and left untouched" sh -c "[ \"\$(cat '$S')\" = '{ not json' ]"
 rm -f "$S" "$M"
 is "install works with no settings file at all" "$INSTALL"
 is "and creates a private one" test "$(mode "$S")" = 600
-is "with the four hooks in it" jq -e '.hooks | length == 4' "$S"
+is "with the five hooks in it" jq -e '.hooks | length == 5' "$S"
 is "and nothing else: no CLAUDE.md, no skills, no list" test ! -e "$M" -a ! -e "$CLAUDE_CONFIG_DIR/skills" -a ! -e "$CLAUDE_CONFIG_DIR/rust-guard"
 "$INSTALL" --uninstall >/dev/null 2>&1
 is "a full uninstall leaves no hooks key and no memory file" sh -c "jq -e 'has(\"hooks\") | not' '$S' && [ ! -e '$M' ]"

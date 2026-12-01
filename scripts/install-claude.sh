@@ -56,6 +56,7 @@ without_guard as $kept
     | .SessionStart = ((.SessionStart // []) + [{hooks: [entry("session"; 15)]}])
     | .UserPromptSubmit = ((.UserPromptSubmit // []) + [{hooks: [entry("prompt"; 15)]}])
     | .PreToolUse = ((.PreToolUse // []) + [{matcher: "Edit|Write|MultiEdit|NotebookEdit|Bash", hooks: [entry("pre"; 15)]}])
+    | .PostToolUse = ((.PostToolUse // []) + [{matcher: "Bash", hooks: [entry("post"; 15)]}])
     | .Stop = ((.Stop // []) + [{hooks: [entry("stop"; 60)]}]))'
 
 JQ_UNINSTALL="$JQ_WITHOUT_GUARD"'
@@ -132,8 +133,10 @@ link_state() {
 status() {
     local ok=0 n answer
     n="$(guard_entries)"
-    if [ "$n" -eq 4 ]; then echo "ok       hooks       SessionStart, UserPromptSubmit, PreToolUse, Stop in $SETTINGS"
-    else echo "MISSING  hooks       $n of 4 guard hooks in $SETTINGS (run the installer again)"; ok=1; fi
+    if [ "$n" -eq 5 ]; then echo "ok       hooks       SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop in $SETTINGS"
+    elif [ "$n" -eq 4 ] && ! jq -e '.hooks.PostToolUse' "$SETTINGS" >/dev/null 2>&1; then
+        echo "OLD      hooks       no PostToolUse hook in $SETTINGS: a shell command's change is told apart from another session's only at the next tool call (run the installer again)"; ok=1
+    else echo "MISSING  hooks       $n of 5 guard hooks in $SETTINGS (run the installer again)"; ok=1; fi
     # What an older version of the kit put in every session.
     if grep -qxF "$BEGIN" "$MEMORY" 2>/dev/null; then
         echo "OLD      a standing rule from an older kit is in $MEMORY, read by every session (run the installer again)"; ok=1

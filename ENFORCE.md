@@ -17,7 +17,7 @@ they are silent, as if the kit were not installed.
 scripts/install-claude.sh
 ```
 
-It adds four hooks to `~/.claude/settings.json`, keeps a copy of your settings as they were
+It adds five hooks to `~/.claude/settings.json`, keeps a copy of your settings as they were
 (`settings.json.bak-before-rust-guard`) until you uninstall, and changes nothing else.
 Nothing is written to `~/.claude/CLAUDE.md` and no skill is linked into `~/.claude/skills`,
 so no session reads or lists anything of the kit. (An install over an older version of the
@@ -159,7 +159,7 @@ All of this holds under the enabled paths only.
 | `relock`, `baseline` and ejecting are yours | `PreToolUse` hook | `scripts/eject.sh --apply`, `./gate.sh relock`, `./gate.sh baseline`, and writes to the gate's records (`.gate-lock`, `.gate-baseline`, `.gate-pass`, `.gate-run`) or to `.rust-gate-off` are denied |
 | The kit is yours | `PreToolUse` hook | From a session in an enabled path, edits to the kit's own files are denied (the kit is changed in a session opened in the kit folder) |
 | Where the kit applies is yours | `PreToolUse` hook, in every session | Writes to `~/.claude/rust-guard/` and `kit.sh enable`, `disable`, `off`, `on` are denied |
-| Changed code is not "done" until it has passed | `Stop` hook + the gate's pass stamp | The turn is held open and Claude is told to run `./gate.sh`. After two pushes it is released, and **you** get a warning that the gate has not passed |
+| Changed code is not "done" until it has passed | `Stop` hook + the gate's pass stamp | Only the session that changed the code is held: its turn is held open and Claude is told to run `./gate.sh`. After two pushes it is released, and **you** get a warning that the gate has not passed |
 | The design is written down | `./gate.sh arch` and the full gate | A domain crate with a state machine needs a `//! Machine: <pattern> because <reason>` line, and a public type in `adapters` or `app` may not have a lifetime parameter without `// kit:borrow <reason>` above it. |
 | Claude knows the rules before it starts | `SessionStart` and `UserPromptSubmit` hooks | A session opened under an enabled path is given the standing rule and the kit's location; a request there that mentions Rust, outside a repository, is pointed at the scripts. Nothing is added anywhere else |
 | Nothing unverified is pushed | The pre-push hook in `.githooks/`, part of the locked policy (not in a folder of someone else's repository) | The push is refused unless the checked-out, clean tree is exactly what passed the full gate; `--no-verify` and moving the hooks path are denied |
@@ -171,7 +171,13 @@ When the gate passes, it writes `.gate-pass`: a fingerprint of every source file
 lock file, migration and policy file it judged. `./gate.sh verified` recomputes it in
 milliseconds. The `Stop` hook asks that question each time Claude tries to finish:
 
-- nothing changed in this session → it stays out of the way, even on an unverified tree;
+- this session changed no code there → it stays out of the way, even on an unverified tree
+  that another session (a helper working in the same folder) is still changing. "This
+  session changed it" means one of its own Edit/Write tool calls on a file the fingerprint
+  covers (`*.rs`, `*.toml`, `Cargo.lock`, `*.sql`, `*.proto`), or one of its own shell
+  commands after which the fingerprint differed from before it (`PostToolUse` compares;
+  commands that only read, such as `git status`, `cat`, `./gate.sh verified`, are not
+  compared). A full pass recorded after the session's last change covers it;
 - the tree is exactly what passed the **full** gate → done;
 - a gate run is still in progress (a cold build takes minutes, so Claude may have put it
   in the background) → the turn may end, you are told it is still running, and the

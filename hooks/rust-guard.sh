@@ -4,7 +4,8 @@
 #   rust-guard.sh session   SessionStart      tell Claude where this repository stands
 #   rust-guard.sh prompt    UserPromptSubmit  point a Rust request at the kit
 #   rust-guard.sh pre       PreToolUse        refuse what would bypass the kit
-#   rust-guard.sh stop      Stop              refuse "done" while changed code is unverified
+#   rust-guard.sh post      PostToolUse       note whether this session's shell command changed code
+#   rust-guard.sh stop      Stop              refuse "done" while code this session changed is unverified
 #
 # The harness runs these, not the model, so they hold whether or not the model remembers
 # a rule. Input is the hook JSON on stdin; output is the hook JSON protocol on stdout.
@@ -303,13 +304,100 @@ known_root() { # this session has already met the repository $1
     done <"$STATE/$SESSION.roots"
     return 1
 }
-remember() { # the first time a session meets a gated repository, note what it looked like
+remember() { # note a gated repository this session works in (Stop looks at these)
     known_root "$1" && return 0
-    local base
-    root_id "$1"
-    base="$STATE/$SESSION.$R.base"
-    [ -f "$base" ] || fingerprint "$1" >"$base" 2>/dev/null
     printf '%s\n' "$1" >>"$STATE/$SESSION.roots"
+}
+# Who changed the code. A Stop holds only the session that changed code itself; another
+# session's work in the same folder is that session's job. A session's own change is:
+#   - an Edit/Write/MultiEdit/NotebookEdit of a file the gate's fingerprint covers (*.rs,
+#     *.toml, Cargo.lock, *.sql, *.proto), seen in its own PreToolUse;
+#   - a shell command whose run changed that fingerprint: PreToolUse notes it before the
+#     command, PostToolUse compares after it. Without PostToolUse installed the comparison
+#     happens at the session's next tool call or Stop (a wider window, which can take in
+#     another session's edits made meanwhile). Commands that only read are not noted.
+# The mark is a file per session and repository; its time says when. A full gate pass
+# recorded after it covers it.
+counts_for_gate() { # the file name $1 is one the gate's fingerprint covers
+    case "$1" in
+        *.rs | *.toml | Cargo.lock | *.sql | *.proto) return 0 ;;
+    esac
+    return 1
+}
+own_change() { # this session changed code in the repository $1, now
+    root_id "$1"
+    printf '%s\n' "$1" >"$STATE/$SESSION.$R.changed"
+}
+changed_since_pass() { # this session changed code in $1 and no full pass was recorded after it
+    local mark kind=""
+    root_id "$1"
+    mark="$STATE/$SESSION.$R.changed"
+    [ -f "$mark" ] || return 1
+    [ -f "$1/.gate-pass" ] || return 0
+    read -r _ kind _ <"$1/.gate-pass" 2>/dev/null
+    case "$kind" in full | ci) ;; *) return 0 ;; esac
+    # A pass in the same second as the change does not count: the change may be after it.
+    [ "$1/.gate-pass" -nt "$mark" ] && return 1
+    return 0
+}
+# A shell command only reads when every part of it starts with a reader and nothing is
+# redirected into a file. Anything else may write.
+reads_only() {
+    local rest seg word sub
+    rest="$(printf '%s' "$CMD" | sed -E 's/[0-9]*>&[0-9]+//g; s#[0-9]*>+[[:space:]]*/dev/null##g')"
+    case "$rest" in *\>* | *\`* | *'$('*) return 1 ;; esac
+    while IFS= read -r seg; do
+        seg="${seg#"${seg%%[![:space:]]*}"}"
+        [ -n "$seg" ] || continue
+        word="${seg%%[[:space:]]*}"
+        sub="${seg#"$word"}"
+        sub="${sub#"${sub%%[![:space:]]*}"}"
+        sub="${sub%%[[:space:]]*}"
+        case "$word" in
+            cd | pushd | popd | pwd | ls | cat | head | tail | less | more | wc | stat | file | grep | egrep | fgrep | rg | tree | du | df | which | type | echo | printf | jq | true | test | '[' | sort | uniq | cut | tr | basename | dirname | realpath | readlink | date) ;;
+            find) case "$seg" in *-delete* | *-exec* | *-ok* | *-fprint*) return 1 ;; esac ;;
+            sed | awk) case "$seg" in *' -i'* | *system* | *'print >'*) return 1 ;; esac ;;
+            git)
+                case "$sub" in
+                    status | log | diff | show | rev-parse | ls-files | grep | blame | describe | shortlog | reflog | remote | fetch | merge-base | cat-file | branch | tag | config) ;;
+                    -C) ;;
+                    *) return 1 ;;
+                esac
+                case "$seg" in *' -C '*) case "$seg" in *' status'* | *' log'* | *' diff'* | *' show'* | *' rev-parse'* | *' ls-files'*) ;; *) return 1 ;; esac ;; esac
+                ;;
+            ./gate.sh | gate.sh)
+                case "$sub" in verified | fingerprint | mutants-scope | doctor | arch) ;; *) return 1 ;; esac
+                ;;
+            cargo)
+                case "$sub" in metadata | tree | --version | -V | search | locate-project | pkgid) ;; *) return 1 ;; esac
+                ;;
+            *) return 1 ;;
+        esac
+    done <<EOF
+$(printf '%s\n' "$rest" | awk '{ gsub(/&&|\|\||;|\|/, "\n"); print }')
+EOF
+    return 0
+}
+note_shell() { # before a shell command that may write: the fingerprint of each repository it concerns
+    local root
+    while IFS= read -r root; do
+        [ -n "$root" ] || continue
+        root_id "$root"
+        printf '%s\n%s\n' "$root" "$(fingerprint "$root")" >"$STATE/$SESSION.$R.shell"
+    done <<EOF
+$NOTED
+EOF
+}
+settle_shell() { # after it (or at the next event): a changed fingerprint was this session's change
+    local f root before now
+    for f in "$STATE/$SESSION".*.shell; do
+        [ -f "$f" ] || continue
+        { IFS= read -r root && IFS= read -r before; } <"$f"
+        rm -f "$f"
+        [ -n "$root" ] && [ -d "$root" ] || continue
+        now="$(fingerprint "$root")"
+        [ "$now" = "$before" ] || own_change "$root"
+    done
 }
 gate_running() { # a gate run is in progress in the repository $1
     local pid="" cmd=""
@@ -372,11 +460,13 @@ new_targets() {
 # Only repositories under an enabled path count. BACKSTOP says one of them is its own git
 # repository, where the kit's pre-push hook is in force.
 NAMED=""
+NOTED=""
 BACKSTOP=0
 note_roots() {
     local p
     if [ "$CWD_ON" -eq 1 ] && [ "$CWD_IN_KIT" -eq 0 ] && gate_root "$CWD"; then
         remember "$R"
+        NOTED="$R"
         [ -e "$R/.git" ] && BACKSTOP=1
     fi
     [ -n "$NAMED" ] || return 0
@@ -389,6 +479,12 @@ note_roots() {
         in_kit "$R" && continue
         if gate_root "$p"; then
             remember "$R"
+            case "
+$NOTED
+" in *"
+$R
+"*) ;; *) NOTED="$NOTED
+$R" ;; esac
             [ -e "$R/.git" ] && BACKSTOP=1
         fi
     done <<EOF
@@ -459,6 +555,11 @@ RE_CARGO_NEW='(^|[;&|[:space:]])cargo[[:space:]]+(new|init)([[:space:]]|$)'
 
 do_pre() {
     local path dir real root rel base first on p
+    # A shell command noted earlier and not settled by PostToolUse: settle it now.
+    for p in "$STATE/$SESSION".*.shell; do
+        [ -f "$p" ] && settle_shell
+        break
+    done
     case "$TOOL" in
         Edit | Write | MultiEdit | NotebookEdit)
             [ -n "$FILE" ] || exit 0
@@ -505,6 +606,7 @@ do_pre() {
                         ;;
                 esac
                 remember "$root"
+                counts_for_gate "$base" && own_change "$root"
                 exit 0
             fi
             case "$base" in
@@ -598,6 +700,7 @@ EOF
             esac
             switched_off "$CWD" && exit 0
             note_roots
+            [ -n "$NOTED" ] && ! reads_only && note_shell
             if [[ "$CMD" =~ $RE_RELOCK ]]; then
                 if [ "$CWD_IN_KIT" -eq 1 ]; then
                     names_kit && exit 0
@@ -628,11 +731,22 @@ EOF
     exit 0
 }
 
+# ── PostToolUse ──────────────────────────────────────────────────────────────
+do_post() {
+    local f
+    for f in "$STATE/$SESSION".*.shell; do
+        [ -f "$f" ] && settle_shell
+        break
+    done
+    exit 0
+}
+
 # ── Stop ─────────────────────────────────────────────────────────────────────
 do_stop() {
-    local roots="" root out base now n pending="" detail="" skipped="" running="" blocked="" odd=""
+    local roots="" root out n pending="" detail="" skipped="" running="" blocked="" odd=""
     [ "$CWD_ON" -eq 1 ] || [ -f "$STATE/$SESSION.roots" ] || exit 0
     setup
+    settle_shell
     [ -f "$STATE/$SESSION.roots" ] && roots="$(cat "$STATE/$SESSION.roots")"
     if [ "$CWD_ON" -eq 1 ] && [ "$CWD_IN_KIT" -eq 0 ] && gate_root "$CWD" && ! known_root "$R"; then
         roots="$roots
@@ -659,15 +773,9 @@ $R"
                 continue
                 ;;
         esac
-        # Unverified. Only this session's own changes are this session's job.
-        root_id "$root"
-        base="$STATE/$SESSION.$R.base"
-        now="$(fingerprint "$root")"
-        if [ ! -s "$base" ]; then
-            printf '%s' "$now" >"$base"
-            continue
-        fi
-        [ "$(cat "$base")" = "$now" ] && continue
+        # Unverified. Only this session's own changes are this session's job: code another
+        # session changed, or that was already so, holds nobody here.
+        changed_since_pass "$root" || continue
         case "$out" in
             "not verified: blocked"*)
                 blocked="$root (${out#not verified: blocked: })"
@@ -706,7 +814,7 @@ EOF
     case "$n" in '' | *[!0-9]*) n=0 ;; esac
     if [ "$n" -lt "$PUSHES" ]; then
         echo $((n + 1)) >"$STATE/$SESSION.pushes"
-        hold "Rust code in $pending changed in this session and has not passed the gate ($detail). You are not done. Run the full gate there now: cd into it and run ./gate.sh (not ./gate.sh fast). A cold build can take ten minutes: give it the time, or run it in the background and wait for it; never start a second run. Fix what it lists and repeat until it prints GATE PASS, then report with the gate's summary line. Do not ask the user to run it for you. If it prints GATE BLOCKED, or you truly cannot continue without a decision from the user, say exactly what is needed and why, and stop."
+        hold "Rust code in $pending changed in this session (by its own edits or shell commands) and has not passed the gate ($detail). You are not done. Run the full gate there now: cd into it and run ./gate.sh (not ./gate.sh fast). A cold build can take ten minutes: give it the time, or run it in the background and wait for it; never start a second run. Fix what it lists and repeat until it prints GATE PASS, then report with the gate's summary line. Do not ask the user to run it for you. If it prints GATE BLOCKED, or you truly cannot continue without a decision from the user, say exactly what is needed and why, and stop."
     fi
     rm -f "$STATE/$SESSION.pushes"
     tell_user "⚠ Rust gate NOT passed in $pending ($detail). Claude stopped with unverified changes — do not treat this work as done."
@@ -716,7 +824,7 @@ case "$EVENT" in
     session) do_session ;;
     prompt) do_prompt ;;
     pre) do_pre ;;
-    post) exit 0 ;; # an installation from before the lean kit may still call it
+    post) do_post ;;
     stop) do_stop ;;
     *) echo "usage: rust-guard.sh session|prompt|pre|post|stop  (reads the hook JSON on stdin)" >&2 ;;
 esac
