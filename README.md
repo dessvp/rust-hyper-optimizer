@@ -1027,7 +1027,7 @@ The pins were then moved to Rust 1.99.1 and cargo-deny 0.20.2, and the `deps` st
 
 - **Opt-in** (2026-12-01): the hooks apply only under the paths enabled with
   `scripts/kit.sh`; the install no longer writes a block into `~/.claude/CLAUDE.md` or links
-  the skill into `~/.claude/skills`. `scripts/test-enforcement.sh` (304 checks) proves, in a
+  the skill into `~/.claude/skills`. `scripts/test-enforcement.sh` (307 checks) proves, in a
   sandboxed config directory: a cargo repository and a gated project that are not enabled
   get no output, exit 0 and no state from all four events (a prompt that says Rust, an edit
   to a `.rs` file, `cargo new`, a Stop); an enabled folder of a git repository is enforced
