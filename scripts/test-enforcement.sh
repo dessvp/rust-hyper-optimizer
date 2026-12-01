@@ -117,6 +117,9 @@ for policy in gate.sh clippy.toml deny.toml rust-toolchain.toml rustfmt.toml .ca
 done
 check "the model cannot create the opt-out marker in a gated repo" "deny:only the repository owner" "$(run pre "$(edit "$G/.rust-gate-off" "$G" Write)")"
 check "./gate.sh relock is denied" "deny:owner" "$(run pre "$(bash_call "./gate.sh relock" "$G")")"
+check "eject.sh --apply is the owner's" "deny:owner's command" "$(run pre "$(bash_call "\"$KIT/scripts/eject.sh\" . --apply" "$G")")"
+check "so is it with --all first" "deny:owner's command" "$(run pre "$(bash_call "scripts/eject.sh --all --apply \"$G\"" "$KIT")")"
+check "its dry run is Claude's to run" "allow" "$(run pre "$(bash_call "\"$KIT/scripts/eject.sh\" ." "$G")")"
 check "bash gate.sh baseline after cd is denied" "deny:owner" "$(run pre "$(bash_call "cd $G && bash gate.sh baseline" "$N")")"
 check "./gate.sh runs directly" "allow" "$(run pre "$(bash_call "./gate.sh" "$G")")"
 check "./gate.sh fast with a variable and a pipe runs too" "allow" "$(run pre "$(bash_call "GATE_LINT=unwrap ./gate.sh fast 2>&1 | tail -20" "$G")")"
@@ -339,6 +342,7 @@ quiet "a session in a cargo repo that is not enabled gets nothing" session "$(st
 quiet "a prompt there that says Rust gets nothing" prompt "$(prompt "build me a Rust service with tokio and axum, edit main.rs and Cargo.toml" "$O/repo" o1)"
 quiet "an edit to a .rs file there is not looked at" pre "$(edit "$O/repo/src/lib.rs" "$O/repo" Edit o1)"
 quiet "nor an edit to its Cargo.toml" pre "$(edit "$O/repo/Cargo.toml" "$O/repo" Edit o1)"
+quiet "nor eject.sh --apply there" pre "$(bash_call "eject.sh . --apply" "$O/repo" o1)"
 quiet "nor a hand-written Cargo.toml for a new project" pre "$(edit "$O/plain/svc/Cargo.toml" "$O/plain" Write o1)"
 quiet "nor cargo new" pre "$(bash_call "cargo new svc" "$O/plain" o1)"
 quiet "nor cargo init after a cd" pre "$(bash_call "cd \"$O/repo\" && cargo init --lib" "$O/plain" o1)"

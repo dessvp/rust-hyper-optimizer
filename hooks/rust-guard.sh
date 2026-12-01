@@ -451,6 +451,7 @@ do_prompt() {
 # the kit, the backstop, and the way projects start. How Claude reads, counts or searches is
 # never refused.
 RE_KIT_SWITCH='(^|[/[:space:];&|"'"'"'])kit\.sh["'"'"']?[[:space:]]+(enable|disable|on|off)([[:space:];&|"'"'"']|$)'
+RE_EJECT='(^|[/[:space:];&|"'"'"'])eject\.sh["'"'"']?[[:space:]]([^;&|]*[[:space:]])?--apply([[:space:];&|]|$)'
 RE_RELOCK='gate\.sh["'"'"']?[[:space:]]+(relock|baseline)([[:space:];&|]|$)'
 RE_PUSH_SKIP='(^|[;&|[:space:]])git[[:space:]]([^;&|]*[[:space:]])?push[[:space:]]([^;&|]*[[:space:]])?--no-verify'
 RE_HOOKS_PATH='core\.hooksPath'
@@ -576,6 +577,10 @@ EOF
             fi
             [ "$on" -eq 1 ] || exit 0
             setup
+            # Taking the kit out of a project is the owner's step; listing what it would do is not.
+            if [[ "$CMD" =~ $RE_EJECT ]]; then
+                deny "eject.sh --apply takes the kit out of a project, and it is the owner's command. Run it without --apply to show what it would remove, and ask the user to run it."
+            fi
             # The gate's own records and the opt-out marker: readable, never hand-written.
             case "$CMD" in
                 *.gate-lock* | *.gate-baseline* | *.gate-pass* | *.gate-run* | *.rust-gate-off*)

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # selftest.sh — prove the kit still works. Run it after changing any pin, lint or doc.
 #
-#   scripts/selftest.sh           test the hooks, the installer, the project updater, the design rules
-#                                 and the pre-push backstop, scaffold the service (with and without
+#   scripts/selftest.sh           test the hooks, the installer, the project updater, the design rules,
+#                                 the pre-push backstop and eject, scaffold the service (with and without
 #                                 Postgres) and every other kind (lib, cli, worker, engine), check they are formatted as
 #                                 scaffolded and run the fast gate on each, then compile
 #                                 and run every Rust block in references/*.md
@@ -56,7 +56,7 @@ check_format() { # check_format <dir> <label>
 if [ "$MODE" != "--docs" ]; then
     # Hooks, installer and updater, each in a sandbox: no Claude session, nothing global
     # touched.
-    for suite in enforcement update rules backstop; do
+    for suite in enforcement update rules backstop eject; do
         if out="$("$KIT/scripts/test-$suite.sh" 2>&1)"; then
             echo "ok    $suite: $(printf '%s\n' "$out" | tail -1)"
         else
