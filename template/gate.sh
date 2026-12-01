@@ -901,6 +901,19 @@ step_bench() {
 
 # The release build of the benchmarks has a build directory of its own, so it can run while
 # the tests use the main one (cargo locks a build directory for the whole of a build).
+# The API docs build without a warning: a broken or private intra-doc link, a malformed code
+# block, bare URLs and invalid HTML in docs fail here (clippy and the tests never see them).
+step_doc() {
+    if RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" cargo doc --workspace --no-deps --all-features -q >"$TMP/doc.out" 2>&1; then
+        ok "doc ok"
+    else
+        section "doc"
+        grep -E '^(error|warning)|^ *--> ' "$TMP/doc.out" | head -30
+        echo "Fix the doc comment it names: link to an item that exists and is visible from there, or write the name in backticks."
+        fail doc
+    fi
+}
+
 step_bench_apart() {
     CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/bench-profile" step_bench
 }
@@ -1054,6 +1067,7 @@ lap test
 lap db
 if [ -z "$FAILED" ] && [ "$MODE" != "fast" ]; then
     bg deny step_deny
+    bg doc step_doc
     bg kani step_kani
     bg fuzz step_fuzz
     bg miri step_miri

@@ -146,12 +146,20 @@ restore
 # ── the supply-chain step names the fix for an unlicensed crate ──────────────
 if PATH="$HOME/.cargo/gate-tools/bin:$PATH" command -v cargo-deny >/dev/null 2>&1; then
     sed -i.bak '/^publish.workspace = true/d' crates/domain/Cargo.toml && rm -f crates/domain/Cargo.toml.bak
+    # The same full run also builds the docs: a link to an item that does not exist fails it.
+    printf '\n/// See [`NoSuchItem`] for more.\npub const DOC_PROBE: u8 = 0;\n' >>crates/domain/src/lib.rs
     ./gate.sh relock >/dev/null 2>&1 # the scratch scaffold's own policy: this test is the owner
     out="$(PATH="$HOME/.cargo/gate-tools/bin:$PATH" GATE_NO_FIX=1 ./gate.sh 2>&1)"
     if printf '%s\n' "$out" | grep -q 'SKIPPED(offline)'; then
         echo "note: the advisory database could not be fetched, so the unlicensed-crate check was skipped"
     elif printf '%s\n' "$out" | grep -q 'has no license and may be published' && printf '%s\n' "$out" | grep -q '^GATE FAIL'; then
         PASS=$((PASS + 1))
+        if printf '%s\n' "$out" | grep -q 'NoSuchItem' && printf '%s\n' "$out" | grep -q '· doc FAIL'; then
+            PASS=$((PASS + 1))
+        else
+            FAIL=$((FAIL + 1))
+            echo "FAIL  a broken intra-doc link does not fail the doc step"
+        fi
     else
         FAIL=$((FAIL + 1))
         echo "FAIL  an unlicensed publishable crate does not get the fix named"
