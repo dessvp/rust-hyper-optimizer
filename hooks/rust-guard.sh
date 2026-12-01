@@ -253,7 +253,11 @@ scratch() {
 physical "$CWD"
 CWD_REAL="$R"
 CWD_ON=0
-if under "$CWD" || under "$CWD_REAL"; then CWD_ON=1; fi
+CWD_ENTRY=""
+if under "$CWD" || under "$CWD_REAL"; then
+    CWD_ON=1
+    CWD_ENTRY="$ENTRY"
+fi
 CWD_IN_KIT=0
 setup() { # called once an event is known to concern an enabled path
     [ -d "$STATE" ] || mkdir -p "$STATE" 2>/dev/null
@@ -379,7 +383,7 @@ Current state: $status"
         root="$R"
         context SessionStart "Rust gate: this Rust repository ($root) is NOT under the gate yet, and edits to Rust files are blocked until it is. Before changing any code run: \"$KIT/scripts/adopt.sh\" \"$root\" — then read AGENTS.md and docs/rust-kit/refactor.md there. (Commit or stash uncommitted work in it first; the script refuses a dirty tree.) $RULE"
     fi
-    context SessionStart "Rust gate: this folder is one the owner enabled for the rust-hyper-optimizer kit ($ENTRY). $RULE"
+    context SessionStart "Rust gate: this folder is one the owner enabled for the rust-hyper-optimizer kit ($CWD_ENTRY). $RULE"
 }
 
 # ── UserPromptSubmit ─────────────────────────────────────────────────────────
@@ -405,7 +409,7 @@ do_prompt() {
 # The guard protects what is not Claude's to change: the owner's gate policy and its commands,
 # the kit, the backstop, and the way projects start. How Claude reads, counts or searches is
 # never refused.
-RE_KIT_SWITCH='kit\.sh["'"'"']?[[:space:]]+(enable|disable|on|off)([[:space:];&|"'"'"']|$)'
+RE_KIT_SWITCH='(^|[/[:space:];&|"'"'"'])kit\.sh["'"'"']?[[:space:]]+(enable|disable|on|off)([[:space:];&|"'"'"']|$)'
 RE_RELOCK='gate\.sh["'"'"']?[[:space:]]+(relock|baseline)([[:space:];&|]|$)'
 RE_PUSH_SKIP='(^|[;&|[:space:]])git[[:space:]]([^;&|]*[[:space:]])?push[[:space:]]([^;&|]*[[:space:]])?--no-verify'
 RE_HOOKS_PATH='core\.hooksPath'
@@ -428,7 +432,7 @@ do_pre() {
             real="${R%/}/${path#"${dir%/}"/}"
             # The list of enabled paths is the owner's. This holds everywhere.
             case "$path|$real" in
-                "$LIST_DIR"/* | *"|$LIST_DIR"/* | */rust-guard/enabled* | */rust-guard/off*)
+                "$LIST_DIR"/* | *"|$LIST_DIR"/* | */rust-guard/enabled | */rust-guard/enabled"|"* | */rust-guard/off | */rust-guard/off"|"*)
                     deny "$LIST_DIR holds the list of paths the rust-hyper-optimizer kit applies to, and its off switch. Only the owner changes them, with the kit's scripts/kit.sh. If the kit should apply somewhere else, or not here, ask the user."
                     ;;
             esac

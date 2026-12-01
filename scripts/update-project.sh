@@ -82,7 +82,7 @@ render() { # render <source-file> <raw|1|0>[+fit] <out-file>
 }
 KIT_LOCK="$(mktemp "${TMPDIR:-/tmp}/kit-lock.XXXXXX")"
 CAME="$(git -C "$P" log --diff-filter=A --format=%H -- gate.sh 2>/dev/null | tail -1)"
-if [ -z "$CAME" ] || ! git -C "$P" show "$CAME:Cargo.lock" >"$KIT_LOCK" 2>/dev/null; then
+if [ -z "$CAME" ] || ! git -C "$P" show "$CAME:./Cargo.lock" >"$KIT_LOCK" 2>/dev/null; then
     : >"$KIT_LOCK" # no record of what came before: nothing is fitted
 fi
 # The form ($FORM: raw, 1 or 0) in which the project's copy is byte for byte a version the

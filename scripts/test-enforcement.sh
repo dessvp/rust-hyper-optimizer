@@ -377,6 +377,8 @@ done
 check "kit.sh list is anyone's to run" "allow" "$(run pre "$(bash_call "\"$KITSH\" list" "$O/plain")")"
 check "and the list may be read" "allow" "$(run pre "$(bash_call "cat \"$LIST\"" "$O/plain")")"
 quiet "by its home-relative name too, from anywhere" pre "$(bash_call "cat ~/.claude/rust-guard/enabled" "$O/plain")"
+check "a script that only ends in kit.sh is not the kit's" "allow" "$(run pre "$(bash_call "./toolkit.sh on && devkit.sh enable x" "$O/plain")")"
+check "a file that only starts like the list is not the list" "allow" "$(run pre "$(edit "$O/plain/rust-guard/offline.md" "$O/plain" Write)")"
 is "none of that changed the list" sh -c "[ \"\$('$KITSH' list | grep -c '^enabled')\" = 2 ] && [ ! -e '$CLAUDE_CONFIG_DIR/rust-guard/off' ]"
 
 # ── opt-in: one folder of someone else's git repository ──────────────────────
@@ -394,6 +396,10 @@ is "scaffolding into a folder of a repository leaves its hooks path unset" sh -c
 is "writes no .githooks or .claude at the top of that repository" test ! -e "$M/.githooks" -a ! -e "$M/.claude"
 is "installs no pre-push hook in the folder, and says so" sh -c "[ ! -e '$M/fw/.githooks' ] && printf '%s' \"\$1\" | grep -q 'NOT installed'" _ "$sub_out"
 is "does not make the folder a repository of its own" test ! -e "$M/fw/.git"
+printf 'version = 3\n\n[[package]]\nname = "openssl"\nversion = "0.10.0"\n' >"$M/Cargo.lock"
+git -C "$M" add Cargo.lock fw
+git -C "$M" -c user.name=t -c user.email=t@example.invalid commit -q -m "fw, and a lock file at the top"
+is "the updater fits the folder's bans to the folder's lock file, not the repository's" sh -c "'$KIT/scripts/update-project.sh' --check '$M/fw' | grep -q 'nothing changed'"
 is "and the folder is a gated project with its own copy of the hooks" sh -c "cd '$M/fw' && [ -x .claude/hooks/rust-guard.sh ] && ./gate.sh fingerprint"
 is "whose policy lock holds without the pre-push hook" sh -c "cd '$M/fw' && [ \"\$(./gate.sh relock | sed 's/.*: //')\" = \"\$(git -C '$M' show :fw/.gate-lock 2>/dev/null || cat .gate-lock)\" ]"
 # other/ is untracked: the repository as a whole is dirty, the folder being adopted is not.
