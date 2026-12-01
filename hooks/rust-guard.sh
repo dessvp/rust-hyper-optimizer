@@ -351,6 +351,24 @@ named_paths() {
 }
 # Remember every gated repository a shell command works in or names, so a change made
 # with sed, a script or a heredoc is held to the gate like one made with the edit tools.
+# The directories a `cargo new` / `cargo init` in the command would create or fill: its path
+# arguments, made absolute against the session's folder. Options and their values are skipped.
+new_targets() {
+    printf '%s\n' "$CMD" | grep -oE '(^|[;&|[:space:]])cargo[[:space:]]+(new|init)[^;&|]*' | awk -v cwd="$CWD" -v q="'" '
+        {
+            skip = 0; seen = 0
+            for (i = 1; i <= NF; i++) {
+                w = $i
+                if (!seen) { if (w == "new" || w == "init") seen = 1; continue }
+                if (skip) { skip = 0; continue }
+                if (w ~ /^--(name|vcs|edition|registry|color|config|lib-name)$/ || w == "-Z") { skip = 1; continue }
+                if (w ~ /^-/) continue
+                gsub("^[\"" q "]|[\"" q "]$", "", w)
+                if (w == "") continue
+                if (w ~ /^\//) print w; else print cwd "/" w
+            }
+        }'
+}
 # Only repositories under an enabled path count. BACKSTOP says one of them is its own git
 # repository, where the kit's pre-push hook is in force.
 NAMED=""
@@ -529,7 +547,23 @@ do_pre() {
             # Everything below concerns enabled paths only: the folder the command runs in,
             # or a path it names.
             case "$CMD" in */* | *cd[[:space:]]* | *pushd[[:space:]]* | *-C[[:space:]]*) NAMED="$(named_paths)" ;; esac
+            # `cargo new` into an enabled folder counts wherever the session is, also when the
+            # folder does not exist yet. NEW_AT = the first enabled place it would be created in.
+            NEW_AT=""
+            if [[ "$CMD" =~ $RE_CARGO_NEW ]]; then
+                while IFS= read -r p; do
+                    if [ -n "$p" ] && enabled "$p"; then
+                        NEW_AT="$p"
+                        break
+                    fi
+                done <<EOF
+$(new_targets)
+$NAMED
+EOF
+                [ -n "$NEW_AT" ] || [ "$CWD_ON" -eq 0 ] || NEW_AT="$CWD"
+            fi
             on="$CWD_ON"
+            [ -z "$NEW_AT" ] || on=1
             if [ "$on" -eq 0 ] && [ -n "$NAMED" ]; then
                 while IFS= read -r p; do
                     if [ -n "$p" ] && enabled "$p"; then
@@ -575,9 +609,11 @@ EOF
             if [ "$BACKSTOP" -eq 1 ] && [[ "$CMD" =~ $RE_HOOKS_PATH ]]; then
                 deny "core.hooksPath decides whether the pre-push backstop runs; it is the repository owner's setting. Leave it as it is."
             fi
-            if [ "$CWD_ON" -eq 1 ] && [[ "$CMD" =~ $RE_CARGO_NEW ]]; then
-                [ "$CWD_IN_KIT" -eq 0 ] && gate_root "$CWD" && exit 0 # a new member crate inside a gated workspace
-                scratch "$CWD" && exit 0
+            if [ -n "$NEW_AT" ]; then
+                if [ "$CWD_IN_KIT" -eq 0 ] || [ "$NEW_AT" != "$CWD" ]; then
+                    gate_root "$NEW_AT" && exit 0 # a new member crate inside a gated workspace
+                fi
+                scratch "$NEW_AT" && exit 0
                 [ -n "$KIT" ] || exit 0
                 deny "New Rust projects are scaffolded, not created with cargo new. Run: \"$KIT/scripts/new-project.sh\" <dir> [--kind service|lib|cli|worker|engine] [--name <binary>] [--no-pg] with a directory outside the kit folder — then read AGENTS.md there."
             fi

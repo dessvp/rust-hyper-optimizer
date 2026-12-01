@@ -775,7 +775,8 @@ miri_ready() {
 # changes the code (a `<` becomes `<=`, a body returns a constant) and reruns the tests: every
 # change no test notices is a missing or hollow test. It runs on the pure crates (role
 # domain, or `[package.metadata.kit] mutants = true`), and on the code changed against the
-# base branch (GATE_BASE, else main or master), uncommitted and untracked files included.
+# base (mutants_base below), uncommitted and untracked files included, and only inside this
+# project's folder. `./gate.sh mutants-scope` prints what that is, without building.
 # GATE_MUTANTS=all checks the whole of those crates. The project's own cargo-mutants config is
 # not read: what is checked is the gate's policy.
 mutant_packages() {
@@ -785,29 +786,39 @@ mutant_packages() {
         | .name' "$TMP/meta.json"
 }
 
+# The base the change is counted against: GATE_BASE, else the repository's default branch
+# (the remote's HEAD, origin/main, origin/master, then local main, master), else the branch
+# this one tracks. The change is everything since this checkout parted from it (merge-base),
+# so the default branch itself counts only what it has not pushed. With no usable base (no
+# such branch, unrelated or shallow history) it is the uncommitted work since the last commit.
+mutants_base() { # prints "<label> <commit>", or nothing
+    local b c
+    for b in ${GATE_BASE:-} "$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)" \
+        origin/main origin/master main master '@{upstream}'; do
+        [ -n "$b" ] && git rev-parse -q --verify "$b^{commit}" >/dev/null 2>&1 || continue
+        c="$(git merge-base HEAD "$b" 2>/dev/null)" || continue
+        [ -n "$c" ] || continue
+        [ "$b" = '@{upstream}' ] && b="$(git rev-parse --abbrev-ref '@{upstream}')"
+        echo "$b $c"
+        return
+    done
+}
+
+# A project may be one folder of a larger repository (a monorepo). Only Rust in this folder
+# is the project's: the diff is limited to it, with paths relative to it (--relative), as
+# cargo-mutants reads them from the workspace root.
 mutants_scope() { # prints all | diff | none; a diff is written to $TMP/mutants.diff
     [ "${GATE_MUTANTS:-}" = "all" ] && { echo all; return; }
     git rev-parse -q --verify HEAD >/dev/null 2>&1 || { echo all; return; }
-    local base="${GATE_BASE:-}" from=HEAD b
-    if [ -z "$base" ]; then
-        for b in main master; do
-            if git rev-parse -q --verify "refs/heads/$b" >/dev/null 2>&1 &&
-                [ "$(git rev-parse "refs/heads/$b")" != "$(git rev-parse HEAD)" ]; then
-                base="$b"
-                break
-            fi
-        done
+    local found label="the last commit" from=HEAD
+    found="$(mutants_base)"
+    if [ -n "$found" ]; then
+        label="${found% *}"
+        from="${found##* }"
     fi
-    # Working on the default branch itself: its commits are the change, counted against the
-    # branch it tracks (origin/master), not against nothing.
-    if [ -z "$base" ] && git rev-parse -q --verify '@{upstream}' >/dev/null 2>&1 &&
-        [ "$(git rev-parse '@{upstream}')" != "$(git rev-parse HEAD)" ]; then
-        base="$(git rev-parse --abbrev-ref '@{upstream}')"
-    fi
-    echo "${base:-the last commit}" >"$TMP/mutants.base"
-    [ -n "$base" ] && from="$(git merge-base HEAD "$base" 2>/dev/null || echo HEAD)"
+    echo "$label" >"$TMP/mutants.base"
     {
-        git diff --no-color --no-ext-diff "$from" -- '*.rs'
+        git diff --no-color --no-ext-diff --relative "$from" -- '*.rs'
         git ls-files --others --exclude-standard -- '*.rs' | while IFS= read -r f; do
             git diff --no-color --no-ext-diff --no-index /dev/null "$f"
         done
@@ -957,6 +968,13 @@ case "$MODE" in
     setup) setup; exit $? ;;
     verified) verified; exit $? ;;
     fingerprint) tree_hash; exit 0 ;;
+    mutants-scope)
+        # What the mutation step would check, without building: the base and the changed files.
+        scope="$(mutants_scope)"
+        echo "mutants scope: $scope (against $(cat "$TMP/mutants.base" 2>/dev/null || echo "nothing: GATE_MUTANTS=all"))"
+        [ "$scope" = diff ] && sed -n 's|^+++ b/||p' "$TMP/mutants.diff" | sort -u
+        exit 0
+        ;;
     relock) policy_hash >.gate-lock; echo "policy locked: $(cat .gate-lock)"; exit 0 ;;
     baseline)
         cargo metadata --format-version 1 --no-deps >"$TMP/meta.json" 2>/dev/null
@@ -967,7 +985,7 @@ case "$MODE" in
         exit 0
         ;;
     full | fast | ci | arch | mutants) ;;
-    *) echo "usage: ./gate.sh [arch|fast|mutants|ci|verified|fingerprint|doctor|setup|relock|baseline]"; exit 2 ;;
+    *) echo "usage: ./gate.sh [arch|fast|mutants|mutants-scope|ci|verified|fingerprint|doctor|setup|relock|baseline]"; exit 2 ;;
 esac
 
 have jq || { echo "gate.sh needs jq:  brew install jq  |  apt-get install jq"; exit 2; }
