@@ -886,7 +886,7 @@ mutants_scope() { # prints all | diff | none; a diff is written to $TMP/mutants.
 }
 
 step_mutants() {
-    local pkgs pkg scope out n_missed n_caught n_timeout
+    local pkgs pkg scope out n_missed n_caught n_timeout status
     pkgs="$(mutant_packages)"
     # Nothing to mutate is said, never shown as a pass: an adopted crate is role `other` until
     # its owner marks it `mutants = true`.
@@ -905,7 +905,16 @@ step_mutants() {
     # mutant's binary be tested in another's place, and the results stop meaning anything.
     env -u CARGO_TARGET_DIR cargo mutants "$@" --no-config --no-shuffle --colors never \
         -j "$MUTANTS_JOBS" -E "$MUTANTS_EXCLUDE" -o "$TMP/mutants" >"$TMP/mutants.log" 2>&1
+    status=$?
     out="$TMP/mutants/mutants.out"
+    # A change with nothing in it to mutate (doc comments, comments, blank lines, a constant's
+    # docs): cargo-mutants says so, exits 0 and writes no results. That, and only that, is none.
+    if [ ! -f "$out/outcomes.json" ] && [ "$status" -eq 0 ] && [ "$scope" = diff ] &&
+        grep -qE '^[[:space:]]*INFO No mutants (to filter|found)' "$TMP/mutants.log" &&
+        ! grep -qE '^[[:space:]]*(ERROR|error)' "$TMP/mutants.log"; then
+        ok "mutants none(no mutable change against $(cat "$TMP/mutants.base" 2>/dev/null || echo HEAD))"
+        return
+    fi
     if [ ! -f "$out/outcomes.json" ]; then
         section "mutants"
         tail -20 "$TMP/mutants.log"
@@ -926,6 +935,15 @@ step_mutants() {
         head -40 "$out/missed.txt"
         echo "Each line is a bug a test should catch. Add or strengthen a test that fails on it; a test"
         echo "that uses the function as its own oracle catches nothing. GATE_MUTANTS=all checks everything."
+        fail mutants
+        return
+    fi
+    if [ "${n_caught:-0}" -eq 0 ]; then
+        # Mutants were made and none was caught (all unviable or timed out): nothing shows the
+        # tests can tell a wrong program from a right one.
+        section "mutants: no mutant was caught"
+        grep -hE . "$out/unviable.txt" "$out/timeout.txt" 2>/dev/null | head -10
+        echo "None of the mutants made it to a test that failed. Write a test that checks this code's results."
         fail mutants
         return
     fi

@@ -40,6 +40,12 @@ expect() {
     fi
 }
 
+is() { # is <label> <command…>
+    local label="$1"
+    shift
+    if "$@" >/dev/null 2>&1; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "FAIL  $label"; fi
+}
+
 DOMAIN=crates/domain/src/lib.rs
 ADAPTERS=crates/adapters/src/lib.rs
 APP=crates/app/src/main.rs
@@ -211,13 +217,48 @@ else
     echo "note: cargo-deny is not installed, so the full-run checks were skipped"
 fi
 
+# ── the mutation step on a change with nothing to mutate ─────────────────────
+# A doc-only change in a domain crate: cargo-mutants finds nothing to mutate, exits 0 and
+# writes no results. That is none, and passes. Anything else without results fails, and so
+# do mutants of which none was caught.
+git rev-parse -q --verify main >/dev/null 2>&1 || {
+    git add -A >/dev/null 2>&1 && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm base >/dev/null 2>&1
+    git branch -M main >/dev/null 2>&1
+}
+awk 'NR == 1 { print "//! A doc line added, nothing else." } { print }' crates/domain/src/ports.rs >"$W/ports.rs" && cp "$W/ports.rs" crates/domain/src/ports.rs
+if PATH="$HOME/.cargo/gate-tools/bin:$PATH" command -v cargo-mutants >/dev/null 2>&1; then
+    out="$(PATH="$HOME/.cargo/gate-tools/bin:$PATH" ./gate.sh mutants 2>&1)"
+    is "a doc-only change passes the mutation step as none" sh -c 'printf "%s" "$1" | grep -q "^MUTANTS PASS.*mutants none(no mutable change against main)"' _ "$out"
+    printf '%s' "$out" | grep -q '^MUTANTS PASS' || printf '%s\n' "$out" | tail -6 | sed 's/^/      gate:  /'
+else
+    echo "note: cargo-mutants is not installed, so the doc-only run was skipped"
+fi
+fake_mutants() { # fake_mutants <exit status> <log line> [caught|unviable]: a stand-in cargo-mutants
+    rm -rf "$W/fake" && mkdir -p "$W/fake/bin"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf 'out=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done\n'
+        printf 'echo "%s"\n' "$2"
+        case "${3:-}" in
+            unviable) printf 'mkdir -p "$out/mutants.out"; echo "{}" >"$out/mutants.out/outcomes.json"; : >"$out/mutants.out/caught.txt"; : >"$out/mutants.out/missed.txt"; echo "src/ports.rs:3: replace x with y" >"$out/mutants.out/unviable.txt"\n' ;;
+        esac
+        printf 'exit %s\n' "$1"
+    } >"$W/fake/bin/cargo-mutants"
+    chmod +x "$W/fake/bin/cargo-mutants"
+}
+fake_mutants 0 " INFO No mutants to filter"
+is "the same answer from a stand-in passes as none" sh -c 'GATE_TOOLS="$1" ./gate.sh mutants 2>&1 | grep -q "mutants none(no mutable change"' _ "$W/fake"
+fake_mutants 1 " INFO No mutants to filter"
+is "that message with a failing exit still fails" sh -c 'GATE_TOOLS="$1" ./gate.sh mutants 2>&1 | grep -q "^MUTANTS FAIL"' _ "$W/fake"
+fake_mutants 0 "something else went wrong"
+is "no results for any other reason fails" sh -c 'GATE_TOOLS="$1" ./gate.sh mutants 2>&1 | grep -q "^MUTANTS FAIL"' _ "$W/fake"
+fake_mutants 0 "ok" unviable
+is "mutants of which none was caught fail" sh -c 'GATE_TOOLS="$1" ./gate.sh mutants 2>&1 | grep -q "no mutant was caught"' _ "$W/fake"
+git checkout -q -- crates/domain/src/ports.rs
+rm -rf "$W/fake"
+
 # ── the mutation step's scope, in a folder of a larger repository ────────────────
 # No build: `./gate.sh mutants-scope` prints the base and the files the step would mutate.
-is() { # is <label> <command…>
-    local label="$1"
-    shift
-    if "$@" >/dev/null 2>&1; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "FAIL  $label"; fi
-}
 scope() { (cd "$MR/stack" && ./gate.sh mutants-scope 2>&1); }
 says() { printf '%s\n' "$1" | grep -qxF -- "$2"; }
 MR="$W/mono"

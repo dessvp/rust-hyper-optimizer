@@ -22,7 +22,7 @@ These are the steps it runs, in order. Each is safe to run again.
    ```bash
    git clone https://github.com/dessvp/rust-hyper-optimizer.git ~/rust-hyper-optimizer
    ```
-3. **Register it with Claude Code**: four hooks in `~/.claude/settings.json`, and nothing
+3. **Register it with Claude Code**: five hooks in `~/.claude/settings.json`, and nothing
    else. Existing settings are kept, with a backup. This alone changes nothing in any
    session: the kit applies only where you enable it (step 5).
    ```bash
@@ -185,7 +185,7 @@ resolution run on nightly-2026-08-21.
 | fuzz | every fuzz target, briefly: parsers and machines never panic on hostile bytes |
 | miri | undefined behaviour in audited `unsafe` code |
 | bench | every benchmark builds; Claude reports the before and after numbers for a hot path |
-| mutants | the domain crates' changed code is mutated, and every mutation must make a test fail. "Changed" is everything since the checkout parted from the default branch (`GATE_BASE` to name another), and only inside the project's folder; `./gate.sh mutants-scope` lists it without building |
+| mutants | the domain crates' changed code is mutated, and every mutation must make a test fail (a change with nothing to mutate, such as doc lines only, is `mutants none(no mutable change …)`; mutants of which none is caught fail). "Changed" is everything since the checkout parted from the default branch (`GATE_BASE` to name another), and only inside the project's folder; `./gate.sh mutants-scope` lists it without building |
 | fmt | formatting |
 
 `./gate.sh coverage` prints line coverage (cargo-llvm-cov over nextest). It is a report: no
@@ -960,7 +960,7 @@ project's first full gate takes about a minute. Measured on one machine (10 core
 | `scripts/adopt.sh` | Put an existing repository under the gate, with a ratchet |
 | `scripts/update-project.sh` | Bring an existing project's rules (`AGENTS.md`) and reference pages up to this kit. Never its code or the gate's policy; `--check` only reports |
 | `scripts/eject.sh` | Take the kit out of a project before it is merged where the kit does not go: lists what it would remove, `--apply` does it. The owner's command |
-| `scripts/install-claude.sh` | Register the four hooks in `~/.claude/settings.json` (`--status`, `--uninstall`). Enables nothing by itself |
+| `scripts/install-claude.sh` | Register the five hooks in `~/.claude/settings.json` (`--status`, `--uninstall`). Enables nothing by itself |
 | `scripts/kit.sh` | Where the kit applies: `enable <path>`, `disable <path>`, `list`, `off`, `on`. The owner's commands |
 | `scripts/test-enforcement.sh` | The checks of the hooks, the installer and the gate's bookkeeping, run in a sandbox |
 | `scripts/test-backstop.sh` | 12 checks of the pre-push hook against a real bare remote |
