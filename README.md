@@ -174,6 +174,7 @@ are installed by
 | test | unit, property, HTTP and race tests, and doc tests |
 | db | every query path against a real Postgres 17, and `.sqlx` refreshed from the live schema |
 | deny | licences, security advisories, banned and duplicate-source crates |
+| doc | the API docs build with warnings denied: broken or private intra-doc links, malformed code blocks, invalid HTML in docs |
 | kani | every `#[kani::proof]`: a transition holds its invariant for every state and event, not a sample |
 | fuzz | every fuzz target, briefly: parsers and machines never panic on hostile bytes |
 | miri | undefined behaviour in audited `unsafe` code |
@@ -1045,6 +1046,14 @@ The pins were then moved to Rust 1.99.1 and cargo-deny 0.20.2, and the `deps` st
   in a folder of another repository leave `core.hooksPath` unset and write nothing above
   the folder. A silent hook call costs about 4 ms with nothing enabled and about 15 ms with
   a list. Not seen live in the desktop app yet.
+
+- **Full self-test with every tool** (2026-12-01): `scripts/selftest.sh --full` passes with
+  cargo-deny 0.20.2, sqlx-cli 0.9.1, cargo-fuzz 0.13.2, Kani 0.68.0 (CBMC 6.11.0),
+  cargo-mutants 27.1.0, cargo-machete 0.10.1, Miri on nightly-2026-08-21 and Docker 29.7.2:
+  the suites (enforcement 414, update 72, rules 42, backstop 12, eject 50), every scaffold
+  kind and both optional bricks through the full gate including the new `doc` step (the
+  Postgres scaffold in 120 s with 4 database tests in a container capped at 1 GB and 2 CPUs),
+  and the 17 reference snippets. 12 minutes in all, run one heavy job at a time.
 
 - **A project in a folder of a larger repository, and eject** (2026-12-01): the mutation
   step diffs with `git diff --relative` against the merge-base with the default branch
