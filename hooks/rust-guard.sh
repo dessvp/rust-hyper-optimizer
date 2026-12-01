@@ -14,6 +14,7 @@
 # The guard is opt-in. It applies only under the paths the owner has enabled, one absolute
 # path per line (a directory and everything below it, or one file), in
 #   ~/.claude/rust-guard/enabled        (or $CLAUDE_CONFIG_DIR/rust-guard/enabled)
+# and under the same paths in every linked git worktree of the repository they are in.
 # Everywhere else each event prints nothing and exits 0, as if the kit were not installed.
 # The one thing it does everywhere is keep that list the owner's: Claude may not write it
 # or run the commands that change it.
@@ -212,20 +213,42 @@ under() { # the path $1 is an enabled entry or lies below one; ENTRY = that entr
     done
     return 1
 }
-enabled() { # the same, for $1 as given or with symbolic links resolved
+# A linked git worktree is another checkout of the same repository: a path in it stands
+# for the same path in the main checkout, which is the one the list names.
+in_main() { # R = the path $1 as it is in the main checkout, when $1 lies in a linked git worktree
+    local top line="" main
+    existing_dir "$1"
+    up_find "$R" .git || return 1
+    top="$R"
+    [ -f "$top/.git" ] || return 1
+    IFS= read -r line <"$top/.git" || [ -n "$line" ] || return 1
+    case "$line" in "gitdir: "*/.git/worktrees/*) ;; *) return 1 ;; esac
+    main="${line#gitdir: }"
+    main="${main%/.git/worktrees/*}"
+    case "$main" in
+        /*) ;;
+        *) main="$(cd -P "$top/$main" 2>/dev/null && pwd)" || return 1 ;;
+    esac
+    R="$main${1#"$top"}"
+}
+enabled() { # the same, for $1 as given, with symbolic links resolved, or as it is in the main checkout
     under "$1" && return 0
-    local dir
+    local dir p="$1"
     existing_dir "$1"
     dir="$R"
     physical "$dir"
-    [ "$R" != "$dir" ] || return 1
-    under "${R%/}${1#"${dir%/}"}"
+    if [ "$R" != "$dir" ]; then
+        p="${R%/}${1#"${dir%/}"}"
+        under "$p" && return 0
+    fi
+    in_main "$p" && under "$R"
 }
 covers() { # the gated repository $1 lies under an enabled entry, or holds one
     enabled "$1" && return 0
-    local i=0
+    local i=0 root="$1"
+    in_main "$1" && root="$R"
     while [ "$i" -lt "$N_ENABLED" ]; do
-        case "${ENABLED[i]}" in "$1"/*) return 0 ;; esac
+        case "${ENABLED[i]}" in "$1"/* | "$root"/*) return 0 ;; esac
         i=$((i + 1))
     done
     return 1
@@ -254,7 +277,7 @@ physical "$CWD"
 CWD_REAL="$R"
 CWD_ON=0
 CWD_ENTRY=""
-if under "$CWD" || under "$CWD_REAL"; then
+if under "$CWD" || enabled "$CWD_REAL"; then
     CWD_ON=1
     CWD_ENTRY="$ENTRY"
 fi
@@ -437,7 +460,7 @@ do_pre() {
                     ;;
             esac
             on=0
-            if under "$path" || under "$real"; then on=1; fi
+            if under "$path" || enabled "$real"; then on=1; fi
             [ "$on" -eq 1 ] || [ "$CWD_ON" -eq 1 ] || exit 0
             setup
             # The opt-out marker is the owner's switch.

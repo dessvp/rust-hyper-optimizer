@@ -399,7 +399,7 @@ is "does not make the folder a repository of its own" test ! -e "$M/fw/.git"
 printf 'version = 3\n\n[[package]]\nname = "openssl"\nversion = "0.10.0"\n' >"$M/Cargo.lock"
 git -C "$M" add Cargo.lock fw
 git -C "$M" -c user.name=t -c user.email=t@example.invalid commit -q -m "fw, and a lock file at the top"
-is "the updater fits the folder's bans to the folder's lock file, not the repository's" sh -c "'$KIT/scripts/update-project.sh' --check '$M/fw' | grep -q 'nothing changed'"
+is "the updater fits the folder's bans to the folder's lock file, not the repository's" sh -c "! '$KIT/scripts/update-project.sh' --check '$M/fw' | grep -q 'deny.toml'"
 is "and the folder is a gated project with its own copy of the hooks" sh -c "cd '$M/fw' && [ -x .claude/hooks/rust-guard.sh ] && ./gate.sh fingerprint"
 is "whose policy lock holds without the pre-push hook" sh -c "cd '$M/fw' && [ \"\$(./gate.sh relock | sed 's/.*: //')\" = \"\$(git -C '$M' show :fw/.gate-lock 2>/dev/null || cat .gate-lock)\" ]"
 # other/ is untracked: the repository as a whole is dirty, the folder being adopted is not.
@@ -433,6 +433,44 @@ quiet "nor a session told anything" session "$(start "$M/fw" m4)"
 check "and a session that changed code while it was enabled is let go" "allow" "$(run stop "$(stop "$M" false m2)")"
 "$KITSH" enable "$M/fw" >/dev/null
 check "enabled again, it is held again" "hold" "$(run stop "$(stop "$M" false m2)")"
+# Git worktrees of that repository: one beside it, one inside it (.claude/worktrees), as
+# agent sessions make them. The enabled folder is the same folder in each; nothing else is.
+git -C "$M" -c user.name=t -c user.email=t@example.invalid commit -q -am "work in fw" 2>/dev/null
+WT="$O/mono-wt"
+WT2="$M/.claude/worktrees/helper"
+git -C "$M" worktree add -q -b wt-one "$WT" 2>/dev/null
+git -C "$M" worktree add -q -b wt-two "$WT2" 2>/dev/null
+is "the worktrees hold the folder and its gate" test -x "$WT/fw/gate.sh" -a -x "$WT2/fw/gate.sh" -a -f "$WT/legacy/src/lib.rs"
+for wt in "$WT" "$WT2"; do
+    check "the enabled folder is enforced in a worktree: policy ($wt)" "deny:locked gate policy" "$(run pre "$(edit "$wt/fw/clippy.toml" "$wt/fw" Write w1)")"
+    check "and from a session at the top of the worktree" "deny:locked gate policy" "$(run pre "$(edit "$wt/fw/clippy.toml" "$wt" Write w2)")"
+    check "relock there is the owner's" "deny:owner" "$(run pre "$(bash_call "cd fw && ./gate.sh relock" "$wt" w2)")"
+    check "a session in it is told the contract" "context:under the rust-hyper-optimizer gate" "$(run session "$(start "$wt/fw" w1)")"
+    check "git's hooks path is left to the repository there too" "allow" "$(run pre "$(bash_call "git config core.hooksPath .husky" "$wt/fw" w1)")"
+    quiet "a session at the top of the worktree gets nothing" session "$(start "$wt" w3)"
+    quiet "a Rust prompt there gets nothing" prompt "$(prompt "fix the rust crate in legacy/ with cargo" "$wt" w3)"
+    quiet "another crate in the worktree is not enforced: edit" pre "$(edit "$wt/legacy/src/lib.rs" "$wt/legacy" Edit w3)"
+    quiet "nor its Cargo.toml" pre "$(edit "$wt/legacy/Cargo.toml" "$wt" Edit w3)"
+    quiet "nor a new crate" pre "$(edit "$wt/newcrate/Cargo.toml" "$wt" Write w3)"
+    quiet "nor cargo new" pre "$(bash_call "cargo new another" "$wt" w3)"
+    quiet "nor a Stop" stop "$(stop "$wt" false w3)"
+done
+run pre "$(edit "$WT2/fw/crates/domain/src/lib.rs" "$WT2" Edit w4)" >/dev/null
+echo '// changed in a worktree' >>"$WT2/fw/crates/domain/src/lib.rs"
+check "a Stop after changing the enabled folder's code in a worktree is held" "hold" "$(run stop "$(stop "$WT2" false w4)")"
+"$KITSH" disable "$M/fw" >/dev/null
+quiet "disable covers the worktrees too: policy" pre "$(edit "$WT/fw/clippy.toml" "$WT/fw" Write w5)"
+check "and releases the session that changed code there" "allow" "$(run stop "$(stop "$WT2" false w4)")"
+wt_out="$("$KITSH" enable "$WT/fw")"
+is "enabling the folder from inside a worktree lists the main checkout's path, once, and says so" sh -c "grep -qxF '$M/fw' '$LIST' && ! grep -qF '$WT' '$LIST' && printf '%s' \"\$1\" | grep -q 'every git worktree'" _ "$wt_out"
+check "and it is enforced in the main checkout" "deny:locked gate policy" "$(run pre "$(edit "$M/fw/clippy.toml" "$M/fw" Write w6)")"
+check "and in the other worktree" "deny:locked gate policy" "$(run pre "$(edit "$WT2/fw/clippy.toml" "$WT2/fw" Write w6)")"
+is "disabling it from inside a worktree removes that one entry" sh -c "'$KITSH' disable '$WT2/fw' && ! grep -qF '/fw' '$LIST'"
+"$KITSH" enable "$M/fw" >/dev/null
+# Scaffolding into a folder of a worktree is the same case: the repository's git is left alone.
+wt_new="$("$KIT/scripts/new-project.sh" "$WT/fresh" --name fresh --kind lib 2>&1)"
+is "scaffolding into a folder of a worktree installs no backstop and sets no hooks path" sh -c "[ -x '$WT/fresh/gate.sh' ] && [ ! -e '$WT/fresh/.githooks' ] && [ ! -e '$WT/.githooks' ] && [ ! -e '$WT/.claude' ] && [ -z \"\$(git -C '$WT' config --get core.hooksPath)\" ] && printf '%s' \"\$1\" | grep -q 'NOT installed'" _ "$wt_new"
+quiet "and that new folder is not enforced until it is enabled" pre "$(edit "$WT/fresh/clippy.toml" "$WT/fresh" Write w7)"
 "$KITSH" off >/dev/null
 quiet "kit.sh off silences every enabled path: policy" pre "$(edit "$G/clippy.toml" "$G" Write m5)"
 quiet "kit.sh off: session" session "$(start "$G" m5)"

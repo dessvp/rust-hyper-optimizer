@@ -93,6 +93,10 @@ prompt, as if the kit were not installed. Installing it enables nothing.
 - A project can be one folder of a repository that is not yours (a monorepo). Enable that
   folder: Rust elsewhere in the repository is not touched, and `new-project.sh` and
   `adopt.sh` leave the repository's git settings and hooks alone (see `ENFORCE.md`).
+- **Git worktrees are covered.** An enabled path also applies to the same path in every
+  linked git worktree of its repository, wherever the worktree is, so you enable a folder
+  once and not per worktree. Everything else in a worktree stays untouched. The list names
+  the path in the main checkout; `kit.sh enable` given a path inside a worktree stores that.
 - A session opened above an enabled folder (at the top of the monorepo) is held to the
   gate and refused the same things when it works in that folder, but is not given the
   rules at its start. Open sessions in the enabled folder.
@@ -1027,11 +1031,12 @@ The pins were then moved to Rust 1.99.1 and cargo-deny 0.20.2, and the `deps` st
 
 - **Opt-in** (2026-12-01): the hooks apply only under the paths enabled with
   `scripts/kit.sh`; the install no longer writes a block into `~/.claude/CLAUDE.md` or links
-  the skill into `~/.claude/skills`. `scripts/test-enforcement.sh` (307 checks) proves, in a
+  the skill into `~/.claude/skills`. `scripts/test-enforcement.sh` (341 checks) proves, in a
   sandboxed config directory: a cargo repository and a gated project that are not enabled
   get no output, exit 0 and no state from all four events (a prompt that says Rust, an edit
   to a `.rs` file, `cargo new`, a Stop); an enabled folder of a git repository is enforced
-  while a sibling crate is not; a single enabled file; enable, disable, off and on; Claude's
+  while a sibling crate is not, in the main checkout and in git worktrees of it (one beside
+  the repository, one under `.claude/worktrees`); a single enabled file; enable, disable, off and on; Claude's
   writes to the list and its `kit.sh` commands are refused. `new-project.sh` and `adopt.sh`
   in a folder of another repository leave `core.hooksPath` unset and write nothing above
   the folder. A silent hook call costs about 4 ms with nothing enabled and about 15 ms with

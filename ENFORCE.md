@@ -75,6 +75,13 @@ absolute path per line. A missing or empty list means the kit applies nowhere.
   monorepo. **A file** covers that file alone: edits to it are checked as they would be in
   an enabled folder (its project's policy is protected, the Stop hook holds the session for
   that project's gate), and the files next to it are not looked at.
+- **Git worktrees are covered without enabling each one.** A path in a linked git worktree
+  stands for the same path in the repository's main checkout: enable `repo/mcp` once and
+  it applies to `mcp/` in every worktree of `repo`, wherever git put the worktree (beside
+  the repository, or under `.claude/worktrees/`), now and later. The rest of each worktree
+  is outside, like the rest of the repository. The list names the path in the main
+  checkout; `kit.sh enable` and `disable` given a path inside a worktree use that path and
+  say so. (A repository whose main checkout is bare has no such path: enable each worktree.)
 - A path may be enabled before it exists: enable the folder a new project will go into,
   then ask for the project.
 - **Outside the enabled paths every hook prints nothing and exits 0**: no context at
