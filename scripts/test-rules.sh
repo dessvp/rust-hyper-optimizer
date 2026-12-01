@@ -161,5 +161,59 @@ else
     echo "note: cargo-deny is not installed, so the unlicensed-crate check was skipped"
 fi
 
+# ── the mutation step's scope, in a folder of a larger repository ────────────────
+# No build: `./gate.sh mutants-scope` prints the base and the files the step would mutate.
+is() { # is <label> <command…>
+    local label="$1"
+    shift
+    if "$@" >/dev/null 2>&1; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "FAIL  $label"; fi
+}
+scope() { (cd "$MR/stack" && ./gate.sh mutants-scope 2>&1); }
+says() { printf '%s\n' "$1" | grep -qxF -- "$2"; }
+MR="$W/mono"
+g() { git -C "$MR" -c user.name=t -c user.email=t@example.invalid "$@"; }
+mkdir -p "$MR/old/src"
+git init -q -b main "$MR"
+printf '[package]\nname = "old"\nversion = "0.1.0"\nedition = "2021"\n' >"$MR/old/Cargo.toml"
+echo 'pub fn old() {}' >"$MR/old/src/lib.rs"
+g add -A && g commit -q -m "the repository before the project"
+"$KIT/scripts/new-project.sh" "$MR/stack" --name stack --kind lib >/dev/null 2>&1 || echo "FAIL  could not scaffold into a folder"
+g add -A && g commit -q -m "the project folder"
+out="$(scope)"
+is "on the default branch with nothing changed, there is nothing to mutate" sh -c 'printf "%s" "$1" | grep -q "^mutants scope: none (against main)"' _ "$out"
+g checkout -q -b feature
+echo '// changed' >>"$MR/stack/crates/domain/src/lib.rs"
+echo '// changed' >>"$MR/old/src/lib.rs"
+g commit -q -am "a change inside and outside the folder"
+echo 'pub fn fresh() {}' >"$MR/stack/crates/domain/src/fresh.rs"
+echo 'pub fn fresh() {}' >"$MR/old/src/fresh.rs"
+out="$(scope)"
+is "a branch is compared with the merge-base of the default branch" sh -c 'printf "%s" "$1" | grep -q "^mutants scope: diff (against main)"' _ "$out"
+is "a committed change in the folder is mutated, by a path relative to the folder" says "$out" "crates/domain/src/lib.rs"
+is "so is an untracked file in the folder" says "$out" "crates/domain/src/fresh.rs"
+is "Rust elsewhere in the repository is not" sh -c '! printf "%s" "$1" | grep -q "old/"' _ "$out"
+is "and no path keeps the folder's name" sh -c '! printf "%s" "$1" | grep -q "^stack/"' _ "$out"
+g branch -q -m main trunk
+git -C "$MR" update-ref refs/remotes/origin/develop "$(git -C "$MR" rev-parse trunk)"
+git -C "$MR" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/develop
+g checkout -q feature
+out="$(scope)"
+is "the remote's default branch is found by its HEAD, whatever it is called" sh -c 'printf "%s" "$1" | grep -q "^mutants scope: diff (against origin/develop)"' _ "$out"
+out="$(cd "$MR/stack" && GATE_BASE=trunk ./gate.sh mutants-scope 2>&1)"
+is "GATE_BASE wins" sh -c 'printf "%s" "$1" | grep -q "against trunk)"' _ "$out"
+git -C "$MR" symbolic-ref -d refs/remotes/origin/HEAD
+git -C "$MR" update-ref -d refs/remotes/origin/develop
+g branch -q -D trunk
+out="$(scope)"
+is "with no base at all, only the uncommitted work counts" sh -c 'printf "%s" "$1" | grep -q "^mutants scope: diff (against the last commit)" && printf "%s\n" "$1" | grep -qx "crates/domain/src/fresh.rs" && ! printf "%s\n" "$1" | grep -qx "crates/domain/src/lib.rs"' _ "$out"
+git -C "$MR" checkout -q --orphan unrelated
+g commit -q -m "a history of its own"
+g checkout -q feature
+git -C "$MR" branch -q -m unrelated main
+out="$(scope)"
+is "a base with no common history falls back to the uncommitted work, without an error" sh -c 'printf "%s" "$1" | grep -q "^mutants scope: diff (against the last commit)" && ! printf "%s" "$1" | grep -qi "fatal"' _ "$out"
+out="$(cd "$MR/stack" && GATE_MUTANTS=all ./gate.sh mutants-scope 2>&1)"
+is "GATE_MUTANTS=all still means everything" sh -c 'printf "%s" "$1" | grep -q "^mutants scope: all"' _ "$out"
+
 echo "rule tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
