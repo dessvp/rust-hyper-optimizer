@@ -43,6 +43,9 @@ MUTANTS_JOBS="${GATE_MUTANTS_JOBS:-4}"
 # default toolchain alone. It is the same nightly Kani $KANI_VERSION installs.
 NIGHTLY="${GATE_NIGHTLY:-nightly-2026-08-21}"
 PG_IMAGE="${GATE_PG_IMAGE:-postgres:17-alpine}"
+# The throwaway Postgres is capped: it lives in Docker's VM, outside any limit on this process.
+PG_MEMORY="${GATE_PG_MEMORY:-1g}"
+PG_CPUS="${GATE_PG_CPUS:-2}"
 # The gate keeps its pinned tools in a directory of its own, ahead of everything else on
 # PATH: it never replaces a tool you installed globally (another project may need a
 # different sqlx-cli), and it does not depend on what happens to be installed.
@@ -430,7 +433,7 @@ db_start() {
         stale="$(docker ps -q --filter "label=$label" 2>/dev/null)"
         # shellcheck disable=SC2086
         [ -n "$stale" ] && docker stop -t 1 $stale >/dev/null 2>&1
-        PG_CID="$(docker run -d --rm -P --label "$label" -e POSTGRES_PASSWORD=gate -e POSTGRES_DB=gate \
+        PG_CID="$(docker run -d --rm -P --memory "$PG_MEMORY" --cpus "$PG_CPUS" --label "$label" -e POSTGRES_PASSWORD=gate -e POSTGRES_DB=gate \
             "$PG_IMAGE" -c fsync=off -c full_page_writes=off 2>"$TMP/docker.err")" || {
             PG_CID=""
             DB_REASON="docker run failed"

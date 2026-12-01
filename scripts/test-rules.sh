@@ -260,5 +260,7 @@ is "the gate's design rules hold on that layout" sh -c 'printf "%s" "$1" | grep 
 muts="$(cd "$F" && cargo metadata --format-version 1 --no-deps --offline 2>/dev/null | jq -r '.packages[] | select((.metadata.kit.role // (if .name == "domain" then "domain" else "" end)) == "domain") | .name' | sort | tr '\n' ' ')"
 is "mutation testing covers every domain crate: the protocol and each server's core" sh -c 'for c in mcp-protocol mcp-zephyr-core mcp-trino-core mcp-status-core certify-core; do printf "%s" "$1" | grep -qw "$c" || exit 1; done' _ "$muts"
 
+is "the gate's throwaway Postgres runs with a memory and CPU cap" sh -c "grep -qE 'docker run [^|]*--memory \"\\\$PG_MEMORY\" --cpus \"\\\$PG_CPUS\"' '$KIT/template/gate.sh'"
+
 echo "rule tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
