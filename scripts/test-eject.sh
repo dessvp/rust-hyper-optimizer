@@ -115,6 +115,26 @@ is "a kit file the owner then edited is kept" test -f "$A/clippy.toml"
 is "the gate, its records and the docs are gone" test ! -e "$A/gate.sh" -a ! -e "$A/.gate-lock" -a ! -e "$A/.gate-baseline" -a ! -e "$A/docs"
 is "the crate still parses" sh -c "cd '$A' && cargo metadata --format-version 1 --no-deps --offline"
 
+# ── files from an older kit ──────────────────────────────────────────────────
+# A project made with an earlier kit holds the policy files as that kit shipped them. Eject
+# recognises them through the kit's git history, as the updater does.
+O="$W/older"
+"$KIT/scripts/new-project.sh" "$O" --name older --kind lib >/dev/null 2>&1 || echo "FAIL  could not scaffold the older project"
+old_deny="$(git -C "$KIT" log --format=%H -- template/deny.toml | tail -1)"
+old_hook="$(git -C "$KIT" log --format=%H -- template/.githooks/pre-push | tail -1)"
+if [ -n "$old_deny" ] && [ -n "$old_hook" ] && ! git -C "$KIT" show "$old_deny:template/deny.toml" | cmp -s - "$KIT/template/deny.toml"; then
+    git -C "$KIT" show "$old_deny:template/deny.toml" >"$O/deny.toml"
+    git -C "$KIT" show "$old_hook:template/.githooks/pre-push" >"$O/.githooks/pre-push"
+    dry="$("$EJECT" "$O" 2>&1)"
+    is "a deny.toml as an older kit shipped it is recognised as the kit's" sh -c 'printf "%s" "$1" | sed -n "/^Would remove:/,/^Would change:/p" | grep -qx "  deny.toml"' _ "$dry"
+    is "and so is an older pre-push hook" sh -c 'printf "%s" "$1" | sed -n "/^Would remove:/,/^Would change:/p" | grep -qx "  .githooks/pre-push"' _ "$dry"
+    printf '\n# the owner added this\n' >>"$O/deny.toml"
+    dry="$("$EJECT" "$O" 2>&1)"
+    is "an older kit file the owner then edited is kept" sh -c 'printf "%s" "$1" | grep -q "deny.toml *not a version the kit shipped"' _ "$dry"
+else
+    echo "note: the kit's history has no older deny.toml or pre-push hook here, so the older-kit checks were skipped"
+fi
+
 # ── refusals ─────────────────────────────────────────────────────────────────
 mkdir -p "$W/plain"
 is "a folder without the kit is refused" sh -c '! "$1" "$2"' _ "$EJECT" "$W/plain"

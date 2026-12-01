@@ -11,8 +11,8 @@
 # the gate and its records, the agent rules and hooks the kit added, docs/rust-kit/, the
 # pre-push hook, the kit's lines in .gitignore and the kit's marker comments and metadata in
 # the code. It keeps the code, Cargo.lock, the vendored crates (crates/lifecycle) and
-# anything of the project's own: a file the kit placed is removed only when it is still
-# recognisably the kit's, and a file the owner changed is kept and named.
+# anything of the project's own: a file the kit placed is removed only when it is a version
+# the kit has shipped (now or in its git history), and a file the owner changed is kept and named.
 #
 # Kept unless --all, because the code was built and checked with them: rust-toolchain.toml and
 # .cargo/config.toml. Always kept, and named: the lint and profile tables in Cargo.toml (plain
@@ -56,24 +56,36 @@ edit() { EDIT="$EDIT$1	$2
 keep() { KEEP="$KEEP$1	$2
 "; }
 first_line() { sed -n '1p' "$1" 2>/dev/null; }
-# The kit's own copy of a file: byte for byte a form the kit ships (as written, or rendered
-# with or without Postgres), or, for files a project fits or edits by design, the kit's
-# opening line.
-kit_file() { # kit_file <path in project> <template file>
-    local f="$P/$1" form tmp
-    [ -f "$f" ] && [ -f "$2" ] || return 1
-    cmp -s "$f" "$2" && return 0
+# The kit's own copy of a file: byte for byte a version the kit has shipped (the current one,
+# or any in the kit's git history, as update-project.sh reads it), as written or rendered
+# with or without Postgres, or as adoption writes it. deny.toml is compared without its ban
+# lines, which adoption fits to the project.
+unbanned() { grep -vE '^[[:space:]]*(\{ *crate *= *"|# [^ ]+: in the dependency graph before the kit came)' "$1"; }
+kit_file() { # kit_file <path in project> <path in the kit>
+    local f="$P/$1" src="$2" commit form tmp ver found=1
+    [ -f "$f" ] || return 1
     tmp="$(mktemp "${TMPDIR:-/tmp}/kit-eject.XXXXXX")"
-    for form in 1 0; do
-        cp "$2" "$tmp"
-        strip_markers "$tmp" "$form"
-        if cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 0; fi
+    for commit in working $(git -C "$KIT" log --format=%H -- "$src" 2>/dev/null); do
+        if [ "$commit" = working ]; then
+            [ -f "$KIT/$src" ] || continue
+            cp "$KIT/$src" "$tmp.ver"
+        else
+            git -C "$KIT" show "$commit:$src" >"$tmp.ver" 2>/dev/null || continue
+        fi
+        for form in raw 1 0 adopted; do
+            case "$form" in
+                raw) cp "$tmp.ver" "$tmp" ;;
+                adopted) awk '/^#[[:space:]]*kit:pg-begin/ { s = 1; next } /^#[[:space:]]*kit:pg-end/ { s = 0; next } !s' "$tmp.ver" >"$tmp" ;;
+                *) cp "$tmp.ver" "$tmp" && strip_markers "$tmp" "$form" ;;
+            esac
+            if cmp -s "$tmp" "$f" || { [ "${1##*/}" = deny.toml ] && cmp -s <(unbanned "$tmp") <(unbanned "$f"); }; then
+                found=0
+                break 2
+            fi
+        done
     done
-    # As adoption writes it: the Postgres-only lines left out.
-    awk '/^#[[:space:]]*kit:pg-begin/ { s = 1; next } /^#[[:space:]]*kit:pg-end/ { s = 0; next } !s' "$2" >"$tmp"
-    if cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 0; fi
-    rm -f "$tmp"
-    return 1
+    rm -f "$tmp" "$tmp.ver"
+    return "$found"
 }
 opens_like() { [ -f "$P/$1" ] && [ "$(first_line "$P/$1")" = "$(first_line "$2")" ]; }
 # A file the kit placed and the owner then changed is kept: the kit removes only its own.
@@ -83,20 +95,17 @@ remove gate.sh
 for f in .gate-lock .gate-baseline .gate-pass .gate-run; do remove "$f"; done
 
 # ── policy the kit placed (a project's own file, kept by adoption, has a .kit beside it) ──
-# deny.toml is fitted at adoption (bans on crates the project already had become comments):
-# compared without the ban lines, it is still the kit's.
-unbanned() { grep -vE '^[[:space:]]*(\{ *crate *= *"|# [^ ]+: in the dependency graph before the kit came)' "$1"; }
 for f in clippy.toml deny.toml rustfmt.toml; do
     [ -e "$P/$f" ] || continue
-    if kit_file "$f" "$T/$f" || { [ "$f" = deny.toml ] && cmp -s <(unbanned "$P/$f") <(unbanned "$T/$f"); }; then
+    if kit_file "$f" "template/$f"; then
         remove "$f"
     else
-        keep "$f" "not the kit's as shipped (the project's own, edited, or from an older kit)"
+        keep "$f" "not a version the kit shipped (the project's own, or edited)"
     fi
 done
 for f in rust-toolchain.toml .cargo/config.toml; do
     [ -e "$P/$f" ] || continue
-    if kit_file "$f" "$T/$f" || { [ "$f" = rust-toolchain.toml ] && opens_like "$f" "$T/$f"; }; then
+    if kit_file "$f" "template/$f" || { [ "$f" = rust-toolchain.toml ] && opens_like "$f" "$T/$f"; }; then
         if [ "$ALL" -eq 1 ]; then remove "$f"; else keep "$f" "a build setting the code was checked with (--all removes it)"; fi
     else
         keep "$f" "not the kit's (the project's own, or edited)"
@@ -111,7 +120,7 @@ EOF
 # ── the agent rules and hooks ────────────────────────────────────────────────
 RULES_KIT=0
 if [ -f "$P/AGENTS.md" ]; then
-    if grep -q '^rules ' "$P/docs/rust-kit/VERSION" 2>/dev/null || opens_like AGENTS.md "$T/AGENTS.md"; then
+    if grep -q '^rules ' "$P/docs/rust-kit/VERSION" 2>/dev/null || kit_file AGENTS.md template/AGENTS.md || opens_like AGENTS.md "$T/AGENTS.md"; then
         remove AGENTS.md
         RULES_KIT=1
     else
@@ -119,7 +128,7 @@ if [ -f "$P/AGENTS.md" ]; then
     fi
 fi
 if [ -f "$P/CLAUDE.md" ]; then
-    if cmp -s "$P/CLAUDE.md" "$T/CLAUDE.md"; then
+    if kit_file CLAUDE.md template/CLAUDE.md; then
         remove CLAUDE.md
     elif [ "$RULES_KIT" -eq 1 ] && grep -qx '@AGENTS.md' "$P/CLAUDE.md"; then
         edit CLAUDE.md "the line @AGENTS.md (it pointed at the kit's rules)"
@@ -138,7 +147,7 @@ fi
 # ── the backstop ─────────────────────────────────────────────────────────────
 HOOKS_PATH=0
 if [ -f "$P/.githooks/pre-push" ]; then
-    if kit_file .githooks/pre-push "$T/.githooks/pre-push"; then
+    if kit_file .githooks/pre-push template/.githooks/pre-push; then
         remove .githooks/pre-push
         if [ -d "$P/.git" ] && [ "$(git -C "$P" config --get core.hooksPath 2>/dev/null || true)" = .githooks ] &&
             [ -z "$(find "$P/.githooks" -type f ! -name pre-push 2>/dev/null)" ]; then
