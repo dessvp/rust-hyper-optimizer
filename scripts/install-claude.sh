@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# install-claude.sh — make Claude Code enforce the kit on this machine, in every project.
+# install-claude.sh — register the kit's guard with Claude Code on this machine.
 #
 #   scripts/install-claude.sh              install, or update after moving the kit
-#   scripts/install-claude.sh --status     show what is installed and prove the guard answers
-#   scripts/install-claude.sh --uninstall  remove everything this script added
+#   scripts/install-claude.sh --status     show what is installed, where the kit applies,
+#                                          and prove the guard answers
+#   scripts/install-claude.sh --uninstall  remove everything the kit added
 #
-# It changes these things under ~/.claude (or $CLAUDE_CONFIG_DIR):
-#   skills/rust-hyper-optimizer   a link to this folder, so Claude finds the skill
+# The kit is opt-in. Installing changes nothing a session can observe: the guard applies
+# only under the paths you enable with scripts/kit.sh, and is silent everywhere else.
+#
+# It changes one thing under ~/.claude (or $CLAUDE_CONFIG_DIR):
 #   settings.json                 four hooks that run hooks/rust-guard.sh (a backup of the
 #                                 file as it was is kept until you uninstall)
-#   CLAUDE.md                     one short marked block: the standing rule for Rust work
-# and takes away the `hydra` MCP server an older version of the kit registered.
+# It takes away what an older version of the kit put in every session: the block in
+# CLAUDE.md, the link in skills/, and the `hydra` MCP server.
 #
 # Existing settings, hooks and CLAUDE.md content are preserved. Running it twice changes
 # nothing the second time.
@@ -26,16 +29,14 @@ MODE="${1:-install}"
 
 command -v jq >/dev/null 2>&1 || { echo "jq is required: brew install jq | apt-get install jq" >&2; exit 1; }
 
-# The command the hooks run. Through the skills link, so it survives moving the kit
-# (re-run this script after a move); with $HOME unexpanded in the default location, so the
-# settings file stays portable.
-if [ "$CLAUDE_DIR" = "$HOME/.claude" ]; then
-    GUARD='"$HOME/.claude/skills/rust-hyper-optimizer/hooks/rust-guard.sh"'
-    SHOWN='~/.claude/skills/rust-hyper-optimizer'
-else
-    GUARD="\"$LINK/hooks/rust-guard.sh\""
-    SHOWN="$LINK"
-fi
+LIST_DIR="$CLAUDE_DIR/rust-guard"
+
+# The command the hooks run: the guard in this folder (re-run this script after moving the
+# kit), with $HOME unexpanded where the kit is under it, so the settings file stays portable.
+case "$KIT" in
+    "$HOME"/*) GUARD="\"\$HOME/${KIT#"$HOME"/}/hooks/rust-guard.sh\"" ;;
+    *) GUARD="\"$KIT/hooks/rust-guard.sh\"" ;;
+esac
 
 BEGIN='<!-- rust-hyper-optimizer:begin (managed by install-claude.sh; edits here are overwritten) -->'
 END='<!-- rust-hyper-optimizer:end -->'
@@ -95,28 +96,6 @@ without_block() { # the memory file minus our block
     ' "$MEMORY" | awk 'NF { blank = 0; print; next } !blank++ { print }' # squeeze blank runs
 }
 
-write_block() {
-    local body
-    body="$(without_block)"
-    {
-        [ -n "$body" ] && printf '%s\n\n' "$body"
-        cat <<EOF
-$BEGIN
-## Rust
-
-All Rust work goes through the \`rust-hyper-optimizer\` skill, and hooks enforce it.
-
-- New project: scaffold with \`$SHOWN/scripts/new-project.sh\`. Never hand-write a workspace or use \`cargo new\`.
-- Existing repository without \`gate.sh\`: run \`$SHOWN/scripts/adopt.sh <repo>\` before changing code.
-- Repository with \`gate.sh\`: its \`AGENTS.md\` is the contract. Write the code its rules and \`docs/rust-kit/\` pages describe, with the crates they name. Work is done only when \`./gate.sh\` prints \`GATE PASS\` (\`./gate.sh fast\` while iterating); report that line.
-- Merge requests: about 1,500–2,000 changed lines each; work larger than that is split into parts of that size, each passing the gate on its own (AGENTS.md, Merge requests). Larger only when the functionality cannot be split, and the description says why.
-- The gate's policy files and \`./gate.sh relock\` / \`baseline\` are mine. When a rule or a hook blocks you, fix the code or ask me. Never work around it.
-$END
-EOF
-    } >"$MEMORY.rust-guard-tmp"
-    mv "$MEMORY.rust-guard-tmp" "$MEMORY"
-}
-
 remove_block() {
     [ -f "$MEMORY" ] || return 0
     grep -qxF "$BEGIN" "$MEMORY" || return 0
@@ -135,6 +114,11 @@ remove_old_mcp() {
     return 0
 }
 
+remove_old_link() { # only a link this kit made; never a skills folder that holds other skills
+    [ "$(link_state)" = "ok" ] && rm -f "$LINK"
+    rmdir "$CLAUDE_DIR/skills" 2>/dev/null || true
+}
+
 link_state() {
     if [ -L "$LINK" ]; then
         [ "$(cd -P "$LINK" 2>/dev/null && pwd)" = "$KIT" ] && echo ok || echo elsewhere
@@ -147,51 +131,53 @@ link_state() {
 
 status() {
     local ok=0 n answer
-    case "$(link_state)" in
-        ok) echo "ok       skill link  $LINK -> $KIT" ;;
-        elsewhere) echo "STALE    skill link points somewhere else; run scripts/install-claude.sh"; ok=1 ;;
-        blocked) echo "BLOCKED  $LINK exists and is not a link"; ok=1 ;;
-        missing) echo "MISSING  skill link $LINK"; ok=1 ;;
-    esac
     n="$(guard_entries)"
     if [ "$n" -eq 4 ]; then echo "ok       hooks       SessionStart, UserPromptSubmit, PreToolUse, Stop in $SETTINGS"
     else echo "MISSING  hooks       $n of 4 guard hooks in $SETTINGS (run the installer again)"; ok=1; fi
-    if grep -qxF "$BEGIN" "$MEMORY" 2>/dev/null; then echo "ok       standing rule in $MEMORY"
-    else echo "MISSING  standing rule in $MEMORY"; ok=1; fi
+    # What an older version of the kit put in every session.
+    if grep -qxF "$BEGIN" "$MEMORY" 2>/dev/null; then
+        echo "OLD      a standing rule from an older kit is in $MEMORY, read by every session (run the installer again)"; ok=1
+    fi
+    if [ "$(link_state)" = "ok" ]; then
+        echo "OLD      $LINK lists the skill in every session (run the installer again)"; ok=1
+    fi
     if jq -e '.disableAllHooks == true' "$SETTINGS" >/dev/null 2>&1; then
         echo "OFF      disableAllHooks is true in $SETTINGS: no hook runs"; ok=1
     fi
-    # Prove the installed command answers: `cargo new` outside any gated repository must be denied.
+    # Prove the installed command answers. The one thing the guard does everywhere is keep
+    # the list of enabled paths the owner's: a probe write to it must be denied.
     if [ "$n" -gt 0 ]; then
-        answer="$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"cargo new probe"},"cwd":"/rust-guard-status-probe","session_id":"status"}' |
+        answer="$(jq -cn --arg f "$LIST_DIR/enabled" '{tool_name: "Write", tool_input: {file_path: $f}, cwd: "/rust-guard-status-probe", session_id: "status"}' |
             RUST_GUARD=on sh -c "$(jq -r '.hooks.PreToolUse[] | .hooks[] | select(.command | contains("rust-guard.sh")) | .command' "$SETTINGS" | head -1)" 2>/dev/null || true)"
         if printf '%s' "$answer" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
-            echo "ok       guard answers (a probe 'cargo new' outside a gated repository was denied)"
+            echo "ok       guard answers (a probe write to the list of enabled paths was denied)"
         else
             echo "BROKEN   the installed hook command did not answer as expected"; ok=1
         fi
     fi
+    echo "Where the kit applies (scripts/kit.sh enable <path> | disable <path> | off | on):"
+    "$KIT/scripts/kit.sh" list | sed 's/^/         /'
     return $ok
 }
 
 case "$MODE" in
     install | --install)
-        mkdir -p "$CLAUDE_DIR/skills"
-        case "$(link_state)" in
-            blocked) echo "$LINK exists and is not a link. Move it away, then run this again." >&2; exit 1 ;;
-            *) ln -sfn "$KIT" "$LINK" ;;
-        esac
-        chmod +x "$KIT/hooks/rust-guard.sh"
+        chmod +x "$KIT/hooks/rust-guard.sh" "$KIT/scripts/kit.sh"
         rewrite_settings "$JQ_INSTALL" backup
-        write_block
+        # An older version of the kit reached every session through these two: take them away.
+        remove_block
+        remove_old_link
         remove_old_mcp
         status
         cat <<'EOF'
 
-Installed. New sessions pick it up; a session that is already open may need restarting.
-To switch it off for one repository:  touch <repo>/.rust-gate-off
-To switch it off for one command:     RUST_GUARD=off <command that starts claude>
-To remove it:                         scripts/install-claude.sh --uninstall
+Installed. The kit is opt-in: it applies only under the paths you enable, and is silent
+everywhere else. New sessions pick it up; a session that is already open may need restarting.
+To apply it to a repository, a folder or a file:  scripts/kit.sh enable <path>
+To stop applying it there:                        scripts/kit.sh disable <path>
+To see where it applies:                          scripts/kit.sh list
+To switch it off everywhere, and back on:         scripts/kit.sh off | scripts/kit.sh on
+To remove it:                                     scripts/install-claude.sh --uninstall
 EOF
         ;;
     --status | status)
@@ -201,14 +187,14 @@ EOF
         [ -f "$SETTINGS" ] && rewrite_settings "$JQ_UNINSTALL"
         remove_block
         remove_old_mcp
-        [ "$(link_state)" = "ok" ] && rm -f "$LINK"
-        # Nothing of the install stays behind: not the backup, not an empty skills folder.
-        rm -f "$BACKUP"
-        rmdir "$CLAUDE_DIR/skills" 2>/dev/null || true
-        echo "Removed the hooks, the standing rule, the skill link and the settings backup. Repositories keep their own gate."
+        remove_old_link
+        # Nothing of the kit stays behind: not the backup, not the list of enabled paths.
+        rm -f "$BACKUP" "$LIST_DIR/enabled" "$LIST_DIR/off"
+        rmdir "$LIST_DIR" 2>/dev/null || true
+        echo "Removed the hooks, the list of enabled paths and the settings backup. Repositories keep their own gate."
         ;;
     *)
-        sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
         exit 2
         ;;
 esac
